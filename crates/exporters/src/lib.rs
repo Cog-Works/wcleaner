@@ -63,50 +63,145 @@ enum WildcardToken {
     AnyMany,
 }
 
-struct WildcardTokens<I> {
-    chars: I,
-}
-
-impl<I: Iterator<Item = char>> Iterator for WildcardTokens<I> {
-    type Item = WildcardToken;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let character = self.chars.next()?;
-        Some(match character {
-            '\\' => WildcardToken::Literal(self.chars.next().unwrap_or('\\')),
-            '*' => WildcardToken::AnyMany,
-            '?' => WildcardToken::AnySingle,
-            literal => WildcardToken::Literal(literal),
-        })
+fn wildcard_tokens(pattern: &str) -> Vec<WildcardToken> {
+    let mut tokens = Vec::new();
+    let mut escaped = false;
+    for character in pattern.chars() {
+        if escaped {
+            tokens.push(WildcardToken::Literal(character));
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '*' {
+            tokens.push(WildcardToken::AnyMany);
+        } else if character == '?' {
+            tokens.push(WildcardToken::AnySingle);
+        } else {
+            tokens.push(WildcardToken::Literal(character));
+        }
     }
+    if escaped {
+        tokens.push(WildcardToken::Literal('\\'));
+    }
+    tokens
+}
+/// A parsed case-insensitive wildcard pattern (`*`, `?`, `\` escapes).
+/// Parse once and reuse across a scan instead of re-tokenizing per candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WildcardPattern {
+    tokens: Vec<WildcardToken>,
 }
 
-fn wildcard_tokens<I: Iterator<Item = char>>(chars: I) -> WildcardTokens<I> {
-    WildcardTokens { chars }
+impl WildcardPattern {
+    pub fn parse(pattern: &str) -> Self {
+        let mut tokens = Vec::new();
+        for token in wildcard_tokens(&pattern.to_lowercase()) {
+            if token == WildcardToken::AnyMany && tokens.last() == Some(&WildcardToken::AnyMany) {
+                continue;
+            }
+            tokens.push(token);
+        }
+        Self { tokens }
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        let lower = text.to_lowercase();
+        let has_wildcards = self
+            .tokens
+            .iter()
+            .any(|token| matches!(token, WildcardToken::AnyMany | WildcardToken::AnySingle));
+        if !has_wildcards {
+            return self.tokens.len() == lower.chars().count()
+                && self.tokens.iter().zip(lower.chars()).all(|(token, character)| {
+                    matches!(token, WildcardToken::Literal(expected) if *expected == character)
+                });
+        }
+        let star_count = self
+            .tokens
+            .iter()
+            .filter(|token| matches!(token, WildcardToken::AnyMany))
+            .count();
+        let has_single = self
+            .tokens
+            .iter()
+            .any(|token| matches!(token, WildcardToken::AnySingle));
+        if star_count == 1 && !has_single {
+            let star = self
+                .tokens
+                .iter()
+                .position(|token| matches!(token, WildcardToken::AnyMany))
+                .unwrap_or(0);
+            let prefix = &self.tokens[..star];
+            let suffix = &self.tokens[star + 1..];
+            if lower.chars().count() < prefix.len() + suffix.len() {
+                return false;
+            }
+            let mut chars = lower.chars();
+            for token in prefix {
+                let WildcardToken::Literal(expected) = token else {
+                    return false;
+                };
+                if chars.next() != Some(*expected) {
+                    return false;
+                }
+            }
+            let mut chars = lower.chars().rev();
+            for token in suffix.iter().rev() {
+                let WildcardToken::Literal(expected) = token else {
+                    return false;
+                };
+                if chars.next() != Some(*expected) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // Greedy backtracking matcher: no DP row allocation per candidate.
+        let text_chars = lower.chars().collect::<Vec<_>>();
+        let mut text_index = 0usize;
+        let mut token_index = 0usize;
+        let mut star_token: Option<usize> = None;
+        let mut star_text = 0usize;
+        while text_index < text_chars.len() {
+            if token_index < self.tokens.len() {
+                match &self.tokens[token_index] {
+                    WildcardToken::AnyMany => {
+                        star_token = Some(token_index);
+                        star_text = text_index;
+                        token_index += 1;
+                        continue;
+                    }
+                    WildcardToken::AnySingle => {
+                        text_index += 1;
+                        token_index += 1;
+                        continue;
+                    }
+                    WildcardToken::Literal(expected) if *expected == text_chars[text_index] => {
+                        text_index += 1;
+                        token_index += 1;
+                        continue;
+                    }
+                    WildcardToken::Literal(_) => {}
+                }
+            }
+            if let Some(star) = star_token {
+                star_text += 1;
+                text_index = star_text;
+                token_index = star + 1;
+            } else {
+                return false;
+            }
+        }
+        while token_index < self.tokens.len() && self.tokens[token_index] == WildcardToken::AnyMany
+        {
+            token_index += 1;
+        }
+        token_index == self.tokens.len()
+    }
 }
 
 pub fn wildcard_matches(pattern: &str, text: &str) -> bool {
-    let text = text.to_lowercase();
-    let text_length = text.chars().count();
-    // One row rather than a pattern × metadata matrix: long registry values
-    // must not multiply memory use by the length of a user-supplied pattern.
-    let mut matches = vec![false; text_length + 1];
-    matches[0] = true;
-    let pattern = pattern.chars().flat_map(char::to_lowercase);
-    for token in wildcard_tokens(pattern) {
-        let mut previous = matches[0];
-        matches[0] &= token == WildcardToken::AnyMany;
-        for (index, character) in text.chars().enumerate() {
-            let above = matches[index + 1];
-            matches[index + 1] = match token {
-                WildcardToken::AnyMany => above || matches[index],
-                WildcardToken::AnySingle => previous,
-                WildcardToken::Literal(expected) => previous && expected == character,
-            };
-            previous = above;
-        }
-    }
-    matches[text_length]
+    WildcardPattern::parse(pattern).matches(text)
 }
 
 pub fn inventory_rows(entries: &[InstallEntry]) -> Vec<InventoryExportRow> {
@@ -484,62 +579,48 @@ const HTML_SUFFIX: &str = "</tbody></table></body></html>";
 const XLS_PREFIX: &str = r#"<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="Inventory"><Table>"#;
 const XLS_SUFFIX: &str = "</Table></Worksheet></Workbook>";
 
-fn formula_prefixed(value: &str) -> bool {
-    // Look through importer-trimmable prefixes, but do not trim the actual
-    // value: leading spaces and literal signs belong to the original data.
-    let start =
-        value.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
-    start.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠'])
-}
-
 fn push_csv_field(output: &mut String, value: &str) {
-    // RFC 4180 minimal quoting: quote when the field carries a comma, quote,
-    // or line break; embedded quotes double.
-    let quote = value
-        .chars()
-        .any(|character| matches!(character, ',' | '"' | '\n' | '\r'));
-    if quote {
+    let safe = formula_safe(value);
+    let needs_quotes =
+        safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r');
+    if needs_quotes {
         output.push('"');
-    }
-    if formula_prefixed(value) {
-        output.push('\'');
-    }
-    if quote {
-        for character in value.chars() {
+        for character in safe.chars() {
             if character == '"' {
-                output.push_str("\"\"");
-            } else {
-                output.push(character);
+                output.push('"');
             }
+            output.push(character);
         }
-    } else {
-        output.push_str(value);
-    }
-    if quote {
         output.push('"');
+    } else {
+        output.push_str(&safe);
     }
 }
 
-fn push_sanitized_text(output: &mut String, value: &str) {
+fn push_sanitized_text_cell(output: &mut String, value: &str) {
     for character in value.chars() {
-        match character {
-            '\t' | '\r' | '\n' => output.push(' '),
-            character if character.is_control() => output.push(' '),
-            character => output.push(character),
-        }
+        output.push(match character {
+            '\t' | '\r' | '\n' => ' ',
+            character if character.is_control() => ' ',
+            character => character,
+        });
     }
 }
 
-fn push_html_escaped(output: &mut String, value: &str) {
+fn push_escaped_html_char(output: &mut String, character: char) {
+    match character {
+        '&' => output.push_str("&amp;"),
+        '<' => output.push_str("&lt;"),
+        '>' => output.push_str("&gt;"),
+        '"' => output.push_str("&quot;"),
+        '\'' => output.push_str("&#39;"),
+        other => output.push(other),
+    }
+}
+
+fn push_escaped_html(output: &mut String, value: &str) {
     for character in value.chars() {
-        match character {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&quot;"),
-            '\'' => output.push_str("&#39;"),
-            character => output.push(character),
-        }
+        push_escaped_html_char(output, character);
     }
 }
 
@@ -547,33 +628,35 @@ fn push_spreadsheet_cell(output: &mut String, value: &str) {
     // String-typed SpreadsheetML data, not a formula. XML 1.0 cannot
     // represent most C0 controls (even via character references).
     output.push_str("<Cell><Data ss:Type=\"String\">");
-    if formula_prefixed(value) {
-        output.push_str("&#39;");
-    }
-    for character in value.chars() {
-        let character = if matches!(
+    let safe = formula_safe(value);
+    for character in safe.chars() {
+        if matches!(
             character,
             '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'
         ) {
-            '\u{fffd}'
+            output.push('\u{fffd}');
         } else {
-            character
-        };
-        match character {
-            '&' => output.push_str("&amp;"),
-            '<' => output.push_str("&lt;"),
-            '>' => output.push_str("&gt;"),
-            '"' => output.push_str("&quot;"),
-            '\'' => output.push_str("&#39;"),
-            character => output.push(character),
+            push_escaped_html_char(output, character);
         }
     }
     output.push_str("</Data></Cell>");
 }
 
+fn formula_safe(value: &str) -> std::borrow::Cow<'_, str> {
+    // Look through importer-trimmable prefixes, but do not trim the actual
+    // value: leading spaces and literal signs belong to the original data.
+    let start =
+        value.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{feff}');
+    if start.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠']) {
+        format!("'{value}").into()
+    } else {
+        value.into()
+    }
+}
+
 pub fn sanitize_text_cell(value: &str) -> String {
     let mut sanitized = String::with_capacity(value.len());
-    push_sanitized_text(&mut sanitized, value);
+    push_sanitized_text_cell(&mut sanitized, value);
     sanitized
 }
 
@@ -637,7 +720,7 @@ where
                 writer.write_all(b"\t")?;
             }
             scratch.clear();
-            push_sanitized_text(scratch, cell.as_ref());
+            push_sanitized_text_cell(scratch, cell.as_ref());
             writer.write_all(scratch.as_bytes())?;
         }
         writer.write_all(b"\n")?;
@@ -661,7 +744,7 @@ where
     for header in headers {
         writer.write_all(b"<th>")?;
         scratch.clear();
-        push_html_escaped(scratch, header);
+        push_escaped_html(scratch, header);
         writer.write_all(scratch.as_bytes())?;
         writer.write_all(b"</th>")?;
     }
@@ -671,7 +754,7 @@ where
         for cell in row {
             writer.write_all(b"<td>")?;
             scratch.clear();
-            push_html_escaped(scratch, cell.as_ref());
+            push_escaped_html(scratch, cell.as_ref());
             writer.write_all(scratch.as_bytes())?;
             writer.write_all(b"</td>")?;
         }

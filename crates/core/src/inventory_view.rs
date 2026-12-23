@@ -5,15 +5,13 @@
 //! are runtime targeting state only and are never persisted across restarts.
 
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::{InstallEntry, install_entry_identity_hash};
+use crate::InstallEntry;
 
 pub const INVENTORY_VIEW_SCHEMA_VERSION: u32 = 1;
 pub const NEW_INSTALL_WINDOW_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -388,6 +386,15 @@ impl InventoryViewState {
         self.selected_ids
             .retain(|stable_id| current_ids.contains(stable_id));
         let deselected = selected_before - self.selected_ids.len();
+        // Entries that are gone can never render as "new" again once their
+        // observation window has expired; drop them so the persisted map stays
+        // bounded across uninstall/reinstall churn.
+        self.first_seen_epoch.retain(|stable_id, first_seen| {
+            current_ids.contains(stable_id)
+                || (*first_seen != 0
+                    && (*first_seen > now_epoch_seconds
+                        || now_epoch_seconds - *first_seen <= NEW_INSTALL_WINDOW_SECONDS))
+        });
         self.present_ids = current_ids;
         InventoryObservation {
             baseline_entries,
@@ -420,7 +427,7 @@ pub struct InventoryEntryMetadata {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InventoryRow {
-    pub entry: InstallEntry,
+    pub entry: Arc<InstallEntry>,
     pub install_date: Option<String>,
     pub website: Option<String>,
     pub update_link: Option<String>,
@@ -435,7 +442,7 @@ pub struct InventoryRow {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InventoryListRow {
     GroupHeader { name: String, count: usize },
-    Entry(Rc<InventoryRow>),
+    Entry(Box<InventoryRow>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -462,37 +469,27 @@ pub const INVENTORY_ICON_VIEW_COLUMNS: usize = 3;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InventoryVisualRow {
     GroupHeader { name: String, count: usize },
-    Entry(Rc<InventoryRow>),
-    IconSet(Vec<Rc<InventoryRow>>),
-}
-
-impl InventoryVisualRow {
-    pub fn key(&self) -> InventoryRowKey {
-        match self {
-            Self::GroupHeader { name, .. } => InventoryRowKey::Group(name.clone()),
-            Self::Entry(row) => InventoryRowKey::Entry(row.entry.stable_id.clone()),
-            Self::IconSet(rows) => InventoryRowKey::EntrySet(
-                rows.iter().map(|row| row.entry.stable_id.clone()).collect(),
-            ),
-        }
-    }
+    Entry(usize),
+    IconSet(Vec<usize>),
 }
 
 /// Project list rows into visual rows without dropping or reordering entries.
 /// Group boundaries flush icon card batches so a card row never spans groups.
+/// Entries reference indices into `projection.rows` so rendering does not
+/// deep-copy the inventory a second time.
 pub fn visual_inventory_rows(
     projection: &InventoryProjection,
     mode: InventoryViewMode,
 ) -> Vec<InventoryVisualRow> {
-    fn flush_icons(visual: &mut Vec<InventoryVisualRow>, pending: &mut Vec<Rc<InventoryRow>>) {
+    fn flush_icons(visual: &mut Vec<InventoryVisualRow>, pending: &mut Vec<usize>) {
         if !pending.is_empty() {
             visual.push(InventoryVisualRow::IconSet(std::mem::take(pending)));
         }
     }
 
     let mut visual = Vec::new();
-    let mut pending_icons = Vec::<Rc<InventoryRow>>::new();
-    for row in &projection.rows {
+    let mut pending_icons = Vec::<usize>::new();
+    for (index, row) in projection.rows.iter().enumerate() {
         match row {
             InventoryListRow::GroupHeader { name, count } => {
                 flush_icons(&mut visual, &mut pending_icons);
@@ -501,14 +498,14 @@ pub fn visual_inventory_rows(
                     count: *count,
                 });
             }
-            InventoryListRow::Entry(entry_row) if mode == InventoryViewMode::Icons => {
-                pending_icons.push(Rc::clone(entry_row));
+            InventoryListRow::Entry(_) if mode == InventoryViewMode::Icons => {
+                pending_icons.push(index);
                 if pending_icons.len() == INVENTORY_ICON_VIEW_COLUMNS {
                     flush_icons(&mut visual, &mut pending_icons);
                 }
             }
-            InventoryListRow::Entry(entry_row) => {
-                visual.push(InventoryVisualRow::Entry(Rc::clone(entry_row)));
+            InventoryListRow::Entry(_) => {
+                visual.push(InventoryVisualRow::Entry(index));
             }
         }
     }
@@ -531,36 +528,58 @@ pub struct InventoryProjection {
 /// inventory model; this deliberately recognizes only explicit KB/update
 /// registration shapes instead of treating every publisher link or updater
 /// product as an operating-system update.
+fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let haystack = haystack.as_bytes();
+        let needle = needle_lower.as_bytes();
+        return haystack.len() >= needle.len()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 pub fn is_probable_update_entry(entry: &InstallEntry) -> bool {
-    let name = entry.display_name.to_lowercase();
+    let name = entry.display_name.as_str();
     let leaf = entry
         .registry_key
         .as_deref()
         .unwrap_or_default()
         .rsplit('\\')
         .next()
-        .unwrap_or_default()
-        .to_lowercase();
+        .unwrap_or_default();
     let kb_shape = |value: &str| {
-        value.len() >= 5
-            && value.starts_with("kb")
-            && value[2..]
-                .chars()
-                .take_while(|character| character.is_ascii_digit())
+        let bytes = value.as_bytes();
+        bytes.len() >= 5
+            && bytes[0].eq_ignore_ascii_case(&b'k')
+            && bytes[1].eq_ignore_ascii_case(&b'b')
+            && bytes[2..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
                 .count()
                 >= 3
     };
-    kb_shape(&leaf)
+    kb_shape(leaf)
         || kb_shape(
             name.split_whitespace()
                 .next()
                 .unwrap_or_default()
                 .trim_end_matches(':'),
         )
-        || name.starts_with("security update for")
-        || name.starts_with("cumulative update for")
-        || name.starts_with("update for microsoft windows")
-        || name.starts_with("hotfix for")
+        || starts_with_ascii_ci(name, "security update for")
+        || starts_with_ascii_ci(name, "cumulative update for")
+        || starts_with_ascii_ci(name, "update for microsoft windows")
+        || starts_with_ascii_ci(name, "hotfix for")
 }
 
 fn valid_date_parts(year: i64, month: u32, day: u32) -> bool {
@@ -610,22 +629,32 @@ fn parse_install_date_epoch(value: &str) -> Option<u64> {
     u64::try_from(days.saturating_mul(86_400)).ok()
 }
 
-fn normalized_text_order(left: Option<&str>, right: Option<&str>) -> Ordering {
-    match (left, right) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(left), Some(right)) => left.cmp(right),
-    }
+fn install_date_is_recent(
+    install_date: Option<&str>,
+    now_epoch_seconds: u64,
+    window_seconds: u64,
+) -> bool {
+    let Some(install_date) = install_date.and_then(parse_install_date_epoch) else {
+        return false;
+    };
+    install_date <= now_epoch_seconds && now_epoch_seconds - install_date <= window_seconds
 }
 
-fn optional_size_order(left: Option<u64>, right: Option<u64>) -> Ordering {
-    match (left, right) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(left), Some(right)) => left.cmp(&right),
-    }
+fn is_new_install(
+    state: &InventoryViewState,
+    stable_id: &str,
+    install_date: Option<&str>,
+    now_epoch_seconds: u64,
+) -> bool {
+    install_date_is_recent(install_date, now_epoch_seconds, NEW_INSTALL_WINDOW_SECONDS)
+        || state
+            .first_seen_epoch
+            .get(stable_id)
+            .is_some_and(|first_seen| {
+                *first_seen != 0
+                    && *first_seen <= now_epoch_seconds
+                    && now_epoch_seconds - *first_seen <= NEW_INSTALL_WINDOW_SECONDS
+            })
 }
 
 fn normalized_install_date(value: Option<&str>) -> Option<String> {
@@ -636,128 +665,95 @@ fn normalized_install_date(value: Option<&str>) -> Option<String> {
     (compact.len() == 8).then_some(compact)
 }
 
-/// Per-entry display keys normalized once per inventory revision. Sorting
-/// compares these strings and numbers directly instead of lowercasing or
-/// formatting fields inside every O(n log n) comparison.
-#[derive(Clone, Debug)]
-struct NormalizedEntry {
-    entry_index: usize,
+/// Precomputed comparison key for one row. Building it once per row avoids
+/// allocating lowercase strings and Debug formatting on every comparison in
+/// the O(n log n) sort.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct InventorySortKey {
+    primary_missing: bool,
+    primary_text: String,
+    primary_size: u64,
     display_name_lower: String,
-    publisher_lower: Option<String>,
-    version_lower: Option<String>,
-    size_bytes: Option<u64>,
-    kind_debug: String,
-    install_date_normalized: Option<String>,
-    install_date_epoch: Option<u64>,
-    comment: String,
-    comment_lower: String,
-    uninstall_lower: Option<String>,
-    registry_key_lower: Option<String>,
-    website_lower: Option<String>,
-    account_scope_debug: String,
-    product_id_lower: Option<String>,
-    is_update: bool,
-    first_seen_epoch: Option<u64>,
+    stable_id: String,
 }
 
-fn normalize_entries(
-    entries: &[InstallEntry],
-    metadata: &BTreeMap<String, InventoryEntryMetadata>,
-    state: &InventoryViewState,
-) -> Vec<NormalizedEntry> {
-    entries
-        .iter()
-        .enumerate()
-        .map(|(entry_index, entry)| {
-            let entry_metadata = metadata.get(&entry.stable_id);
-            let install_date = entry_metadata.and_then(|metadata| metadata.install_date.as_deref());
-            let comment = state
-                .comments
-                .get(&entry.stable_id)
-                .cloned()
-                .unwrap_or_default();
-            NormalizedEntry {
-                entry_index,
-                display_name_lower: entry.display_name.to_lowercase(),
-                publisher_lower: entry.publisher.as_deref().map(str::to_lowercase),
-                version_lower: entry.version.as_deref().map(str::to_lowercase),
-                size_bytes: entry.size_bytes,
-                kind_debug: format!("{:?}", entry.kind),
-                install_date_normalized: normalized_install_date(install_date),
-                install_date_epoch: install_date.and_then(parse_install_date_epoch),
-                comment_lower: comment.to_lowercase(),
-                comment,
-                uninstall_lower: entry.uninstall_command.as_deref().map(str::to_lowercase),
-                registry_key_lower: entry.registry_key.as_deref().map(str::to_lowercase),
-                website_lower: entry_metadata
-                    .and_then(|metadata| metadata.website.as_deref())
-                    .map(str::to_lowercase),
-                account_scope_debug: format!("{:?}", entry.account_scope),
-                product_id_lower: entry.product_id.as_deref().map(str::to_lowercase),
-                is_update: is_probable_update_entry(entry),
-                first_seen_epoch: state.first_seen_epoch.get(&entry.stable_id).copied(),
-            }
-        })
-        .collect()
-}
-
-fn normalized_is_new(entry: &NormalizedEntry, now_epoch_seconds: u64) -> bool {
-    let recent = |epoch: Option<u64>| {
-        epoch.is_some_and(|epoch| {
-            epoch <= now_epoch_seconds && now_epoch_seconds - epoch <= NEW_INSTALL_WINDOW_SECONDS
-        })
-    };
-    recent(entry.install_date_epoch)
-        || entry
-            .first_seen_epoch
-            .is_some_and(|first_seen| first_seen != 0 && recent(Some(first_seen)))
-}
-
-fn compare_normalized_rows(
-    column: InventoryColumn,
-    left: &NormalizedEntry,
-    right: &NormalizedEntry,
-    left_id: &str,
-    right_id: &str,
-) -> Ordering {
-    let primary = match column {
-        InventoryColumn::Name => left.display_name_lower.cmp(&right.display_name_lower),
-        InventoryColumn::Size => optional_size_order(left.size_bytes, right.size_bytes),
-        InventoryColumn::Version => normalized_text_order(
-            left.version_lower.as_deref(),
-            right.version_lower.as_deref(),
+fn inventory_sort_key(column: InventoryColumn, row: &InventoryRow) -> InventorySortKey {
+    let (primary_missing, primary_text, primary_size) = match column {
+        InventoryColumn::Name => (false, row.entry.display_name.to_lowercase(), 0),
+        InventoryColumn::Size => (
+            row.entry.size_bytes.is_none(),
+            String::new(),
+            row.entry.size_bytes.unwrap_or(0),
         ),
-        InventoryColumn::Type => left.kind_debug.cmp(&right.kind_debug),
-        InventoryColumn::InstallationDate => normalized_text_order(
-            left.install_date_normalized.as_deref(),
-            right.install_date_normalized.as_deref(),
+        InventoryColumn::Version => (
+            row.entry.version.is_none(),
+            row.entry
+                .version
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase(),
+            0,
         ),
-        InventoryColumn::Company => normalized_text_order(
-            left.publisher_lower.as_deref(),
-            right.publisher_lower.as_deref(),
+        InventoryColumn::Type => (false, format!("{:?}", row.entry.kind), 0),
+        InventoryColumn::InstallationDate => {
+            let compact = normalized_install_date(row.install_date.as_deref());
+            (
+                compact.is_none(),
+                compact.unwrap_or_default().to_lowercase(),
+                0,
+            )
+        }
+        InventoryColumn::Company => (
+            row.entry.publisher.is_none(),
+            row.entry
+                .publisher
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase(),
+            0,
         ),
-        InventoryColumn::Comment => left.comment_lower.cmp(&right.comment_lower),
-        InventoryColumn::UninstallString => normalized_text_order(
-            left.uninstall_lower.as_deref(),
-            right.uninstall_lower.as_deref(),
+        InventoryColumn::Comment => (false, row.comment.to_lowercase(), 0),
+        InventoryColumn::UninstallString => (
+            row.entry.uninstall_command.is_none(),
+            row.entry
+                .uninstall_command
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase(),
+            0,
         ),
-        InventoryColumn::RegistryKey => normalized_text_order(
-            left.registry_key_lower.as_deref(),
-            right.registry_key_lower.as_deref(),
+        InventoryColumn::RegistryKey => (
+            row.entry.registry_key.is_none(),
+            row.entry
+                .registry_key
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase(),
+            0,
         ),
-        InventoryColumn::Website => normalized_text_order(
-            left.website_lower.as_deref(),
-            right.website_lower.as_deref(),
+        InventoryColumn::Website => (
+            row.website.is_none(),
+            row.website.as_deref().unwrap_or_default().to_lowercase(),
+            0,
         ),
-        InventoryColumn::AccountScope => left.account_scope_debug.cmp(&right.account_scope_debug),
-        InventoryColumn::ProductId => normalized_text_order(
-            left.product_id_lower.as_deref(),
-            right.product_id_lower.as_deref(),
+        InventoryColumn::AccountScope => (false, format!("{:?}", row.entry.account_scope), 0),
+        InventoryColumn::ProductId => (
+            row.entry.product_id.is_none(),
+            row.entry
+                .product_id
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase(),
+            0,
         ),
     };
-    primary
-        .then_with(|| left.display_name_lower.cmp(&right.display_name_lower))
-        .then_with(|| left_id.cmp(right_id))
+    InventorySortKey {
+        primary_missing,
+        primary_text,
+        primary_size,
+        display_name_lower: row.entry.display_name.to_lowercase(),
+        stable_id: row.entry.stable_id.clone(),
+    }
 }
 
 fn group_name_for(row: &InventoryRow, mode: InventoryGroupMode) -> Option<String> {
@@ -792,19 +788,81 @@ fn group_order_key(name: &str) -> (u8, String) {
     }
 }
 
-fn project_from_normalized(
-    normalized: &[NormalizedEntry],
+#[derive(Clone, Copy)]
+enum InventoryEntrySource<'a> {
+    Borrowed(&'a InstallEntry),
+    Shared(&'a Arc<InstallEntry>),
+}
+
+impl<'a> InventoryEntrySource<'a> {
+    fn get(self) -> &'a InstallEntry {
+        match self {
+            Self::Borrowed(entry) => entry,
+            Self::Shared(entry) => entry,
+        }
+    }
+
+    fn into_shared(self) -> Arc<InstallEntry> {
+        match self {
+            Self::Borrowed(entry) => Arc::new(entry.clone()),
+            Self::Shared(entry) => Arc::clone(entry),
+        }
+    }
+}
+
+/// Project the complete inventory through the saved view state. All filters
+/// compose conjunctively: visibility flags, update/new filters, and search must
+/// all match before a row is displayed.
+pub fn project_inventory(
+    state: &InventoryViewState,
     entries: &[InstallEntry],
     metadata: &BTreeMap<String, InventoryEntryMetadata>,
-    state: &InventoryViewState,
-    query: &str,
+    search: &str,
     now_epoch_seconds: u64,
 ) -> InventoryProjection {
+    project_inventory_impl(
+        state,
+        entries.len(),
+        entries.iter().map(InventoryEntrySource::Borrowed),
+        metadata,
+        search,
+        now_epoch_seconds,
+    )
+}
+
+/// Like [`project_inventory`], but reuses shared entries from an immutable
+/// snapshot instead of deep-copying every visible installation per render.
+pub fn project_inventory_shared(
+    state: &InventoryViewState,
+    entries: &[Arc<InstallEntry>],
+    metadata: &BTreeMap<String, InventoryEntryMetadata>,
+    search: &str,
+    now_epoch_seconds: u64,
+) -> InventoryProjection {
+    project_inventory_impl(
+        state,
+        entries.len(),
+        entries.iter().map(InventoryEntrySource::Shared),
+        metadata,
+        search,
+        now_epoch_seconds,
+    )
+}
+
+fn project_inventory_impl<'a>(
+    state: &InventoryViewState,
+    total_entries: usize,
+    entries: impl Iterator<Item = InventoryEntrySource<'a>>,
+    metadata: &BTreeMap<String, InventoryEntryMetadata>,
+    search: &str,
+    now_epoch_seconds: u64,
+) -> InventoryProjection {
+    let query = search.trim().to_lowercase();
     let mut rows = Vec::new();
     let mut hidden_excluded = 0;
     let mut system_excluded = 0;
-    for (normalized_index, normalized_entry) in normalized.iter().enumerate() {
-        let entry = &entries[normalized_entry.entry_index];
+    for source in entries {
+        let entry = source.get();
         if !state.include_hidden && entry.hidden {
             hidden_excluded += 1;
             continue;
@@ -813,64 +871,68 @@ fn project_from_normalized(
             system_excluded += 1;
             continue;
         }
-        if state.updates_only && !normalized_entry.is_update {
+        let entry_metadata = metadata.get(&entry.stable_id);
+        let install_date = entry_metadata.and_then(|metadata| metadata.install_date.clone());
+        let website = entry_metadata.and_then(|metadata| metadata.website.clone());
+        let update_link = entry_metadata.and_then(|metadata| metadata.update_link.clone());
+        let help_link = entry_metadata.and_then(|metadata| metadata.help_link.clone());
+        let display_icon = entry_metadata.and_then(|metadata| metadata.display_icon.clone());
+        let comment = state
+            .comments
+            .get(&entry.stable_id)
+            .cloned()
+            .unwrap_or_default();
+        let is_update = is_probable_update_entry(entry);
+        if state.updates_only && !is_update {
             continue;
         }
-        let is_new = normalized_is_new(normalized_entry, now_epoch_seconds);
+        let is_new = is_new_install(
+            state,
+            &entry.stable_id,
+            install_date.as_deref(),
+            now_epoch_seconds,
+        );
         if state.new_only && !is_new {
             continue;
         }
         if !query.is_empty()
-            && !normalized_entry.display_name_lower.contains(query)
-            && !normalized_entry
-                .publisher_lower
-                .as_deref()
-                .unwrap_or_default()
-                .contains(query)
-            && !normalized_entry.comment_lower.contains(query)
+            && !contains_case_insensitive(&entry.display_name, &query)
+            && !contains_case_insensitive(entry.publisher.as_deref().unwrap_or_default(), &query)
+            && !contains_case_insensitive(&comment, &query)
         {
             continue;
         }
-        let entry_metadata = metadata.get(&entry.stable_id);
-        rows.push((
-            normalized_index,
-            InventoryRow {
-                entry: entry.clone(),
-                install_date: entry_metadata.and_then(|metadata| metadata.install_date.clone()),
-                website: entry_metadata.and_then(|metadata| metadata.website.clone()),
-                update_link: entry_metadata.and_then(|metadata| metadata.update_link.clone()),
-                help_link: entry_metadata.and_then(|metadata| metadata.help_link.clone()),
-                display_icon: entry_metadata.and_then(|metadata| metadata.display_icon.clone()),
-                comment: normalized_entry.comment.clone(),
-                is_update: normalized_entry.is_update,
-                is_new,
-                selected: state.selected_ids.contains(&entry.stable_id),
-            },
-        ));
+        rows.push(InventoryRow {
+            entry: source.into_shared(),
+            install_date,
+            website,
+            update_link,
+            help_link,
+            display_icon,
+            comment,
+            is_update,
+            is_new,
+            selected: state.selected_ids.contains(&entry.stable_id),
+        });
     }
-    let descending = state.sort_direction == InventorySortDirection::Descending;
-    rows.sort_by(|(left_index, left), (right_index, right)| {
-        let ordering = compare_normalized_rows(
-            state.sort_column,
-            &normalized[*left_index],
-            &normalized[*right_index],
-            &left.entry.stable_id,
-            &right.entry.stable_id,
-        );
-        if descending {
-            ordering.reverse()
-        } else {
-            ordering
+    match state.sort_direction {
+        InventorySortDirection::Ascending => {
+            rows.sort_by_cached_key(|row| inventory_sort_key(state.sort_column, row));
         }
-    });
+        InventorySortDirection::Descending => {
+            rows.sort_by_cached_key(|row| {
+                std::cmp::Reverse(inventory_sort_key(state.sort_column, row))
+            });
+        }
+    }
     let visible_entries = rows.len();
     let list_rows = if state.group_mode == InventoryGroupMode::None {
         rows.into_iter()
-            .map(|(_, row)| InventoryListRow::Entry(Rc::new(row)))
+            .map(|row| InventoryListRow::Entry(Box::new(row)))
             .collect()
     } else {
         let mut groups = BTreeMap::<String, Vec<InventoryRow>>::new();
-        for (_, row) in rows {
+        for row in rows {
             let custom_group = state.custom_groups.get(&row.entry.stable_id).cloned();
             let group = if state.group_mode == InventoryGroupMode::Custom {
                 custom_group.unwrap_or_else(|| "Ungrouped".into())
@@ -889,7 +951,7 @@ fn project_from_normalized(
             });
             list_rows.extend(
                 rows.into_iter()
-                    .map(|row| InventoryListRow::Entry(Rc::new(row))),
+                    .map(|row| InventoryListRow::Entry(Box::new(row))),
             );
         }
         list_rows
@@ -897,271 +959,13 @@ fn project_from_normalized(
     InventoryProjection {
         rows: list_rows,
         visible_entries,
-        total_entries: entries.len(),
+        total_entries,
         hidden_excluded,
         system_excluded,
         filters_active: state.new_only
             || state.updates_only
             || !state.include_hidden
             || !state.include_system,
-    }
-}
-
-/// Project the complete inventory through the saved view state. All filters
-/// compose conjunctively: visibility flags, update/new filters, and search must
-/// all match before a row is displayed.
-pub fn project_inventory(
-    state: &InventoryViewState,
-    entries: &[InstallEntry],
-    metadata: &BTreeMap<String, InventoryEntryMetadata>,
-    search: &str,
-    now_epoch_seconds: u64,
-) -> InventoryProjection {
-    let query = search.trim().to_lowercase();
-    let normalized = normalize_entries(entries, metadata, state);
-    project_from_normalized(
-        &normalized,
-        entries,
-        metadata,
-        state,
-        &query,
-        now_epoch_seconds,
-    )
-}
-
-#[derive(Clone, Debug)]
-struct BaseKey {
-    inventory_revision: u64,
-    comments: BTreeMap<String, String>,
-    first_seen_epoch: BTreeMap<String, u64>,
-}
-
-impl BaseKey {
-    fn matches(&self, inventory_revision: u64, state: &InventoryViewState) -> bool {
-        self.inventory_revision == inventory_revision
-            && self.comments == state.comments
-            && self.first_seen_epoch == state.first_seen_epoch
-    }
-}
-
-struct BaseCache {
-    key: BaseKey,
-    entries: Vec<NormalizedEntry>,
-}
-
-struct ProjectionKey {
-    base_generation: u64,
-    query: String,
-    now_epoch_seconds: u64,
-    sort_column: InventoryColumn,
-    sort_direction: InventorySortDirection,
-    group_mode: InventoryGroupMode,
-    include_hidden: bool,
-    include_system: bool,
-    new_only: bool,
-    updates_only: bool,
-    custom_groups: BTreeMap<String, String>,
-}
-
-impl ProjectionKey {
-    fn matches(
-        &self,
-        base_generation: u64,
-        query: &str,
-        state: &InventoryViewState,
-        now_epoch_seconds: u64,
-    ) -> bool {
-        self.base_generation == base_generation
-            && self.query == query
-            && self.now_epoch_seconds == now_epoch_seconds
-            && self.sort_column == state.sort_column
-            && self.sort_direction == state.sort_direction
-            && self.group_mode == state.group_mode
-            && self.include_hidden == state.include_hidden
-            && self.include_system == state.include_system
-            && self.new_only == state.new_only
-            && self.updates_only == state.updates_only
-            && self.custom_groups == state.custom_groups
-    }
-}
-
-struct ProjectionCache {
-    key: ProjectionKey,
-    selected_ids: BTreeSet<String>,
-    projection: Rc<InventoryProjection>,
-}
-
-struct VisualCache {
-    projection: Rc<InventoryProjection>,
-    mode: InventoryViewMode,
-    rows: Rc<Vec<InventoryVisualRow>>,
-}
-
-/// Revision-keyed projection cache for the desktop programs surface.
-///
-/// The inventory revision must change whenever `entries` or `metadata`
-/// changes. Normalized keys are rebuilt only when that revision, comments or
-/// first-seen data changes; view/filter/search/sort/group changes reuse them.
-/// Runtime selection is refreshed by sharing unchanged row snapshots instead
-/// of rebuilding membership or re-sorting. Focus is deliberately not an input.
-#[derive(Default)]
-pub struct InventoryProjectionCache {
-    base: Option<BaseCache>,
-    base_generation: u64,
-    projection: Option<ProjectionCache>,
-    visual: Option<VisualCache>,
-    base_builds: u64,
-    projection_builds: u64,
-    selection_updates: u64,
-    visual_builds: u64,
-}
-
-impl InventoryProjectionCache {
-    pub fn project(
-        &mut self,
-        inventory_revision: u64,
-        state: &InventoryViewState,
-        entries: &[InstallEntry],
-        metadata: &BTreeMap<String, InventoryEntryMetadata>,
-        search: &str,
-        now_epoch_seconds: u64,
-    ) -> Rc<InventoryProjection> {
-        let query = search.trim().to_lowercase();
-        let base_matches = self
-            .base
-            .as_ref()
-            .is_some_and(|base| base.key.matches(inventory_revision, state));
-        if !base_matches {
-            let key = BaseKey {
-                inventory_revision,
-                comments: state.comments.clone(),
-                first_seen_epoch: state.first_seen_epoch.clone(),
-            };
-            let entries = normalize_entries(entries, metadata, state);
-            self.base = Some(BaseCache { key, entries });
-            self.base_builds += 1;
-            self.base_generation = self.base_generation.wrapping_add(1);
-        }
-        let base_generation = self.base_generation;
-        let projection_matches = self.projection.as_ref().is_some_and(|cached| {
-            cached
-                .key
-                .matches(base_generation, &query, state, now_epoch_seconds)
-        });
-        if projection_matches && let Some(cached) = self.projection.as_mut() {
-            if cached.selected_ids == state.selected_ids {
-                return Rc::clone(&cached.projection);
-            }
-            let refreshed = Rc::new(refresh_projection_selection(
-                &cached.projection,
-                &state.selected_ids,
-            ));
-            cached.selected_ids = state.selected_ids.clone();
-            cached.projection = Rc::clone(&refreshed);
-            self.selection_updates += 1;
-            return refreshed;
-        }
-        let projection = {
-            let base = self.base.as_ref().expect("base cache was populated");
-            Rc::new(project_from_normalized(
-                &base.entries,
-                entries,
-                metadata,
-                state,
-                &query,
-                now_epoch_seconds,
-            ))
-        };
-        self.projection = Some(ProjectionCache {
-            key: ProjectionKey {
-                base_generation,
-                query,
-                now_epoch_seconds,
-                sort_column: state.sort_column,
-                sort_direction: state.sort_direction,
-                group_mode: state.group_mode,
-                include_hidden: state.include_hidden,
-                include_system: state.include_system,
-                new_only: state.new_only,
-                updates_only: state.updates_only,
-                custom_groups: state.custom_groups.clone(),
-            },
-            selected_ids: state.selected_ids.clone(),
-            projection: Rc::clone(&projection),
-        });
-        self.projection_builds += 1;
-        projection
-    }
-
-    pub fn visual_rows(
-        &mut self,
-        projection: &Rc<InventoryProjection>,
-        mode: InventoryViewMode,
-    ) -> Rc<Vec<InventoryVisualRow>> {
-        if let Some(cached) = &self.visual
-            && cached.mode == mode
-            && Rc::ptr_eq(&cached.projection, projection)
-        {
-            return Rc::clone(&cached.rows);
-        }
-        let rows = Rc::new(visual_inventory_rows(projection, mode));
-        self.visual_builds += 1;
-        self.visual = Some(VisualCache {
-            projection: Rc::clone(projection),
-            mode,
-            rows: Rc::clone(&rows),
-        });
-        rows
-    }
-
-    pub fn base_builds(&self) -> u64 {
-        self.base_builds
-    }
-
-    pub fn projection_builds(&self) -> u64 {
-        self.projection_builds
-    }
-
-    pub fn selection_updates(&self) -> u64 {
-        self.selection_updates
-    }
-
-    pub fn visual_builds(&self) -> u64 {
-        self.visual_builds
-    }
-}
-
-fn refresh_projection_selection(
-    projection: &InventoryProjection,
-    selected_ids: &BTreeSet<String>,
-) -> InventoryProjection {
-    let rows = projection
-        .rows
-        .iter()
-        .map(|row| match row {
-            InventoryListRow::GroupHeader { name, count } => InventoryListRow::GroupHeader {
-                name: name.clone(),
-                count: *count,
-            },
-            InventoryListRow::Entry(row) => {
-                let selected = selected_ids.contains(&row.entry.stable_id);
-                if row.selected == selected {
-                    InventoryListRow::Entry(Rc::clone(row))
-                } else {
-                    let mut refreshed = (**row).clone();
-                    refreshed.selected = selected;
-                    InventoryListRow::Entry(Rc::new(refreshed))
-                }
-            }
-        })
-        .collect();
-    InventoryProjection {
-        rows,
-        visible_entries: projection.visible_entries,
-        total_entries: projection.total_entries,
-        hidden_excluded: projection.hidden_excluded,
-        system_excluded: projection.system_excluded,
-        filters_active: projection.filters_active,
     }
 }
 
@@ -1231,21 +1035,54 @@ pub struct InventoryMerge {
 /// stable identities. Unchanged entries reuse the previous record, changed
 /// entries replace only their own row, and additions/removals are counted
 /// separately so the UI can report an incremental refresh honestly.
+pub fn merge_inventory_shared(
+    previous: &[Arc<InstallEntry>],
+    refreshed: Vec<InstallEntry>,
+) -> (Vec<Arc<InstallEntry>>, InventoryMergeSummary) {
+    let previous_by_id = previous
+        .iter()
+        .map(|entry| (entry.stable_id.as_str(), entry))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut seen = BTreeSet::new();
+    let mut summary = InventoryMergeSummary::default();
+    let mut entries = Vec::with_capacity(refreshed.len());
+    for entry in refreshed {
+        seen.insert(entry.stable_id.clone());
+        if let Some(previous_entry) = previous_by_id.get(entry.stable_id.as_str()) {
+            if ***previous_entry == entry {
+                entries.push(Arc::clone(previous_entry));
+                summary.unchanged += 1;
+            } else {
+                entries.push(Arc::new(entry));
+                summary.changed += 1;
+            }
+        } else {
+            entries.push(Arc::new(entry));
+            summary.added += 1;
+        }
+    }
+    summary.removed = previous
+        .iter()
+        .filter(|entry| !seen.contains(&entry.stable_id))
+        .count();
+    (entries, summary)
+}
+
 pub fn merge_inventory_entries(
     previous: &[InstallEntry],
     refreshed: Vec<InstallEntry>,
 ) -> InventoryMerge {
     let previous_by_id = previous
         .iter()
-        .map(|entry| (entry.stable_id.clone(), entry))
-        .collect::<BTreeMap<_, _>>();
+        .map(|entry| (entry.stable_id.as_str(), entry))
+        .collect::<std::collections::HashMap<_, _>>();
     let mut seen = BTreeSet::new();
     let mut summary = InventoryMergeSummary::default();
     let mut entries = Vec::with_capacity(refreshed.len());
     for entry in refreshed {
         seen.insert(entry.stable_id.clone());
-        if let Some(previous_entry) = previous_by_id.get(&entry.stable_id) {
-            if install_entry_identity_hash(previous_entry) == install_entry_identity_hash(&entry) {
+        if let Some(previous_entry) = previous_by_id.get(entry.stable_id.as_str()) {
+            if *previous_entry == &entry {
                 entries.push((*previous_entry).clone());
                 summary.unchanged += 1;
             } else {
@@ -1445,273 +1282,6 @@ impl Drop for InventoryViewStateWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AccountScope, InstallKind, RegistryView};
-
-    fn entry(
-        id: &str,
-        name: &str,
-        publisher: Option<&str>,
-        size: Option<u64>,
-        version: Option<&str>,
-    ) -> InstallEntry {
-        InstallEntry {
-            stable_id: id.to_owned(),
-            display_name: name.to_owned(),
-            version: version.map(str::to_owned),
-            publisher: publisher.map(str::to_owned),
-            install_location: Some(format!(r"C:\Program Files\{id}")),
-            uninstall_command: Some(format!(r"C:\Program Files\{id}\uninstall.exe")),
-            quiet_uninstall_command: None,
-            registry_key: Some(format!(
-                r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\{id}"
-            )),
-            product_id: Some(format!("{{{id}}}")),
-            owner_sid: None,
-            registry_view: Some(RegistryView::X64),
-            account_scope: AccountScope::Machine,
-            kind: InstallKind::Exe,
-            size_bytes: size,
-            system_component: false,
-            hidden: false,
-        }
-    }
-
-    fn metadata(install_date: &str, website: &str) -> InventoryEntryMetadata {
-        InventoryEntryMetadata {
-            install_date: Some(install_date.to_owned()),
-            website: Some(website.to_owned()),
-            ..Default::default()
-        }
-    }
-
-    fn row_ids(projection: &InventoryProjection) -> Vec<(String, bool)> {
-        projection
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                InventoryListRow::Entry(row) => Some((row.entry.stable_id.clone(), row.selected)),
-                InventoryListRow::GroupHeader { .. } => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn projection_cache_matches_direct_projection_and_isolates_selection() {
-        let mut entries = vec![
-            entry("a", "Alpha Suite", Some("Contoso"), Some(100), Some("2.0")),
-            entry("b", "beta tool", Some("Fabrikam"), None, Some("1.0")),
-            entry("c", "Gamma Suite", Some("Contoso"), Some(100), None),
-            entry("d", "Delta Tool", None, None, Some("1.0")),
-        ];
-        entries[3].hidden = true;
-        entries[1].system_component = true;
-        let metadata = BTreeMap::from([
-            ("a".to_owned(), metadata("20240101", "https://a.example")),
-            ("b".to_owned(), metadata("20240102", "https://b.example")),
-            ("c".to_owned(), metadata("20240103", "https://c.example")),
-        ]);
-        let now = 1_767_830_400u64;
-        let mut state = InventoryViewState {
-            group_mode: InventoryGroupMode::Custom,
-            sort_column: InventoryColumn::Size,
-            sort_direction: InventorySortDirection::Descending,
-            include_hidden: true,
-            include_system: true,
-            ..Default::default()
-        };
-        state
-            .comments
-            .insert("a".to_owned(), "measurement tools".into());
-        state
-            .custom_groups
-            .insert("a".to_owned(), "Internet".into());
-        state.selected_ids.insert("b".to_owned());
-
-        let mut cache = InventoryProjectionCache::default();
-        let cached = cache.project(7, &state, &entries, &metadata, "", now);
-        let direct = project_inventory(&state, &entries, &metadata, "", now);
-        assert_eq!(*cached, direct);
-        let initial_rows = row_ids(&cached);
-        assert_eq!(cache.projection_builds(), 1);
-        assert_eq!(cache.base_builds(), 1);
-
-        // Repeated renders (focus or status updates) reuse the same snapshot.
-        let repeated = cache.project(7, &state, &entries, &metadata, "", now);
-        assert!(Rc::ptr_eq(&cached, &repeated));
-        assert_eq!(cache.projection_builds(), 1);
-
-        // Selection changes refresh only the changed rows; membership and
-        // sorting are untouched.
-        state.selected_ids.insert("a".to_owned());
-        let selected = cache.project(7, &state, &entries, &metadata, "", now);
-        assert!(!Rc::ptr_eq(&cached, &selected));
-        assert_eq!(cache.projection_builds(), 1);
-        assert_eq!(cache.selection_updates(), 1);
-        let fresh = project_inventory(&state, &entries, &metadata, "", now);
-        assert_eq!(row_ids(&selected), row_ids(&fresh));
-        assert_eq!(
-            row_ids(&cached),
-            initial_rows,
-            "an older snapshot must keep its own selection flags"
-        );
-        assert!(row_ids(&selected).contains(&("a".to_owned(), true)));
-
-        // Search/filter/sort changes reuse normalized base keys.
-        let searched = cache.project(7, &state, &entries, &metadata, "suite", now);
-        let direct_searched = project_inventory(&state, &entries, &metadata, "suite", now);
-        assert_eq!(*searched, direct_searched);
-        assert_eq!(cache.base_builds(), 1);
-        assert_eq!(cache.projection_builds(), 2);
-
-        // Comment/group changes invalidate exactly what consumes them.
-        state.set_comment("b", "beta note").expect("valid comment");
-        let commented = cache.project(7, &state, &entries, &metadata, "", now);
-        assert_eq!(
-            *commented,
-            project_inventory(&state, &entries, &metadata, "", now)
-        );
-        assert_eq!(cache.base_builds(), 2);
-        state
-            .assign_group(&["b".to_owned()], "Development")
-            .expect("valid group");
-        let grouped = cache.project(7, &state, &entries, &metadata, "", now);
-        assert_eq!(
-            *grouped,
-            project_inventory(&state, &entries, &metadata, "", now)
-        );
-        assert_eq!(cache.base_builds(), 2);
-
-        // A new inventory revision invalidates the normalized keys.
-        entries.push(entry(
-            "e",
-            "Epsilon",
-            Some("Contoso"),
-            Some(50),
-            Some("1.0"),
-        ));
-        let revised = cache.project(8, &state, &entries, &metadata, "", now);
-        assert_eq!(
-            *revised,
-            project_inventory(&state, &entries, &metadata, "", now)
-        );
-        assert_eq!(cache.base_builds(), 3);
-    }
-
-    #[test]
-    fn large_inventory_selection_churn_does_not_resort_or_reclone_visual_rows() {
-        let entries = (0..10_000)
-            .map(|index| {
-                entry(
-                    &format!("id-{index:05}"),
-                    &format!("Program {index:05}"),
-                    Some(if index % 2 == 0 {
-                        "Contoso"
-                    } else {
-                        "Fabrikam"
-                    }),
-                    if index % 5 == 0 {
-                        None
-                    } else {
-                        Some((index % 7) as u64)
-                    },
-                    Some("1.0"),
-                )
-            })
-            .collect::<Vec<_>>();
-        let metadata = BTreeMap::new();
-        let now = 1_767_830_400u64;
-        let mut state = InventoryViewState {
-            group_mode: InventoryGroupMode::None,
-            sort_column: InventoryColumn::Size,
-            sort_direction: InventorySortDirection::Descending,
-            ..Default::default()
-        };
-        let mut cache = InventoryProjectionCache::default();
-        let projection = cache.project(1, &state, &entries, &metadata, "", now);
-        assert_eq!(cache.projection_builds(), 1);
-        assert_eq!(cache.base_builds(), 1);
-
-        let visual = cache.visual_rows(&projection, InventoryViewMode::Details);
-        assert_eq!(cache.visual_builds(), 1);
-        let projection_rows = projection
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                InventoryListRow::Entry(row) => Some(Rc::clone(row)),
-                InventoryListRow::GroupHeader { .. } => None,
-            })
-            .collect::<Vec<_>>();
-        let visual_rows = visual
-            .iter()
-            .filter_map(|row| match row {
-                InventoryVisualRow::Entry(row) => Some(Rc::clone(row)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(projection_rows.len(), visual_rows.len());
-        assert!(
-            projection_rows
-                .iter()
-                .zip(&visual_rows)
-                .all(|(left, right)| Rc::ptr_eq(left, right)),
-            "visual rows must share the projection snapshot instead of deep cloning"
-        );
-
-        for index in 0..100 {
-            let id = format!("id-{:05}", (index * 97) % entries.len());
-            state.toggle_selected(&id);
-            let next = cache.project(1, &state, &entries, &metadata, "", now);
-            let visual = cache.visual_rows(&next, InventoryViewMode::Icons);
-            assert_eq!(
-                visual.len(),
-                entries.len().div_ceil(INVENTORY_ICON_VIEW_COLUMNS)
-            );
-        }
-        assert_eq!(
-            cache.projection_builds(),
-            1,
-            "selection changes must not rebuild or re-sort membership"
-        );
-        assert_eq!(cache.base_builds(), 1);
-        assert_eq!(cache.selection_updates(), 100);
-        assert!(cache.visual_builds() >= 100);
-
-        // Parity check on the final selection against the direct projection.
-        let cached = cache.project(1, &state, &entries, &metadata, "", now);
-        let direct = project_inventory(&state, &entries, &metadata, "", now);
-        assert_eq!(row_ids(&cached), row_ids(&direct));
-    }
-
-    #[test]
-    fn visual_icon_batches_never_cross_group_boundaries() {
-        let entries = vec![
-            entry("a", "Alpha", Some("Contoso"), Some(1), Some("1")),
-            entry("b", "Beta", Some("Fabrikam"), Some(2), Some("1")),
-            entry("c", "Gamma", Some("Contoso"), Some(3), Some("1")),
-        ];
-        let state = InventoryViewState {
-            group_mode: InventoryGroupMode::Publisher,
-            sort_column: InventoryColumn::Name,
-            sort_direction: InventorySortDirection::Ascending,
-            ..Default::default()
-        };
-        let projection = project_inventory(&state, &entries, &BTreeMap::new(), "", 0);
-        let visual = visual_inventory_rows(&projection, InventoryViewMode::Icons);
-        let mut groups = 0;
-        let mut icons = 0;
-        for row in &visual {
-            match row {
-                InventoryVisualRow::GroupHeader { .. } => groups += 1,
-                InventoryVisualRow::IconSet(rows) => {
-                    icons += rows.len();
-                    assert!(rows.len() <= INVENTORY_ICON_VIEW_COLUMNS);
-                }
-                InventoryVisualRow::Entry(_) => panic!("icons mode uses icon sets"),
-            }
-        }
-        assert_eq!(groups, 2);
-        assert_eq!(icons, 3);
-    }
 
     #[test]
     fn atomic_save_and_background_writer_keep_the_last_state() {

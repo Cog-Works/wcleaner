@@ -1230,6 +1230,14 @@ fn scan_msi_context_records_detailed(
     context: MSIINSTALLCONTEXT,
     user_sid: Option<PCWSTR>,
 ) -> MsiContextRecordScan {
+    scan_msi_context_records_detailed_filtered(context, user_sid, None)
+}
+
+fn scan_msi_context_records_detailed_filtered(
+    context: MSIINSTALLCONTEXT,
+    user_sid: Option<PCWSTR>,
+    product_filter: Option<&str>,
+) -> MsiContextRecordScan {
     let mut saw_success = false;
     let mut records = Vec::new();
     let mut error_status = None;
@@ -1266,6 +1274,14 @@ fn scan_msi_context_records_detailed(
             break;
         }
         saw_success = true;
+        if let Some(filter) = product_filter {
+            let Some(product_id) = wide_string(&product) else {
+                continue;
+            };
+            if !product_id.eq_ignore_ascii_case(filter) {
+                continue;
+            }
+        }
         if let Some(record) = read_msi_source_record(&product, installed_context, &sid_buffer) {
             records.push(record);
         }
@@ -1428,7 +1444,7 @@ pub fn current_process_is_elevated() -> Option<bool> {
     }
 }
 
-pub fn current_user_sid() -> Option<String> {
+fn resolve_current_user_sid() -> Option<String> {
     unsafe {
         // SAFETY: the process token handle is opened, queried, and closed in
         // this scope. The token information buffer is sized from the first
@@ -1460,6 +1476,12 @@ pub fn current_user_sid() -> Option<String> {
         let _ = LocalFree(Some(HLOCAL(string_sid.as_ptr().cast())));
         result
     }
+}
+
+pub fn current_user_sid() -> Option<String> {
+    static SID: std::sync::LazyLock<Option<String>> =
+        std::sync::LazyLock::new(resolve_current_user_sid);
+    SID.clone()
 }
 
 fn optional_string(key: &Key, name: &str) -> Option<String> {
@@ -1621,7 +1643,11 @@ pub fn inspect_msi_product_installations(
     let all_users = w!("s-1-1-0");
     let mut installations = Vec::new();
     let mut enumeration_issues = Vec::new();
-    let machine_scan = scan_msi_context_records_detailed(MSIINSTALLCONTEXT_MACHINE, None);
+    let machine_scan = scan_msi_context_records_detailed_filtered(
+        MSIINSTALLCONTEXT_MACHINE,
+        None,
+        Some(&canonical),
+    );
     if let Some(status) = machine_scan.error_status {
         enumeration_issues.push(MsiEnumerationIssue {
             context: MsiInstallContext::Machine,
@@ -1640,11 +1666,19 @@ pub fn inspect_msi_product_installations(
             MsiInstallContext::UserUnmanaged,
         ),
     ] {
+        let mut all_users_saw_success = false;
         for (user_sid, user_scope) in [
             (Some(all_users), MsiEnumerationUserScope::AllUsers),
             (None, MsiEnumerationUserScope::CurrentUser),
         ] {
-            let scan = scan_msi_context_records_detailed(raw_context, user_sid);
+            if user_scope == MsiEnumerationUserScope::CurrentUser && all_users_saw_success {
+                continue;
+            }
+            let scan =
+                scan_msi_context_records_detailed_filtered(raw_context, user_sid, Some(&canonical));
+            if user_scope == MsiEnumerationUserScope::AllUsers && scan.saw_success {
+                all_users_saw_success = true;
+            }
             if let Some(status) = scan.error_status {
                 enumeration_issues.push(MsiEnumerationIssue {
                     context: install_context,
@@ -2318,6 +2352,17 @@ fn decode_registry_value_text(value_type: u32, data: &[u8]) -> String {
     data.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn collect_registry_scan_values(key: &Key) -> Result<Vec<(String, String)>, String> {
+    let values = key.values().map_err(|error| error.to_string())?;
+    Ok(values
+        .map(|(name, value)| {
+            let text = String::try_from(value.clone())
+                .unwrap_or_else(|_| wcleaner_core::hex_lower(value.as_ref()));
+            (name, text)
+        })
+        .collect())
+}
+
 impl wcleaner_scanner::RegistryProvider for WindowsRegistryProvider {
     fn subkeys(&self, view: &RegistryView, key_path: &str) -> Result<Vec<String>, String> {
         let key = open_registry_scan_path(view, key_path)?;
@@ -2328,19 +2373,24 @@ impl wcleaner_scanner::RegistryProvider for WindowsRegistryProvider {
 
     fn values(&self, view: &RegistryView, key_path: &str) -> Result<Vec<(String, String)>, String> {
         let key = open_registry_scan_path(view, key_path)?;
-        let values = key.values().map_err(|error| error.to_string())?;
-        Ok(values
-            .map(|(name, value)| {
-                let text = String::try_from(value.clone()).unwrap_or_else(|_| {
-                    value
-                        .as_ref()
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>()
-                });
-                (name, text)
-            })
-            .collect())
+        collect_registry_scan_values(&key)
+    }
+
+    fn key_contents(
+        &self,
+        view: &RegistryView,
+        key_path: &str,
+    ) -> wcleaner_scanner::RegistryKeyContents {
+        let key = match open_registry_scan_path(view, key_path) {
+            Ok(key) => key,
+            Err(error) => return (Err(error.clone()), Err(error)),
+        };
+        let subkeys = key
+            .keys()
+            .map(|keys| keys.collect())
+            .map_err(|error| error.to_string());
+        let values = collect_registry_scan_values(&key);
+        (subkeys, values)
     }
 
     fn values_readable(&self, view: &RegistryView, key_path: &str) -> Result<(), String> {
@@ -2488,6 +2538,32 @@ pub fn registry_value_names_if_present(
     Ok(Some(values.map(|(name, _)| name).collect()))
 }
 
+pub struct RegistryKeyContents {
+    pub values: Result<Vec<String>, String>,
+    pub subkeys: Result<Vec<String>, String>,
+}
+
+/// Read value names and subkey names with a single registry key open.
+pub fn registry_key_contents_if_present(
+    view: &RegistryView,
+    key_path: &str,
+) -> Result<Option<RegistryKeyContents>, String> {
+    let key = match open_registry_path_raw(view, key_path, false) {
+        Ok(key) => key,
+        Err(error) if registry_error_is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let subkeys = key
+        .keys()
+        .map(|keys| keys.collect())
+        .map_err(|error| error.to_string());
+    let values = key
+        .values()
+        .map(|values| values.map(|(name, _)| name).collect())
+        .map_err(|error| error.to_string());
+    Ok(Some(RegistryKeyContents { values, subkeys }))
+}
+
 pub fn registry_string_value_if_present(
     view: &RegistryView,
     key_path: &str,
@@ -2498,15 +2574,14 @@ pub fn registry_string_value_if_present(
         Err(error) if registry_error_is_not_found(&error) => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    let values = key.values().map_err(|error| error.to_string())?;
-    for (name, value) in values {
-        if name.eq_ignore_ascii_case(value_name) {
-            return String::try_from(value)
-                .map(Some)
-                .map_err(|error| format!("registry value is not a string: {error}"));
-        }
-    }
-    Ok(None)
+    let value = match key.get_value(value_name) {
+        Ok(value) => value,
+        Err(error) if registry_error_is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    String::try_from(value)
+        .map(Some)
+        .map_err(|error| format!("registry value is not a string: {error}"))
 }
 
 fn open_registry_scan_path(view: &RegistryView, key_path: &str) -> Result<Key, String> {
@@ -2727,8 +2802,9 @@ fn filetime_to_u64(value: windows_sys::Win32::Foundation::FILETIME) -> u64 {
 fn process_identity_from_handle(
     process: windows_sys::Win32::Foundation::HANDLE,
 ) -> Option<ProcessIdentity> {
-    let mut buffer = vec![0u16; 32_768];
-    let mut length = buffer.len() as u32;
+    let mut stack_buffer = [0u16; 1024];
+    let mut grown_buffer: Vec<u16> = Vec::new();
+    let mut length = stack_buffer.len() as u32;
     let mut creation = windows_sys::Win32::Foundation::FILETIME::default();
     let mut exit = windows_sys::Win32::Foundation::FILETIME::default();
     let mut kernel = windows_sys::Win32::Foundation::FILETIME::default();
@@ -2737,12 +2813,22 @@ fn process_identity_from_handle(
     // output buffers and FILETIME values are owned by this stack frame and
     // outlive the synchronous Windows API calls.
     unsafe {
-        let image_result = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
+        let mut image_result = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
             process,
             0,
-            buffer.as_mut_ptr(),
+            stack_buffer.as_mut_ptr(),
             &mut length,
         );
+        if image_result == 0 && length as usize > stack_buffer.len() {
+            grown_buffer = vec![0u16; length as usize];
+            length = grown_buffer.len() as u32;
+            image_result = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
+                process,
+                0,
+                grown_buffer.as_mut_ptr(),
+                &mut length,
+            );
+        }
         if image_result == 0 || length == 0 {
             return None;
         }
@@ -2756,11 +2842,16 @@ fn process_identity_from_handle(
         if times_result == 0 {
             return None;
         }
+        let executable_path = if grown_buffer.is_empty() {
+            String::from_utf16_lossy(&stack_buffer[..length as usize])
+        } else {
+            String::from_utf16_lossy(&grown_buffer[..length as usize])
+        };
+        Some(ProcessIdentity {
+            executable_path,
+            creation_filetime: filetime_to_u64(creation),
+        })
     }
-    Some(ProcessIdentity {
-        executable_path: String::from_utf16_lossy(&buffer[..length as usize]),
-        creation_filetime: filetime_to_u64(creation),
-    })
 }
 
 pub fn process_is_critical_system(executable_path: &str) -> bool {
@@ -4510,9 +4601,20 @@ fn test_running_processes_override() -> Option<Result<Vec<RunningProcess>, Strin
 }
 
 pub fn try_enumerate_running_processes() -> Result<Vec<RunningProcess>, String> {
+    try_enumerate_running_processes_matching(|_| true)
+}
+
+fn try_enumerate_running_processes_matching(
+    matches: impl Fn(&str) -> bool,
+) -> Result<Vec<RunningProcess>, String> {
     #[cfg(feature = "test-process-enumeration-override")]
     if let Some(processes) = test_running_processes_override() {
-        return processes;
+        return processes.map(|processes| {
+            processes
+                .into_iter()
+                .filter(|process| matches(&process.executable_name))
+                .collect()
+        });
     }
 
     use windows_sys::Win32::System::Diagnostics::ToolHelp;
@@ -4550,11 +4652,14 @@ pub fn try_enumerate_running_processes() -> Result<Vec<RunningProcess>, String> 
                 .iter()
                 .position(|character| *character == 0)
                 .unwrap_or(entry.szExeFile.len());
-            processes.push(RunningProcess {
-                process_id: entry.th32ProcessID,
-                executable_name: String::from_utf16_lossy(&entry.szExeFile[..end]),
-                executable_path: hunter_process_path(entry.th32ProcessID),
-            });
+            let executable_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            if matches(&executable_name) {
+                processes.push(RunningProcess {
+                    process_id: entry.th32ProcessID,
+                    executable_name,
+                    executable_path: hunter_process_path(entry.th32ProcessID),
+                });
+            }
             entry = ToolHelp::PROCESSENTRY32W {
                 dwSize: std::mem::size_of::<ToolHelp::PROCESSENTRY32W>() as u32,
                 ..Default::default()
@@ -4585,10 +4690,7 @@ pub fn try_browser_processes_running(
         wcleaner_browser::BrowserKind::Opera => "opera.exe",
         wcleaner_browser::BrowserKind::InternetExplorer => "iexplore.exe",
     };
-    Ok(try_enumerate_running_processes()?
-        .into_iter()
-        .filter(|process| process.executable_name.eq_ignore_ascii_case(executable))
-        .collect())
+    try_enumerate_running_processes_matching(|name| name.eq_ignore_ascii_case(executable))
 }
 
 pub fn browser_processes_running(browser: &wcleaner_browser::BrowserKind) -> Vec<RunningProcess> {
@@ -4733,17 +4835,35 @@ fn long_path_name(path: &std::path::Path) -> Option<std::path::PathBuf> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
-    let mut output = vec![0u16; 32768];
-    // SAFETY: `input` is null-terminated UTF-16 and `output` is writable for
-    // the exact element capacity passed to the synchronous API. Only the
+    let mut stack_buffer = [0u16; 1024];
+    // SAFETY: `input` is null-terminated UTF-16 and `stack_buffer` is writable
+    // for the exact element capacity passed to the synchronous API. Only the
     // returned in-bounds initialized prefix is read.
+    let length = unsafe {
+        GetLongPathNameW(
+            input.as_ptr(),
+            stack_buffer.as_mut_ptr(),
+            stack_buffer.len() as u32,
+        )
+    };
+    if length == 0 {
+        return None;
+    }
+    if (length as usize) < stack_buffer.len() {
+        return Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+            &stack_buffer[..length as usize],
+        )));
+    }
+    let mut grown = vec![0u16; length as usize + 1];
+    // SAFETY: `input` is null-terminated UTF-16 and `grown` is writable for
+    // the exact element capacity passed to the synchronous API.
     let length =
-        unsafe { GetLongPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) };
-    if length == 0 || length as usize >= output.len() {
+        unsafe { GetLongPathNameW(input.as_ptr(), grown.as_mut_ptr(), grown.len() as u32) };
+    if length == 0 || length as usize >= grown.len() {
         None
     } else {
         Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
-            &output[..length as usize],
+            &grown[..length as usize],
         )))
     }
 }
@@ -6407,31 +6527,113 @@ pub fn file_attributes_of(path: &std::path::Path) -> u32 {
 }
 
 pub fn reparse_point_target(path: &std::path::Path) -> Result<(bool, String), String> {
-    // Narrow adapter: PowerShell reads the reparse target without following it.
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
+    use windows::core::PCWSTR;
+
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+    fn utf16_field(buffer: &[u8], base: usize, offset: u16, length: u16) -> String {
+        let start = base + offset as usize;
+        let end = start.saturating_add(length as usize).min(buffer.len());
+        if start >= end {
+            return String::new();
+        }
+        let mut units = Vec::with_capacity((end - start) / 2);
+        let mut index = start;
+        while index + 1 < end {
+            units.push(u16::from_le_bytes([buffer[index], buffer[index + 1]]));
+            index += 2;
+        }
+        String::from_utf16_lossy(&units)
+    }
+
     let path_text = path.display().to_string();
     if path_text.len() > 1024 || path_text.contains('\n') || path_text.contains('\r') {
         return Err("reparse path rejected".to_string());
     }
-    let escaped = path_text.replace('\'', "''");
-    let script = format!(
-        "$i = Get-Item -LiteralPath '{escaped}' -Force; if ($i.LinkType) {{ Write-Output $i.LinkType; Write-Output ($i.Target -join '|') }} else {{ Write-Output 'NOT-REPARSE' }}"
-    );
-    let output = background_powershell::output(&script, &[])
-        .map_err(|error| format!("reparse query spawn failed: {error}"))?;
-    if !output.status.success() {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0x4000_0000,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|error| format!("reparse query open failed: {error}"))?;
+    if handle == INVALID_HANDLE_VALUE {
         return Err(format!(
-            "reparse query failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "reparse query open failed: {}",
+            std::io::Error::last_os_error()
         ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut lines = stdout.lines();
-    let kind = lines.next().unwrap_or("").trim();
-    match kind {
-        "Junction" => Ok((true, lines.next().unwrap_or("").trim().to_string())),
-        "SymbolicLink" => Ok((false, lines.next().unwrap_or("").trim().to_string())),
-        other => Err(format!("not a reparse point: {other}")),
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut returned = 0u32;
+    let result = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            None,
+            0,
+            Some(buffer.as_mut_ptr() as *mut _),
+            buffer.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    // SAFETY: handle was opened above and is closed exactly once here.
+    unsafe {
+        let _ = CloseHandle(handle);
     }
+    result.map_err(|error| format!("FSCTL_GET_REPARSE_POINT failed: {error}"))?;
+    let available = (returned as usize).min(buffer.len());
+    if available < 8 {
+        return Err("not a reparse point: truncated buffer".into());
+    }
+    let tag = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+    let (is_junction, base) = match tag {
+        IO_REPARSE_TAG_MOUNT_POINT => (true, 16usize),
+        IO_REPARSE_TAG_SYMLINK => (false, 20usize),
+        _ => return Err(format!("not a reparse point: tag {tag:#x}")),
+    };
+    if available < base {
+        return Err("not a reparse point: truncated buffer".into());
+    }
+    let substitute_offset = u16::from_le_bytes([buffer[8], buffer[9]]);
+    let substitute_length = u16::from_le_bytes([buffer[10], buffer[11]]);
+    let print_offset = u16::from_le_bytes([buffer[12], buffer[13]]);
+    let print_length = u16::from_le_bytes([buffer[14], buffer[15]]);
+    let print_name = utf16_field(&buffer[..available], base, print_offset, print_length);
+    let substitute_name = utf16_field(
+        &buffer[..available],
+        base,
+        substitute_offset,
+        substitute_length,
+    );
+    let target = if print_name.is_empty() {
+        substitute_name
+            .strip_prefix("\\??\\")
+            .unwrap_or(&substitute_name)
+            .to_string()
+    } else {
+        print_name
+    };
+    Ok((is_junction, target))
 }
 
 pub fn create_junction(link: &std::path::Path, target: &str) -> Result<(), String> {
@@ -8675,8 +8877,8 @@ pub fn cleanup_targets_for_path(
     for child in std::fs::read_dir(path).map_err(|error| error.to_string())? {
         let child = child.map_err(|error| error.to_string())?;
         let child_path = child.path();
-        let metadata = std::fs::symlink_metadata(&child_path).map_err(|error| error.to_string())?;
-        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        let file_type = child.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_dir() && !file_type.is_symlink() {
             targets.push(wcleaner_core::CleanupTarget::Directory {
                 path: child_path.display().to_string(),
             });
@@ -9288,12 +9490,13 @@ pub fn enumerate_startup_entries() -> Vec<StartupEntry> {
         let Ok(values) = key.values() else {
             continue;
         };
+        let approved_states = startup_approved_table(&view, root, suffix);
         for (name, value) in values {
             let command = String::try_from(value).unwrap_or_default();
             if name.is_empty() || command.is_empty() {
                 continue;
             }
-            let (enabled, enabled_detail) = startup_approved_state(&view, root, suffix, &name);
+            let (enabled, enabled_detail) = startup_approved_state(&approved_states, &name);
             entries.push(StartupEntry {
                 id: stable_hex_digest(format!("startup|{key_path}|{view:?}|{name}").as_bytes()),
                 name,
@@ -9819,40 +10022,69 @@ pub fn apply_startup_state_target(
     }))
 }
 
-fn startup_approved_state(
+struct ServiceHandleGuard(windows::Win32::System::Services::SC_HANDLE);
+
+impl Drop for ServiceHandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns a live service or SCM handle from a successful
+        // Open*/Create* call and closes it exactly once.
+        unsafe {
+            let _ = windows::Win32::System::Services::CloseServiceHandle(self.0);
+        }
+    }
+}
+
+enum StartupApprovedTable {
+    OpenFailed,
+    Unreadable,
+    Values(std::collections::HashMap<String, (bool, String)>),
+}
+
+fn startup_approved_table(
     view: &RegistryView,
     root: &str,
     run_suffix: &str,
-    value_name: &str,
-) -> (bool, String) {
+) -> StartupApprovedTable {
     let leaf = run_suffix.rsplit('\\').next().unwrap_or("Run");
     let approved = format!(
         r"{root}\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{leaf}"
     );
     let Ok(key) = open_registry_path(view, &approved) else {
-        return (true, "no StartupApproved state; treated as enabled".into());
+        return StartupApprovedTable::OpenFailed;
     };
     let Ok(values) = key.values() else {
-        return (
-            true,
-            "StartupApproved state unreadable; treated as enabled".into(),
-        );
+        return StartupApprovedTable::Unreadable;
     };
+    let mut states = std::collections::HashMap::new();
     for (name, value) in values {
-        if !name.eq_ignore_ascii_case(value_name) {
-            continue;
-        }
         let bytes: &[u8] = value.as_ref();
-        return match bytes.first() {
-            Some(3) => (false, "disabled in StartupApproved".into()),
-            Some(2) => (true, "enabled in StartupApproved".into()),
+        let state = match bytes.first() {
+            Some(3) => (false, "disabled in StartupApproved".to_string()),
+            Some(2) => (true, "enabled in StartupApproved".to_string()),
             _ => (
                 true,
-                "unknown StartupApproved state; treated as enabled".into(),
+                "unknown StartupApproved state; treated as enabled".to_string(),
             ),
         };
+        states.insert(name.to_ascii_lowercase(), state);
     }
-    (true, "no StartupApproved entry; treated as enabled".into())
+    StartupApprovedTable::Values(states)
+}
+
+fn startup_approved_state(table: &StartupApprovedTable, value_name: &str) -> (bool, String) {
+    match table {
+        StartupApprovedTable::OpenFailed => {
+            (true, "no StartupApproved state; treated as enabled".into())
+        }
+        StartupApprovedTable::Unreadable => (
+            true,
+            "StartupApproved state unreadable; treated as enabled".into(),
+        ),
+        StartupApprovedTable::Values(states) => states
+            .get(&value_name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| (true, "no StartupApproved entry; treated as enabled".into())),
+    }
 }
 
 fn service_startup_entries() -> Vec<StartupEntry> {
@@ -9868,12 +10100,13 @@ fn service_startup_entries() -> Vec<StartupEntry> {
     let Ok(manager) = manager else {
         return Vec::new();
     };
+    let manager = ServiceHandleGuard(manager);
     let mut bytes_needed = 0u32;
     let mut returned = 0u32;
     let mut resume = 0u32;
     let _ = unsafe {
         EnumServicesStatusExW(
-            manager,
+            manager.0,
             SC_ENUM_PROCESS_INFO,
             SERVICE_WIN32,
             SERVICE_STATE_ALL,
@@ -9893,7 +10126,7 @@ fn service_startup_entries() -> Vec<StartupEntry> {
         returned = 0;
         let result = unsafe {
             EnumServicesStatusExW(
-                manager,
+                manager.0,
                 SC_ENUM_PROCESS_INFO,
                 SERVICE_WIN32,
                 SERVICE_STATE_ALL,
@@ -9912,7 +10145,8 @@ fn service_startup_entries() -> Vec<StartupEntry> {
             };
             let service_name = unsafe { status.lpServiceName.to_string() }.unwrap_or_default();
             let display_name = unsafe { status.lpDisplayName.to_string() }.unwrap_or_default();
-            let (command, start_type) = service_config(manager, &service_name).unwrap_or_default();
+            let (command, start_type) =
+                service_config(manager.0, &service_name).unwrap_or_default();
             let enabled = start_type != SERVICE_DISABLED.0;
             let start_detail = match start_type {
                 value if value == SERVICE_BOOT_START.0 => "boot start",
@@ -9950,6 +10184,55 @@ fn service_config(
     manager: windows::Win32::System::Services::SC_HANDLE,
     service_name: &str,
 ) -> Option<(String, u32)> {
+    let (_, command, start_type) = service_config_details(manager, service_name)?;
+    Some((command, start_type))
+}
+
+/// Look up one service directly through the SCM instead of enumerating every
+/// Run key, startup folder, task, and service for service-only commands.
+pub fn service_startup_entry(service_name: &str) -> Option<StartupEntry> {
+    use windows::Win32::System::Services::{
+        OpenSCManagerW, SC_MANAGER_CONNECT, SERVICE_AUTO_START, SERVICE_BOOT_START,
+        SERVICE_DISABLED, SERVICE_SYSTEM_START,
+    };
+    use windows::core::PCWSTR;
+
+    if service_name.is_empty() {
+        return None;
+    }
+    let manager = ServiceHandleGuard(
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }.ok()?,
+    );
+    let (display_name, command, start_type) = service_config_details(manager.0, service_name)?;
+    let enabled = start_type != SERVICE_DISABLED.0;
+    let start_detail = match start_type {
+        value if value == SERVICE_BOOT_START.0 => "boot start",
+        value if value == SERVICE_SYSTEM_START.0 => "system start",
+        value if value == SERVICE_AUTO_START.0 => "automatic start",
+        value if value == SERVICE_DISABLED.0 => "disabled",
+        _ => "manual or unknown start",
+    };
+    Some(StartupEntry {
+        id: stable_hex_digest(format!("startup-service|{service_name}").as_bytes()),
+        name: if display_name.is_empty() {
+            service_name.to_string()
+        } else {
+            display_name
+        },
+        command,
+        source: format!("service:{service_name}"),
+        account_scope: "machine".into(),
+        registry_view: None,
+        enabled,
+        enabled_detail: start_detail.into(),
+        publisher: None,
+    })
+}
+
+fn service_config_details(
+    manager: windows::Win32::System::Services::SC_HANDLE,
+    service_name: &str,
+) -> Option<(String, String, u32)> {
     use windows::Win32::System::Services::{
         OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SERVICE_QUERY_CONFIG,
     };
@@ -9958,23 +10241,25 @@ fn service_config(
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let service = unsafe {
-        OpenServiceW(
-            manager,
-            windows::core::PCWSTR(service_name_wide.as_ptr()),
-            SERVICE_QUERY_CONFIG,
-        )
-    }
-    .ok()?;
+    let service = ServiceHandleGuard(
+        unsafe {
+            OpenServiceW(
+                manager,
+                windows::core::PCWSTR(service_name_wide.as_ptr()),
+                SERVICE_QUERY_CONFIG,
+            )
+        }
+        .ok()?,
+    );
     let mut needed = 0u32;
-    let _ = unsafe { QueryServiceConfigW(service, None, 0, &mut needed) };
+    let _ = unsafe { QueryServiceConfigW(service.0, None, 0, &mut needed) };
     if needed == 0 {
         return None;
     }
     let mut buffer = vec![0u8; needed as usize];
     let result = unsafe {
         QueryServiceConfigW(
-            service,
+            service.0,
             Some(buffer.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW),
             needed,
             &mut needed,
@@ -9982,8 +10267,9 @@ fn service_config(
     };
     result.ok()?;
     let config = unsafe { (buffer.as_ptr() as *const QUERY_SERVICE_CONFIGW).read_unaligned() };
+    let display_name = unsafe { config.lpDisplayName.to_string() }.unwrap_or_default();
     let command = unsafe { config.lpBinaryPathName.to_string() }.unwrap_or_default();
-    Some((command, config.dwStartType.0))
+    Some((display_name, command, config.dwStartType.0))
 }
 
 pub const SERVICE_START_TYPE_AUTOMATIC: u32 = 2;
@@ -10315,9 +10601,8 @@ pub fn create_service(
     start_type: u32,
 ) -> Result<serde_json::Value, String> {
     use windows::Win32::System::Services::{
-        CloseServiceHandle, CreateServiceW, OpenSCManagerW, OpenServiceW, SC_MANAGER_ALL_ACCESS,
-        SC_MANAGER_CONNECT, SERVICE_ERROR, SERVICE_QUERY_CONFIG, SERVICE_START_TYPE,
-        SERVICE_WIN32_OWN_PROCESS,
+        CreateServiceW, OpenSCManagerW, OpenServiceW, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+        SERVICE_ERROR, SERVICE_QUERY_CONFIG, SERVICE_START_TYPE, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows::core::PCWSTR;
 
@@ -10327,38 +10612,46 @@ pub fn create_service(
     let name_wide = wide(service_name);
     let display_wide = wide(display_name);
     let binary_wide = wide(binary_path);
-    let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-        .map_err(|error| format!("service control manager unavailable: {error}"))?;
-    if unsafe { OpenServiceW(manager, PCWSTR(name_wide.as_ptr()), SERVICE_QUERY_CONFIG) }.is_ok() {
+    let manager = ServiceHandleGuard(
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+            .map_err(|error| format!("service control manager unavailable: {error}"))?,
+    );
+    if let Ok(existing) =
+        unsafe { OpenServiceW(manager.0, PCWSTR(name_wide.as_ptr()), SERVICE_QUERY_CONFIG) }
+    {
+        let _existing = ServiceHandleGuard(existing);
         return Err(format!(
             "service {service_name} already exists; refusing to overwrite"
         ));
     }
-    let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
-        .map_err(|error| format!("service control manager unavailable for creation: {error}"))?;
+    let manager = ServiceHandleGuard(
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }.map_err(
+            |error| format!("service control manager unavailable for creation: {error}"),
+        )?,
+    );
     // SAFETY: all wide strings are valid null-terminated UTF-16 buffers that outlive the
     // call; the manager handle is valid; the returned service handle is closed before return.
-    let service = unsafe {
-        CreateServiceW(
-            manager,
-            PCWSTR(name_wide.as_ptr()),
-            PCWSTR(display_wide.as_ptr()),
-            SERVICE_QUERY_CONFIG,
-            SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_START_TYPE(start_type),
-            SERVICE_ERROR(1),
-            PCWSTR(binary_wide.as_ptr()),
-            PCWSTR::null(),
-            None,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            PCWSTR::null(),
-        )
-    }
-    .map_err(|error| format!("service {service_name} creation failed: {error}"))?;
-    unsafe {
-        let _ = CloseServiceHandle(service);
-    }
+    let service = ServiceHandleGuard(
+        unsafe {
+            CreateServiceW(
+                manager.0,
+                PCWSTR(name_wide.as_ptr()),
+                PCWSTR(display_wide.as_ptr()),
+                SERVICE_QUERY_CONFIG,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_START_TYPE(start_type),
+                SERVICE_ERROR(1),
+                PCWSTR(binary_wide.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+        }
+        .map_err(|error| format!("service {service_name} creation failed: {error}"))?,
+    );
+    drop(service);
     let mut io = WindowsServiceConfigIo;
     let verified = io
         .query_start_type(service_name)
@@ -10381,8 +10674,7 @@ pub fn create_service(
 
 pub fn remove_service(service_name: &str) -> Result<serde_json::Value, String> {
     use windows::Win32::System::Services::{
-        CloseServiceHandle, DeleteService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
-        SERVICE_QUERY_STATUS,
+        DeleteService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
     };
     const DELETE_ACCESS: u32 = 0x0001_0000;
     use windows::core::PCWSTR;
@@ -10395,9 +10687,11 @@ pub fn remove_service(service_name: &str) -> Result<serde_json::Value, String> {
             "service {service_name} is protected as {reason}; removal is refused"
         ));
     }
-    let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-        .map_err(|error| format!("service control manager unavailable: {error}"))?;
-    let Some((binary_command, start_type)) = service_config(manager, service_name) else {
+    let manager = ServiceHandleGuard(
+        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+            .map_err(|error| format!("service control manager unavailable: {error}"))?,
+    );
+    let Some((binary_command, start_type)) = service_config(manager.0, service_name) else {
         return Err(format!(
             "service {service_name} does not exist or cannot be queried"
         ));
@@ -10408,22 +10702,22 @@ pub fn remove_service(service_name: &str) -> Result<serde_json::Value, String> {
         .collect();
     // SAFETY: `name_wide` is a valid null-terminated UTF-16 buffer that outlives the call;
     // the returned service handle is closed before returning.
-    let service = unsafe {
-        OpenServiceW(
-            manager,
-            PCWSTR(name_wide.as_ptr()),
-            DELETE_ACCESS | SERVICE_QUERY_STATUS,
-        )
-    }
-    .map_err(|error| format!("service {service_name} open for deletion failed: {error}"))?;
+    let service = ServiceHandleGuard(
+        unsafe {
+            OpenServiceW(
+                manager.0,
+                PCWSTR(name_wide.as_ptr()),
+                DELETE_ACCESS | SERVICE_QUERY_STATUS,
+            )
+        }
+        .map_err(|error| format!("service {service_name} open for deletion failed: {error}"))?,
+    );
     // SAFETY: `service` is a valid handle with DELETE access; DeleteService either marks
     // the service for deletion or fails atomically.
-    unsafe { DeleteService(service) }
+    unsafe { DeleteService(service.0) }
         .map_err(|error| format!("service {service_name} deletion failed: {error}"))?;
-    unsafe {
-        let _ = CloseServiceHandle(service);
-    }
-    let still_there = service_config(manager, service_name);
+    drop(service);
+    let still_there = service_config(manager.0, service_name);
     let marked_pending = still_there.is_some();
     Ok(serde_json::json!({
         "service_name": service_name,
@@ -10486,9 +10780,11 @@ impl ServiceConfigIo for WindowsServiceConfigIo {
         use windows::Win32::System::Services::{OpenSCManagerW, SC_MANAGER_CONNECT};
         use windows::core::PCWSTR;
 
-        let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-            .map_err(|error| format!("service control manager unavailable: {error}"))?;
-        service_config(manager, service_name)
+        let manager = ServiceHandleGuard(
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+                .map_err(|error| format!("service control manager unavailable: {error}"))?,
+        );
+        service_config(manager.0, service_name)
             .map(|(_, start_type)| start_type)
             .ok_or_else(|| format!("service {service_name} start type query failed"))
     }
@@ -10501,27 +10797,31 @@ impl ServiceConfigIo for WindowsServiceConfigIo {
         };
         use windows::core::PCWSTR;
 
-        let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-            .map_err(|error| format!("service control manager unavailable: {error}"))?;
+        let manager = ServiceHandleGuard(
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+                .map_err(|error| format!("service control manager unavailable: {error}"))?,
+        );
         let service_name_wide: Vec<u16> = service_name
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
         // SAFETY: `service_name_wide` is a valid null-terminated UTF-16 buffer that
         // outlives the call; the returned service handle is closed before returning.
-        let service = unsafe {
-            OpenServiceW(
-                manager,
-                PCWSTR(service_name_wide.as_ptr()),
-                SERVICE_CHANGE_CONFIG | windows::Win32::System::Services::SERVICE_QUERY_CONFIG,
-            )
-        }
-        .map_err(|error| format!("service {service_name} open for change failed: {error}"))?;
+        let service = ServiceHandleGuard(
+            unsafe {
+                OpenServiceW(
+                    manager.0,
+                    PCWSTR(service_name_wide.as_ptr()),
+                    SERVICE_CHANGE_CONFIG | windows::Win32::System::Services::SERVICE_QUERY_CONFIG,
+                )
+            }
+            .map_err(|error| format!("service {service_name} open for change failed: {error}"))?,
+        );
         // SAFETY: all unchanged fields use SERVICE_NO_CHANGE sentinels or null pointers
         // per the ChangeServiceConfigW contract; `service` is a valid handle.
         let changed = unsafe {
             ChangeServiceConfigW(
-                service,
+                service.0,
                 ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
                 SERVICE_START_TYPE(start_type),
                 SERVICE_ERROR(SERVICE_NO_CHANGE),
@@ -10534,9 +10834,7 @@ impl ServiceConfigIo for WindowsServiceConfigIo {
                 PCWSTR::null(),
             )
         };
-        unsafe {
-            let _ = windows::Win32::System::Services::CloseServiceHandle(service);
-        }
+        drop(service);
         changed
             .map_err(|error| format!("service {service_name} start type change failed: {error}"))?;
         Ok(())
@@ -10564,9 +10862,12 @@ fn collect_scheduled_task_entries(
     };
     for child in children.flatten() {
         let path = child.path();
-        if path.is_dir() {
+        let Ok(file_type) = child.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
             collect_scheduled_task_entries(root, &path, depth + 1, entries);
-        } else if path.is_file()
+        } else if file_type.is_file()
             && let Some(entry) = scheduled_task_entry(root, &path)
         {
             entries.push(entry);
@@ -10805,6 +11106,41 @@ pub fn validate_store_app_removable_with_inventory(
         ));
     }
     Ok(())
+}
+
+/// Validate every store package against one inventory snapshot in linear time.
+/// Building the reverse-dependency index once avoids rescanning all entries for
+/// every rendered package row.
+pub fn store_app_removability_index(
+    entries: &[StoreAppEntry],
+) -> std::collections::HashMap<&str, Result<(), String>> {
+    let mut dependents: std::collections::HashMap<&str, std::collections::BTreeSet<&str>> =
+        std::collections::HashMap::new();
+    for entry in entries {
+        for dependency in &entry.dependencies {
+            if dependency != &entry.package_full_name {
+                dependents
+                    .entry(dependency.as_str())
+                    .or_default()
+                    .insert(entry.package_full_name.as_str());
+            }
+        }
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let result = validate_store_app_removable(entry).and_then(|()| {
+                match dependents.get(entry.package_full_name.as_str()) {
+                    Some(names) if !names.is_empty() => Err(format!(
+                        "package has installed dependents that are not approved for removal: {}",
+                        names.iter().copied().collect::<Vec<_>>().join(", ")
+                    )),
+                    _ => Ok(()),
+                }
+            });
+            (entry.package_full_name.as_str(), result)
+        })
+        .collect()
 }
 
 pub fn order_store_app_removal_batch(
@@ -11299,7 +11635,7 @@ pub use wcleaner_core::windows_tools::{
 };
 
 pub fn windows_tools_catalog() -> Vec<WindowsToolSpec> {
-    wcleaner_core::windows_tools::builtin_windows_tools_catalog()
+    wcleaner_core::windows_tools::builtin_windows_tools_catalog().to_vec()
 }
 
 pub fn windows_product_name() -> Option<String> {
@@ -11352,6 +11688,12 @@ fn native_machine_type() -> Option<u16> {
 }
 
 fn windows_os_architecture() -> String {
+    static ARCHITECTURE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(resolve_windows_os_architecture);
+    ARCHITECTURE.clone()
+}
+
+fn resolve_windows_os_architecture() -> String {
     // GetNativeSystemInfo can report AMD64 to an emulated x64 process.
     if let Some(machine) = native_machine_type() {
         return match machine {
@@ -11405,6 +11747,12 @@ pub fn windows_tools_host_platform() -> wcleaner_core::windows_tools::WindowsToo
 }
 
 fn system_windows_directory() -> Option<std::path::PathBuf> {
+    static DIRECTORY: std::sync::LazyLock<Option<std::path::PathBuf>> =
+        std::sync::LazyLock::new(resolve_system_windows_directory);
+    DIRECTORY.clone()
+}
+
+fn resolve_system_windows_directory() -> Option<std::path::PathBuf> {
     use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     let mut buffer = vec![0u16; 1024];
     // SAFETY: `buffer` is a valid writable UTF-16 buffer whose length is passed
@@ -11851,6 +12199,29 @@ fn append_tool_argument(line: &mut String, argument: &str) {
     line.push('"');
 }
 
+fn console_tool_command(invocation: &WindowsToolLaunchInvocation) -> (String, String) {
+    let mut inner = format!("\"{}\"", invocation.program);
+    for argument in &invocation.arguments {
+        append_tool_argument(&mut inner, argument);
+    }
+    let builtin = wcleaner_core::windows_tools::builtin_windows_tools_catalog()
+        .iter()
+        .any(|spec| spec.id == invocation.tool_id && spec.console_backed);
+    if !builtin {
+        return (invocation.program.clone(), inner);
+    }
+    // Built-in console tools like ipconfig exit immediately. Keep the new
+    // console alive with the fixed command shell so the user can read output
+    // instead of losing it with the window. Custom tools stay direct argv.
+    let cmd = system_tools_directory()
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32"))
+        .join("cmd.exe")
+        .display()
+        .to_string();
+    let line = format!("\"{cmd}\" /d /k \"{inner}\"");
+    (cmd, line)
+}
+
 fn start_console_tool(
     invocation: &WindowsToolLaunchInvocation,
     directory: Option<&str>,
@@ -11860,14 +12231,11 @@ fn start_console_tool(
         CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
     };
 
-    let mut line = format!("\"{}\"", invocation.program);
-    for argument in &invocation.arguments {
-        append_tool_argument(&mut line, argument);
-    }
+    let (program_path, line) = console_tool_command(invocation);
     if line.contains('\0') {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let program = wide_null(&invocation.program);
+    let program = wide_null(&program_path);
     let mut command = wide_null(&line);
     let directory = directory.map(wide_null);
     // Leave STARTF_USESTDHANDLES unset so Windows supplies the new console's
@@ -12332,14 +12700,12 @@ pub fn office_processes_running() -> Vec<RunningProcess> {
         "visio.exe",
         "winproj.exe",
     ];
-    enumerate_running_processes()
-        .into_iter()
-        .filter(|process| {
-            OFFICE_EXECUTABLES
-                .iter()
-                .any(|name| process.executable_name.eq_ignore_ascii_case(name))
-        })
-        .collect()
+    try_enumerate_running_processes_matching(|name| {
+        OFFICE_EXECUTABLES
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+    })
+    .unwrap_or_default()
 }
 
 fn office_file_mru_value_is_history(value_name: &str) -> bool {
@@ -13762,6 +14128,46 @@ mod registry_encoding_tests {
     }
 
     #[test]
+    fn builtin_console_tools_keep_the_console_open_after_exit() {
+        let invocation = WindowsToolLaunchInvocation {
+            tool_id: "network-information".into(),
+            program: r"C:\Windows\System32\ipconfig.exe".into(),
+            arguments: vec!["/all".into()],
+            requires_elevation: false,
+            changes_system_state: false,
+            capability_changes_system_state: false,
+            confirmation_required: false,
+            console_backed: true,
+            repair_capable: false,
+            side_effect: String::new(),
+            completion_behavior: String::new(),
+            launch_is_completion: false,
+            check_disk_mode: wcleaner_core::windows_tools::CheckDiskMode::ReadOnly,
+            check_disk_volume: None,
+        };
+        let (program, line) = crate::console_tool_command(&invocation);
+        assert!(
+            program.to_ascii_lowercase().ends_with("cmd.exe"),
+            "{program}"
+        );
+        assert!(line.contains("/d /k"), "{line}");
+        assert!(
+            line.contains(r#""C:\Windows\System32\ipconfig.exe" /all"#),
+            "{line}"
+        );
+
+        let custom = WindowsToolLaunchInvocation {
+            tool_id: "fixture-tool".into(),
+            program: r"C:\Tools\fixture.exe".into(),
+            arguments: vec!["--read-only".into()],
+            ..invocation
+        };
+        let (program, line) = crate::console_tool_command(&custom);
+        assert_eq!(program, r"C:\Tools\fixture.exe");
+        assert_eq!(line, r#""C:\Tools\fixture.exe" --read-only"#);
+    }
+
+    #[test]
     fn console_windows_tools_get_a_visible_console() {
         let tools = windows_tools_catalog();
         for id in [
@@ -13811,6 +14217,20 @@ mod registry_encoding_tests {
         assert!(
             crate::hunter_matches_for_path(r"c:\program files\fixture-other\app.exe", &entries)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn hunter_matching_requires_install_location_evidence() {
+        let mut entry = resolved_identity_fixture();
+        entry.install_location = None;
+        let entries = vec![entry];
+        assert!(
+            crate::hunter_matches_for_path(
+                r"C:\Program Files\Steam\bin\cef\steamwebhelper.exe",
+                &entries
+            )
+            .is_empty()
         );
     }
 

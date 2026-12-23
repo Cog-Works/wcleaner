@@ -1,21 +1,21 @@
 """Offline checks: these fixtures contain headers only, never runnable programs."""
 from contextlib import redirect_stdout
-from io import StringIO
-from pathlib import Path
-from unittest import TestCase, main
-from unittest.mock import patch
 import hashlib
+from io import StringIO
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import TestCase, main
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 import zipfile
 
-import store_candidate as pack
 from release_version import view
+import store_candidate as pack
 
 
 class StorePackageTests(TestCase):

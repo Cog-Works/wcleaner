@@ -400,10 +400,19 @@ fn scan_breakdown(inventory: &JunkInventory, language: &str) -> View {
 pub(crate) fn junk_header_tools(exec: &Option<Rc<DesktopExec>>, language: &str) -> View {
     let c = colors();
     // The host scans configured temp roots, not a selected whole drive.
+    let roots = crate::default_junk_scan_roots();
+    let tooltip = roots
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let exec_for_click = exec.clone();
+    let click_language = language.to_owned();
     cluster()
         .gap(space::GROUP)
         .child(
-            row()
+            button()
+                .flex_row()
                 .items_center()
                 .min_h(40.)
                 .px(space::PANEL)
@@ -412,10 +421,58 @@ pub(crate) fn junk_header_tools(exec: &Option<Rc<DesktopExec>>, language: &str) 
                 .border_color(rgb(c.border))
                 .rounded(9.)
                 .bg(rgb(c.elevated))
+                .hover(move |s| s.bg(rgb(c.hover)).border_color(rgb(c.strong)))
+                .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
+                .accessible_label(copy(language, "Open temp folders", "Temp-Ordner öffnen"))
+                .tooltip(tooltip)
                 .child(icon("hard-drive", c.primary, 17.))
                 .child(
                     note(copy(language, "Temp folders", "Temp-Ordner")).text_size(scaled_font(14.)),
-                ),
+                )
+                .on_click(move || {
+                    let language = click_language.as_str();
+                    let roots = crate::default_junk_scan_roots();
+                    let Some(root) = roots
+                        .iter()
+                        .find(|path| path.is_dir())
+                        .or_else(|| roots.first())
+                    else {
+                        if let Some(exec) = &exec_for_click {
+                            exec.status.set(
+                                copy(
+                                    language,
+                                    "No temp folder is available to open.",
+                                    "Kein Temp-Ordner zum Öffnen verfügbar.",
+                                )
+                                .into(),
+                            );
+                        }
+                        return;
+                    };
+                    match std::process::Command::new("explorer.exe").arg(root).spawn() {
+                        Ok(_) => {
+                            if let Some(exec) = &exec_for_click {
+                                exec.status.set(format!(
+                                    "{}: {}",
+                                    copy(language, "Opened temp folder", "Temp-Ordner geöffnet"),
+                                    root.display()
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(exec) = &exec_for_click {
+                                exec.status.set(format!(
+                                    "{}: {error}",
+                                    copy(
+                                        language,
+                                        "Could not open temp folder",
+                                        "Temp-Ordner konnte nicht geöffnet werden"
+                                    )
+                                ));
+                            }
+                        }
+                    }
+                }),
         )
         .child(refresh_control(
             exec,
@@ -640,6 +697,7 @@ mod tests {
                 disposition: CandidateDisposition::Candidate,
                 reasons: vec![],
             },
+            modified_unix_seconds: None,
         });
         scan.automatic_targets
             .insert(0, wcleaner_core::CleanupTarget::File { path: path.into() });
@@ -707,6 +765,7 @@ mod tests {
                     disposition,
                     reasons: vec![],
                 },
+                modified_unix_seconds: None,
             });
         }
         scan.eligible_bytes = 8;

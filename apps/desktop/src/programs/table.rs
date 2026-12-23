@@ -446,15 +446,16 @@ impl Programs {
 
     pub(super) fn table(
         &self,
-        projection: &InventoryProjection,
+        projection: &Rc<InventoryProjection>,
         detail: Option<&InventoryRow>,
         state: &InventoryViewState,
         offset: Signal<f32>,
-        items: Rc<Vec<InventoryVisualRow>>,
     ) -> View {
         let mode = state.view_mode;
         let specs = layout(&state.visible_columns);
         let header = self.header(projection, state, &specs);
+        let projection_owned = Rc::clone(projection);
+        let items = visual_inventory_rows(projection, mode);
         let count = items.len();
         let h = match mode {
             InventoryViewMode::Details => 83.,
@@ -477,17 +478,27 @@ impl Programs {
             |index| index,
             move |_, index, _| {
                 let focused = |item: &InventoryRow| focused.as_ref() == Some(&item.entry.stable_id);
+                let entry_item = |row_index: usize| match &projection_owned.rows[row_index] {
+                    InventoryListRow::Entry(item) => Some(item.as_ref()),
+                    InventoryListRow::GroupHeader { .. } => None,
+                };
                 match &items[index] {
                     InventoryVisualRow::GroupHeader { name, count } => line()
                         .bg(rgb(c.sidebar))
                         .child(caption(format!("{name} ({count})")).truncate()),
-                    InventoryVisualRow::Entry(item) => {
+                    InventoryVisualRow::Entry(row_index) => {
+                        let Some(item) = entry_item(*row_index) else {
+                            return row();
+                        };
                         ctx.item_line(item, focused(item), mode, &specs)
                     }
-                    InventoryVisualRow::IconSet(rows) => row()
-                        .w_full()
-                        .h_full()
-                        .children_vec(rows.iter().map(|r| ctx.icon_card(r, focused(r))).collect()),
+                    InventoryVisualRow::IconSet(indices) => row().w_full().h_full().children_vec(
+                        indices
+                            .iter()
+                            .filter_map(|row_index| entry_item(*row_index))
+                            .map(|r| ctx.icon_card(r, focused(r)))
+                            .collect(),
+                    ),
                 }
             },
         )

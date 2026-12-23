@@ -360,9 +360,14 @@ fn observed_vendor_uninstall_failure(result: &serde_json::Value) -> Option<serde
             .get("windows_installer_recovery")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
+        let worker_detail = uninstaller
+            .get("detail")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         if success == Some(false) || matches!(outcome, "failed" | "cancelled") {
             let detail = installer_error
                 .as_deref()
+                .or(worker_detail.as_deref())
                 .unwrap_or(if outcome == "cancelled" {
                     "vendor uninstaller was cancelled"
                 } else {
@@ -380,6 +385,7 @@ fn observed_vendor_uninstall_failure(result: &serde_json::Value) -> Option<serde
                 "message": format!("vendor uninstaller {action} {exit_text}: {detail}"),
                 "exit_code": exit_code,
                 "outcome": outcome,
+                "detail": worker_detail,
                 "windows_installer_error": installer_error,
                 "windows_installer_recovery": installer_recovery,
             }));
@@ -1667,15 +1673,12 @@ fn restore_point_preflight_permits_vendor_resume(
     store: &Store,
     operation_id: &str,
 ) -> Result<Option<bool>, EngineError> {
-    let entries = store.operation_journal_entries(operation_id)?;
-    let Some(entry) = entries
-        .iter()
-        .rev()
-        .find(|entry| entry.transition == "evidence:restore_point_preflight")
+    let Some(payload_json) =
+        store.latest_operation_evidence(operation_id, "evidence:restore_point_preflight")?
     else {
         return Ok(None);
     };
-    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&entry.payload_json) else {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
         return Ok(Some(false));
     };
     let (Some(protection_created), Some(explicit_fallback), Some(boundary_failure)) = (
@@ -1750,15 +1753,25 @@ pub fn resume_vendor_uninstall_operation(
             "operation was interrupted before restore point preflight evidence; start a new operation".into(),
         ));
     }
-    let mut forced_votes = operation_items
-        .iter()
-        .filter_map(|item| {
-            serde_json::from_str::<serde_json::Value>(&item.payload_json)
-                .ok()?
-                .get("forced_msi")?
-                .as_bool()
-        })
-        .collect::<Vec<_>>();
+    let mut forced_votes = Vec::new();
+    let mut quiet_votes = Vec::new();
+    for item in &operation_items {
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&item.payload_json) else {
+            continue;
+        };
+        if let Some(forced) = payload
+            .get("forced_msi")
+            .and_then(serde_json::Value::as_bool)
+        {
+            forced_votes.push(forced);
+        }
+        if let Some(quiet) = payload
+            .get("prefer_quiet")
+            .and_then(serde_json::Value::as_bool)
+        {
+            quiet_votes.push(quiet);
+        }
+    }
     forced_votes.sort_unstable();
     forced_votes.dedup();
     let forced_msi = match forced_votes.as_slice() {
@@ -1771,15 +1784,6 @@ pub fn resume_vendor_uninstall_operation(
             ));
         }
     };
-    let mut quiet_votes = operation_items
-        .iter()
-        .filter_map(|item| {
-            serde_json::from_str::<serde_json::Value>(&item.payload_json)
-                .ok()?
-                .get("prefer_quiet")?
-                .as_bool()
-        })
-        .collect::<Vec<_>>();
     quiet_votes.sort_unstable();
     quiet_votes.dedup();
     let prefer_quiet = match quiet_votes.as_slice() {
@@ -2154,10 +2158,7 @@ pub fn reconcile_startup(
     let mut recovered = Vec::new();
     for (operation_id, operation_state) in store.unfinished_operations()? {
         let mut interrupted_items = 0usize;
-        for item in store.resumable_items(&operation_id)? {
-            if item.state != "in_progress" {
-                continue;
-            }
+        for item in store.in_progress_items(&operation_id)? {
             let target: CleanupTarget = serde_json::from_str(&item.target_json)?;
             let mut payload =
                 serde_json::json!({"reason":"process restarted while item was in progress"});
@@ -2387,6 +2388,54 @@ mod tests {
             requested_by_sid: "S-1-5-user".into(),
             created_epoch_seconds: 1,
         }
+    }
+
+    #[test]
+    fn vendored_success_without_removal_is_journaled_as_failed() {
+        struct UnremovedExecutor;
+        impl VendorUninstallExecutor for UnremovedExecutor {
+            fn run_vendor_uninstaller(
+                &mut self,
+                _stable_id: &str,
+            ) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({
+                    "result": {
+                        "vendor_uninstallers": [{
+                            "success": false,
+                            "outcome": "failed",
+                            "exit_code": 0,
+                            "detail": "approved program is still registered; cancellation is not completed"
+                        }]
+                    }
+                }))
+            }
+        }
+        let mut store = Store::in_memory().unwrap();
+        let plan = vendor_plan("op-vendor-unremoved");
+        let report = execute_vendor_uninstall_stage(
+            &mut store,
+            &plan,
+            &approval(&plan),
+            &mut UnremovedExecutor,
+            &mut || false,
+            2,
+        )
+        .unwrap();
+        assert_eq!(report.completed_items, 0);
+        assert_eq!(report.failed_items, 1);
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("failed")
+        );
+        let item = store.all_operation_items(&plan.id).unwrap().remove(0);
+        assert_eq!(item.state, "failed");
+        let payload: serde_json::Value = serde_json::from_str(&item.payload_json).unwrap();
+        assert!(
+            payload["observed_failure"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("still registered")),
+            "{payload}"
+        );
     }
 
     #[test]

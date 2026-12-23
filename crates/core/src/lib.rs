@@ -285,13 +285,18 @@ pub fn sha256_file_hex(path: &std::path::Path) -> Option<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Some(
-        hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    )
+    Some(hex_lower(&hasher.finalize()))
+}
+
+/// Lowercase hexadecimal encoding without a per-byte allocation.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(DIGITS[(byte >> 4) as usize] as char);
+        encoded.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    encoded
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -884,7 +889,7 @@ pub fn validate_privileged_request(
                 CleanupTarget::File { path: approved }
                 | CleanupTarget::Directory { path: approved } => {
                     let approved = normalize_path(approved);
-                    normalized == approved || normalized.starts_with(&(approved + "\\"))
+                    path_is_within_normalized(&normalized, &approved)
                 }
                 _ => false,
             });
@@ -1599,7 +1604,7 @@ pub fn validate_privileged_request(
         }
         PrivilegedOperation::LaunchWindowsTool { spec, .. } => {
             let catalog_tool = windows_tools::builtin_windows_tools_catalog()
-                .into_iter()
+                .iter()
                 .find(|tool| tool.id == spec.tool_id);
             if request.plan.module != Module::WindowsTools
                 || request.plan.account_scope != AccountScope::Machine
@@ -1748,10 +1753,43 @@ pub fn is_protected_user_document_name(name: &str) -> bool {
 
 pub fn evaluate_path(path: &str, custom_exclusions: &[String]) -> PathDisposition {
     let normalized = normalize_path(path);
-    if custom_exclusions
+    if custom_exclusions.is_empty() {
+        return evaluate_path_normalized(&normalized, &[]);
+    }
+    let normalized_exclusions = normalize_exclusions(custom_exclusions);
+    evaluate_path_normalized(&normalized, &normalized_exclusions)
+}
+
+/// Normalize an exclusion list once per scan so per-candidate checks do not
+/// re-normalize and reallocate the same loop-invariant strings.
+pub fn normalize_exclusions(exclusions: &[String]) -> Vec<String> {
+    let mut normalized = exclusions
         .iter()
         .map(|entry| normalize_path(entry))
-        .any(|exclusion| normalized == exclusion || normalized.starts_with(&(exclusion + "\\")))
+        .collect::<Vec<_>>();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+/// True when the normalized path equals the normalized exclusion or sits
+/// strictly below it on a backslash boundary.
+pub fn path_is_within_normalized(normalized: &str, exclusion: &str) -> bool {
+    normalized == exclusion
+        || (normalized.len() > exclusion.len()
+            && normalized.starts_with(exclusion)
+            && normalized.as_bytes()[exclusion.len()] == b'\\')
+}
+
+/// Path policy for a path already processed by [`normalize_path`] and an
+/// exclusion list already processed by [`normalize_exclusions`].
+pub fn evaluate_path_normalized(
+    normalized: &str,
+    normalized_exclusions: &[String],
+) -> PathDisposition {
+    if normalized_exclusions
+        .iter()
+        .any(|exclusion| path_is_within_normalized(normalized, exclusion))
     {
         return PathDisposition::ReviewOnly(ProtectionReason::CustomExclusion);
     }
@@ -1772,9 +1810,18 @@ pub fn evaluate_path(path: &str, custom_exclusions: &[String]) -> PathDispositio
 }
 
 pub fn normalize_path(path: &str) -> String {
-    path.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let mut normalized = String::with_capacity(path.len());
+    for character in path.chars() {
+        if character == '/' {
+            normalized.push('\\');
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
+    while normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1827,7 +1874,41 @@ pub fn assess_candidate(
     shared_dependency: bool,
     custom_exclusions: &[String],
 ) -> CandidateAssessment {
-    if let PathDisposition::ReviewOnly(reason) = evaluate_path(path, custom_exclusions) {
+    let normalized = normalize_path(path);
+    if custom_exclusions.is_empty() {
+        return assess_candidate_normalized(
+            &normalized,
+            evidence,
+            intensity,
+            similar_name_only,
+            shared_dependency,
+            &[],
+        );
+    }
+    let normalized_exclusions = normalize_exclusions(custom_exclusions);
+    assess_candidate_normalized(
+        &normalized,
+        evidence,
+        intensity,
+        similar_name_only,
+        shared_dependency,
+        &normalized_exclusions,
+    )
+}
+
+/// Assessment variant for a path already processed by [`normalize_path`] and
+/// an exclusion list already processed by [`normalize_exclusions`].
+pub fn assess_candidate_normalized(
+    normalized: &str,
+    evidence: &[OwnershipEvidence],
+    intensity: &ScanIntensity,
+    similar_name_only: bool,
+    shared_dependency: bool,
+    normalized_exclusions: &[String],
+) -> CandidateAssessment {
+    if let PathDisposition::ReviewOnly(reason) =
+        evaluate_path_normalized(normalized, normalized_exclusions)
+    {
         let reason = match reason {
             ProtectionReason::WindowsRoot => CandidateReason::ProtectedRoot,
             ProtectionReason::UserDocuments => CandidateReason::UserData,
@@ -1866,19 +1947,19 @@ pub fn assess_candidate(
         };
     }
 
-    let mut ordered = evidence.to_vec();
-    ordered.sort_by(|left, right| {
-        right
-            .confidence
-            .cmp(&left.confidence)
-            .then_with(|| format!("{:?}", left.kind).cmp(&format!("{:?}", right.kind)))
-            .then_with(|| left.detail.cmp(&right.detail))
-    });
-    let highest = ordered
+    let highest = evidence
         .iter()
         .map(|item| item.confidence)
         .max()
         .unwrap_or(Confidence::Low);
+    let mut ordered = evidence.iter().collect::<Vec<_>>();
+    ordered.sort_by_cached_key(|item| {
+        (
+            std::cmp::Reverse(item.confidence),
+            format!("{:?}", item.kind),
+            item.detail.clone(),
+        )
+    });
     let mut reasons = ordered
         .iter()
         .map(|item| CandidateReason::Evidence {
@@ -1928,23 +2009,20 @@ pub fn cleanup_target_set_fingerprint(targets: &[CleanupTarget]) -> String {
         .map(|target| serde_json::to_string(target).unwrap_or_default())
         .collect::<Vec<_>>();
     encoded.sort();
-    approval_fingerprint(
-        encoded
-            .join(
-                "
-",
-            )
-            .as_bytes(),
-    )
+    let mut hasher = sha2::Sha256::default();
+    for (index, item) in encoded.iter().enumerate() {
+        if index > 0 {
+            sha2::Digest::update(&mut hasher, b"\n");
+        }
+        sha2::Digest::update(&mut hasher, item.as_bytes());
+    }
+    hex_lower(&sha2::Digest::finalize(hasher))
 }
 
 pub fn approval_fingerprint(bytes: &[u8]) -> String {
     let mut hasher = sha2::Sha256::default();
     sha2::Digest::update(&mut hasher, bytes);
-    sha2::Digest::finalize(hasher)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex_lower(&sha2::Digest::finalize(hasher))
 }
 
 pub fn stable_hex_digest(bytes: &[u8]) -> String {

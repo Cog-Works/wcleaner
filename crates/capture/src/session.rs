@@ -874,7 +874,7 @@ impl VolumeIdentityObserver {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     absorb_volume_identity_snapshot(&mut guard, &snapshot);
                     drop(guard);
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(1000));
                 }
             })?;
         Ok(Self {
@@ -1499,7 +1499,7 @@ fn run_command_with_working_set_limit_inner(
                 )));
             }
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(100));
     }
 }
 

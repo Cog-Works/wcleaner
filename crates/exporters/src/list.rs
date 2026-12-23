@@ -52,9 +52,11 @@ impl Snapshot {
                     format,
                 )
             }
-            Self::Programs(programs, None) => {
-                write_inventory_entries(writer, programs.iter().map(|row| &row.entry), format)
-            }
+            Self::Programs(programs, None) => write_inventory_entries(
+                writer,
+                programs.iter().map(|row| row.entry.as_ref()),
+                format,
+            ),
             Self::Traces(logs) => write_trace_list(writer, logs.iter(), format),
         }
     }

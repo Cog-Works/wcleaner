@@ -6,7 +6,6 @@ use sha2::{Digest as _, Sha256};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use thiserror::Error;
 use wcleaner_tracing::{NormalizedTrace, ReplayDisposition, validate_normalized_trace};
 
@@ -205,9 +204,8 @@ impl TraceLibrary {
                     entry.summary.clone()
                 }
                 _ => {
-                    let log = decode_trace_log(&bytes)?;
                     index_dirty = true;
-                    summary(&log)
+                    decode_trace_log_summary(&bytes)?
                 }
             };
             next_entries.insert(
@@ -336,6 +334,7 @@ impl TraceLibrary {
     }
 
     pub fn export_text(&self, log_id: &str) -> Result<String, TraceLibraryError> {
+        use std::fmt::Write as _;
         let log = self.read_log(log_id)?;
         let mut output = format!(
             "WCleaner trace log\nLog: {}\nName: {}\nVersion: {}\nCreated: {}\nRecords: {}\n\n",
@@ -346,37 +345,46 @@ impl TraceLibrary {
             log.normalized_trace.records.len()
         );
         for record in &log.normalized_trace.records {
-            output.push_str(&format!(
-                "#{}\t{:?}\t{:?}\t{}\n",
+            let _ = writeln!(
+                output,
+                "#{}\t{:?}\t{:?}\t{}",
                 record.sequence,
                 record.operation,
                 record.target,
                 disposition_text(record.disposition)
-            ));
+            );
         }
         Ok(output)
     }
 
     pub fn export_html(&self, log_id: &str) -> Result<String, TraceLibraryError> {
+        use std::fmt::Write as _;
         let log = self.read_log(log_id)?;
         let mut rows = String::new();
         for record in &log.normalized_trace.records {
-            rows.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
-                record.sequence,
-                escape_html(&format!("{:?}", record.operation)),
-                escape_html(&format!("{:?}", record.target)),
+            let _ = write!(rows, "<tr><td>{}</td><td>", record.sequence);
+            let _ = write!(HtmlEscapeWriter(&mut rows), "{:?}", record.operation);
+            let _ = write!(rows, "</td><td>");
+            let _ = write!(HtmlEscapeWriter(&mut rows), "{:?}", record.target);
+            let _ = writeln!(
+                rows,
+                "</td><td>{}</td></tr>",
                 disposition_text(record.disposition)
-            ));
+            );
         }
-        Ok(format!(
-            "<!doctype html><meta charset=\"utf-8\"><title>{}</title><h1>{}</h1><p>Log {} · {} records</p><table><thead><tr><th>Sequence</th><th>Operation</th><th>Target</th><th>Disposition</th></tr></thead><tbody>{}</tbody></table>",
-            escape_html(&log.display_name),
-            escape_html(&log.display_name),
-            escape_html(&log.log_id),
+        let mut output = String::from("<!doctype html><meta charset=\"utf-8\"><title>");
+        push_escaped_html(&mut output, &log.display_name);
+        output.push_str("</title><h1>");
+        push_escaped_html(&mut output, &log.display_name);
+        output.push_str("</h1><p>Log ");
+        push_escaped_html(&mut output, &log.log_id);
+        let _ = write!(
+            output,
+            " · {} records</p><table><thead><tr><th>Sequence</th><th>Operation</th><th>Target</th><th>Disposition</th></tr></thead><tbody>{}</tbody></table>",
             log.normalized_trace.records.len(),
             rows
-        ))
+        );
+        Ok(output)
     }
 
     fn read_log(&self, log_id: &str) -> Result<TraceLog, TraceLibraryError> {
@@ -527,11 +535,29 @@ fn migrate_legacy_capture_incomplete_dispositions(trace: &mut NormalizedTrace) {
     }
 }
 
+#[derive(Serialize)]
+struct TraceLogWithoutIcon<'a> {
+    schema_version: u32,
+    log_id: &'a str,
+    display_name: &'a str,
+    product_id: Option<&'a str>,
+    version: Option<&'a str>,
+    created_epoch_seconds: u64,
+    normalized_trace: &'a NormalizedTrace,
+}
+
 pub fn encode_zip_trace_log(log: &TraceLog) -> Result<Vec<u8>, TraceLibraryError> {
     validate_trace_log(log)?;
-    let mut zip_log = log.clone();
-    let icon = zip_log.icon.take();
-    let trace_json = serde_json::to_vec_pretty(&zip_log)?;
+    let icon = log.icon.as_ref();
+    let trace_json = serde_json::to_vec_pretty(&TraceLogWithoutIcon {
+        schema_version: log.schema_version,
+        log_id: &log.log_id,
+        display_name: &log.display_name,
+        product_id: log.product_id.as_deref(),
+        version: log.version.as_deref(),
+        created_epoch_seconds: log.created_epoch_seconds,
+        normalized_trace: &log.normalized_trace,
+    })?;
     let icon_file = icon.as_ref().map(|icon| match icon.format {
         TraceIconFormat::Png => "icon.png",
         TraceIconFormat::Ico => "icon.ico",
@@ -698,8 +724,21 @@ pub fn validate_trace_log(log: &TraceLog) -> Result<(), TraceLibraryError> {
     if let Some(icon) = &log.icon {
         validate_log_icon(icon)?;
     }
-    let value = serde_json::to_value(log)?;
-    if contains_unredacted_identity(&value) {
+    if contains_unredacted_identity_text(&log.log_id)
+        || contains_unredacted_identity_text(&log.display_name)
+        || log
+            .product_id
+            .as_deref()
+            .is_some_and(contains_unredacted_identity_text)
+        || log
+            .version
+            .as_deref()
+            .is_some_and(contains_unredacted_identity_text)
+        || log
+            .icon
+            .as_ref()
+            .is_some_and(|icon| contains_unredacted_identity_text(&icon.data_base64))
+    {
         return Err(invalid(
             "archive contains potential unredacted user or machine identity",
         ));
@@ -712,6 +751,110 @@ fn validate_log_icon(icon: &TraceLogIcon) -> Result<(), TraceLibraryError> {
         .decode(&icon.data_base64)
         .map_err(|_| TraceLibraryError::InvalidArchive("trace icon is not valid base64".into()))?;
     validate_icon_bytes(icon.format, &bytes)
+}
+
+#[derive(Deserialize)]
+struct TraceLogSummaryHeader {
+    schema_version: u32,
+    log_id: String,
+    display_name: String,
+    #[serde(default)]
+    product_id: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    created_epoch_seconds: u64,
+    #[serde(default)]
+    icon: Option<serde::de::IgnoredAny>,
+    normalized_trace: NormalizedTraceSummaryHeader,
+}
+
+#[derive(Deserialize)]
+struct NormalizedTraceSummaryHeader {
+    schema_version: u32,
+    architecture: wcleaner_tracing::TraceArchitecture,
+    replay: wcleaner_tracing::ReplaySummary,
+    records: RecordCount,
+}
+
+struct RecordCount(usize);
+
+impl<'de> Deserialize<'de> for RecordCount {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RecordCountVisitor;
+        impl<'de> serde::de::Visitor<'de> for RecordCountVisitor {
+            type Value = RecordCount;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of normalized trace records")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut count = 0usize;
+                while sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    count += 1;
+                }
+                Ok(RecordCount(count))
+            }
+        }
+        deserializer.deserialize_seq(RecordCountVisitor)
+    }
+}
+
+fn decode_trace_log_summary(bytes: &[u8]) -> Result<TraceLogSummary, TraceLibraryError> {
+    if bytes.len() as u64 > MAX_TRACE_ARCHIVE_BYTES {
+        return Err(TraceLibraryError::InvalidArchive(format!(
+            "archive exceeds {} bytes",
+            MAX_TRACE_ARCHIVE_BYTES
+        )));
+    }
+    let header: TraceLogSummaryHeader = serde_json::from_slice(bytes)?;
+    if header.schema_version != TRACE_LOG_SCHEMA_VERSION {
+        return Err(TraceLibraryError::InvalidArchive(
+            "unsupported trace log schema".into(),
+        ));
+    }
+    validate_log_id(&header.log_id)?;
+    if header.display_name.trim().is_empty() || header.display_name.len() > 256 {
+        return Err(TraceLibraryError::InvalidArchive(
+            "display name must be non-empty and at most 256 characters".into(),
+        ));
+    }
+    if header.normalized_trace.schema_version != wcleaner_tracing::TRACE_SCHEMA_VERSION {
+        return Err(TraceLibraryError::InvalidArchive(
+            "unsupported normalized trace schema".into(),
+        ));
+    }
+    let record_count = header.normalized_trace.records.0;
+    let replay = header.normalized_trace.replay;
+    if replay
+        .automatic
+        .saturating_add(replay.requires_review)
+        .saturating_add(replay.blocked)
+        != record_count
+    {
+        return Err(TraceLibraryError::InvalidArchive(
+            "normalized replay summary does not match records".into(),
+        ));
+    }
+    Ok(TraceLogSummary {
+        log_id: header.log_id,
+        display_name: header.display_name,
+        product_id: header.product_id,
+        version: header.version,
+        created_epoch_seconds: header.created_epoch_seconds,
+        architecture: header.normalized_trace.architecture,
+        record_count,
+        automatic_records: replay.automatic,
+        review_records: replay.requires_review,
+        blocked_records: replay.blocked,
+        has_icon: header.icon.is_some(),
+    })
 }
 
 fn validate_icon_bytes(format: TraceIconFormat, bytes: &[u8]) -> Result<(), TraceLibraryError> {
@@ -742,22 +885,24 @@ pub fn validate_log_id(log_id: &str) -> Result<(), TraceLibraryError> {
     Ok(())
 }
 
-fn contains_unredacted_identity(value: &Value) -> bool {
-    match value {
-        Value::String(text) => {
-            let lower = text.replace('/', "\\").to_lowercase();
-            lower.contains("c:\\users\\")
-                || lower.contains("s-1-5-21-")
-                || lower.contains("token=")
-                || lower.contains("password=")
-        }
-        Value::Array(values) => values.iter().any(contains_unredacted_identity),
-        Value::Object(values) => values.iter().any(|(key, value)| {
-            contains_unredacted_identity(&Value::String(key.clone()))
-                || contains_unredacted_identity(value)
-        }),
-        _ => false,
+fn contains_unredacted_identity_text(text: &str) -> bool {
+    fn ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
     }
+    let bytes = text.as_bytes();
+    let c_users = bytes.windows(9).any(|window| {
+        window[0].eq_ignore_ascii_case(&b'c')
+            && window[1] == b':'
+            && matches!(window[2], b'\\' | b'/')
+            && window[3..8].eq_ignore_ascii_case(b"users")
+            && matches!(window[8], b'\\' | b'/')
+    });
+    c_users
+        || ascii_ci(bytes, b"s-1-5-21-")
+        || ascii_ci(bytes, b"token=")
+        || ascii_ci(bytes, b"password=")
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -927,12 +1072,30 @@ fn disposition_text(disposition: ReplayDisposition) -> &'static str {
     }
 }
 
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+fn push_escaped_html_char(output: &mut String, character: char) {
+    match character {
+        '&' => output.push_str("&amp;"),
+        '<' => output.push_str("&lt;"),
+        '>' => output.push_str("&gt;"),
+        '"' => output.push_str("&quot;"),
+        '\'' => output.push_str("&#39;"),
+        other => output.push(other),
+    }
+}
+
+fn push_escaped_html(output: &mut String, text: &str) {
+    for character in text.chars() {
+        push_escaped_html_char(output, character);
+    }
+}
+
+struct HtmlEscapeWriter<'a>(&'a mut String);
+
+impl std::fmt::Write for HtmlEscapeWriter<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        push_escaped_html(self.0, text);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

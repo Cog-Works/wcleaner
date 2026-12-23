@@ -534,7 +534,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_default()
             });
             let cached = CatalogCache::new(cache_dir).load_last_known_good(&keys, now)?;
-            let matcher = CatalogMatcher::from_owned(cached);
+            let matcher = CatalogMatcher::from_owned_cached(cached);
             let benchmark = evaluate_matches(&matcher, &case_set.cases);
             let regressions = baseline
                 .map(|path| {

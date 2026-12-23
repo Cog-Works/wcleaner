@@ -1094,6 +1094,7 @@ mod tests {
                     disposition: CandidateDisposition::Candidate,
                     reasons: vec![],
                 },
+                modified_unix_seconds: None,
             });
             if name != "notes.tmp" {
                 scan.automatic_targets.push(CleanupTarget::File { path });

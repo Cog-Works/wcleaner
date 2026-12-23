@@ -31,11 +31,24 @@ pub fn parse_tracerpt_xml_detailed_with_limit(
         let event_id = child_text(system, "EventID")
             .and_then(|text| text.parse::<u32>().ok())
             .unwrap_or(0);
+        let mut data = EventDataFields::default();
+        for child in event_node.descendants() {
+            if !child.is_element() || child.tag_name().name() != "Data" {
+                continue;
+            }
+            let Some(name) = child.attribute("Name") else {
+                continue;
+            };
+            let Some(value) = child.text() else {
+                continue;
+            };
+            data.set_first(name, value);
+        }
         if event_id == 0 {
-            if let Some(events_lost) = event_data_u64(event_node, "EventsLost") {
+            if let Some(events_lost) = parse_u64(data.events_lost) {
                 parsed.events_lost = parsed.events_lost.saturating_add(events_lost);
             }
-            if let Some(buffers_lost) = event_data_u64(event_node, "BuffersLost") {
+            if let Some(buffers_lost) = parse_u64(data.buffers_lost) {
                 parsed.buffers_lost = parsed.buffers_lost.saturating_add(buffers_lost);
             }
         }
@@ -50,24 +63,22 @@ pub fn parse_tracerpt_xml_detailed_with_limit(
         let thread_id = execution
             .and_then(|node| node.attribute("ThreadID"))
             .and_then(|text| text.parse::<u32>().ok());
-        let rendered_task =
-            child_element(event_node, "RenderingInfo").and_then(|node| child_text(node, "Task"));
+        let rendering = child_element(event_node, "RenderingInfo");
+        let rendered_task = rendering.and_then(|node| child_text(node, "Task"));
         let system_task = child_text(system, "Task");
-        let rendered_opcode =
-            child_element(event_node, "RenderingInfo").and_then(|node| child_text(node, "Opcode"));
+        let rendered_opcode = rendering.and_then(|node| child_text(node, "Opcode"));
         let task = rendered_task
             .or(system_task)
             .filter(|text| !text.trim().is_empty() && text.trim() != "0")
             .or(rendered_opcode)
-            .unwrap_or_else(|| "0".into())
+            .unwrap_or("0")
             .trim()
             .to_string();
-        let file_name = event_data_text(event_node, "FileName")
-            .or_else(|| event_data_text(event_node, "FilePath"));
+        let file_name = data.file_name.or(data.file_path).map(str::to_string);
         let subject_process_id =
-            event_data_u64(event_node, "ProcessID").and_then(|value| u32::try_from(value).ok());
-        let parent_process_id = event_data_u64(event_node, "ParentProcessID")
-            .and_then(|value| u32::try_from(value).ok());
+            parse_u64(data.process_id).and_then(|value| u32::try_from(value).ok());
+        let parent_process_id =
+            parse_u64(data.parent_process_id).and_then(|value| u32::try_from(value).ok());
         parsed.events.push(CaptureEvent {
             provider,
             event_id,
@@ -78,55 +89,106 @@ pub fn parse_tracerpt_xml_detailed_with_limit(
             thread_id,
             task,
             file_name,
-            file_key: event_data_text(event_node, "FileKey"),
-            file_object: event_data_text(event_node, "FileObject"),
+            file_key: data.file_key.map(str::to_string),
+            file_object: data.file_object.map(str::to_string),
             subject_process_id,
             parent_process_id,
-            process_sequence_number: event_data_u64(event_node, "ProcessSequenceNumber")
-                .or_else(|| event_data_u64(event_node, "SequenceNumber")),
-            parent_process_sequence_number: event_data_u64(
-                event_node,
-                "ParentProcessSequenceNumber",
-            ),
-            process_create_time: event_data_text(event_node, "CreateTime"),
-            process_exit_time: event_data_text(event_node, "ExitTime"),
-            process_token_elevation_type: event_data_u64(event_node, "ProcessTokenElevationType")
+            process_sequence_number: parse_u64(data.process_sequence_number)
+                .or_else(|| parse_u64(data.sequence_number)),
+            parent_process_sequence_number: parse_u64(data.parent_process_sequence_number),
+            process_create_time: data.create_time.map(str::to_string),
+            process_exit_time: data.exit_time.map(str::to_string),
+            process_token_elevation_type: parse_u64(data.process_token_elevation_type)
                 .and_then(|value| u32::try_from(value).ok()),
-            process_token_is_elevated: event_data_u64(event_node, "ProcessTokenIsElevated")
+            process_token_is_elevated: parse_u64(data.process_token_is_elevated)
                 .map(|value| value != 0),
-            image_name: event_data_text(event_node, "ImageName"),
-            status: event_data_status(event_node, "Status"),
-            disposition: event_data_status(event_node, "Disposition"),
-            key_object: event_data_text(event_node, "KeyObject")
+            image_name: data.image_name.map(str::to_string),
+            status: parse_status(data.status),
+            disposition: parse_status(data.disposition),
+            key_object: data
+                .key_object
                 .map(|value| value.trim().to_ascii_lowercase()),
-            base_object: event_data_text(event_node, "BaseObject")
+            base_object: data
+                .base_object
                 .map(|value| value.trim().to_ascii_lowercase()),
-            base_name: event_data_text(event_node, "BaseName"),
-            relative_name: event_data_text(event_node, "RelativeName"),
-            key_name: event_data_text(event_node, "KeyName"),
-            value_name: event_data_text(event_node, "ValueName"),
+            base_name: data.base_name.map(str::to_string),
+            relative_name: data.relative_name.map(str::to_string),
+            key_name: data.key_name.map(str::to_string),
+            value_name: data.value_name.map(str::to_string),
         });
     }
     Ok(parsed)
 }
 
-fn event_data_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
-    node.descendants()
-        .find(|child| {
-            child.is_element()
-                && child.tag_name().name() == "Data"
-                && child.attribute("Name") == Some(name)
-        })
-        .and_then(|child| child.text())
-        .map(str::to_string)
+#[derive(Default)]
+struct EventDataFields<'a> {
+    events_lost: Option<&'a str>,
+    buffers_lost: Option<&'a str>,
+    file_name: Option<&'a str>,
+    file_path: Option<&'a str>,
+    file_key: Option<&'a str>,
+    file_object: Option<&'a str>,
+    process_id: Option<&'a str>,
+    parent_process_id: Option<&'a str>,
+    process_sequence_number: Option<&'a str>,
+    sequence_number: Option<&'a str>,
+    parent_process_sequence_number: Option<&'a str>,
+    create_time: Option<&'a str>,
+    exit_time: Option<&'a str>,
+    process_token_elevation_type: Option<&'a str>,
+    process_token_is_elevated: Option<&'a str>,
+    image_name: Option<&'a str>,
+    status: Option<&'a str>,
+    disposition: Option<&'a str>,
+    key_object: Option<&'a str>,
+    base_object: Option<&'a str>,
+    base_name: Option<&'a str>,
+    relative_name: Option<&'a str>,
+    key_name: Option<&'a str>,
+    value_name: Option<&'a str>,
 }
 
-fn event_data_u64(node: roxmltree::Node<'_, '_>, name: &str) -> Option<u64> {
-    event_data_text(node, name).and_then(|text| text.trim().parse::<u64>().ok())
+impl<'a> EventDataFields<'a> {
+    fn set_first(&mut self, name: &str, value: &'a str) {
+        let slot = match name {
+            "EventsLost" => &mut self.events_lost,
+            "BuffersLost" => &mut self.buffers_lost,
+            "FileName" => &mut self.file_name,
+            "FilePath" => &mut self.file_path,
+            "FileKey" => &mut self.file_key,
+            "FileObject" => &mut self.file_object,
+            "ProcessID" => &mut self.process_id,
+            "ParentProcessID" => &mut self.parent_process_id,
+            "ProcessSequenceNumber" => &mut self.process_sequence_number,
+            "SequenceNumber" => &mut self.sequence_number,
+            "ParentProcessSequenceNumber" => &mut self.parent_process_sequence_number,
+            "CreateTime" => &mut self.create_time,
+            "ExitTime" => &mut self.exit_time,
+            "ProcessTokenElevationType" => &mut self.process_token_elevation_type,
+            "ProcessTokenIsElevated" => &mut self.process_token_is_elevated,
+            "ImageName" => &mut self.image_name,
+            "Status" => &mut self.status,
+            "Disposition" => &mut self.disposition,
+            "KeyObject" => &mut self.key_object,
+            "BaseObject" => &mut self.base_object,
+            "BaseName" => &mut self.base_name,
+            "RelativeName" => &mut self.relative_name,
+            "KeyName" => &mut self.key_name,
+            "ValueName" => &mut self.value_name,
+            _ => return,
+        };
+        if slot.is_none() {
+            *slot = Some(value);
+        }
+    }
 }
 
-fn event_data_status(node: roxmltree::Node<'_, '_>, name: &str) -> Option<u32> {
-    event_data_text(node, name).and_then(|text| {
+fn parse_u64(value: Option<&str>) -> Option<u64> {
+    value.and_then(|text| text.trim().parse::<u64>().ok())
+}
+
+fn parse_status(value: Option<&str>) -> Option<u32> {
+    value.and_then(|text| {
         let text = text.trim();
         text.strip_prefix("0x")
             .or_else(|| text.strip_prefix("0X"))
@@ -140,10 +202,8 @@ fn child_element<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<roxmlt
         .find(|child| child.is_element() && child.tag_name().name() == name)
 }
 
-fn child_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
-    child_element(node, name)
-        .and_then(|child| child.text())
-        .map(str::to_string)
+fn child_text<'a>(node: roxmltree::Node<'a, 'a>, name: &str) -> Option<&'a str> {
+    child_element(node, name).and_then(|child| child.text())
 }
 
 #[cfg(test)]

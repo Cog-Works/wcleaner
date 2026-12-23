@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::paths::{
     canonical_file_identity_with_volume_map, normalize_path_identity_with_volume_map,
-    relative_path_identity_with_volume_map, snapshot_volume_device_map,
+    relative_path_identity_pre_normalized, snapshot_volume_device_map,
 };
 use crate::time::normalized_capture_system_time;
 use crate::types::{
@@ -106,6 +106,7 @@ pub(crate) struct ProcessInstanceTable {
     instances_by_sequence: BTreeMap<(u32, u64), Vec<usize>>,
     instances_by_lifetime: BTreeMap<(u32, String, Option<String>), Vec<usize>>,
     pid_lifetimes: BTreeMap<u32, PidLifetimes>,
+    parent_indices: Vec<Option<usize>>,
 }
 
 impl ProcessInstanceTable {
@@ -236,13 +237,19 @@ impl ProcessInstanceTable {
             .iter()
             .map(|(process_id, indices)| (*process_id, PidLifetimes::build(&instances, indices)))
             .collect();
-        Self {
+        let mut table = Self {
             instances,
             instances_by_pid,
             instances_by_sequence,
             instances_by_lifetime,
             pid_lifetimes,
-        }
+            parent_indices: Vec::new(),
+        };
+        let parent_indices = (0..table.instances.len())
+            .map(|index| table.parent_instance_index(&table.instances[index]))
+            .collect();
+        table.parent_indices = parent_indices;
+        table
     }
 
     pub(crate) fn attribution(&self, event: &CaptureEvent) -> CaptureAttribution {
@@ -336,7 +343,7 @@ impl ProcessInstanceTable {
                     return true;
                 }
             }
-            let Some(parent_index) = self.parent_instance_index(instance) else {
+            let Some(parent_index) = self.parent_indices[current_index] else {
                 return false;
             };
             current_index = parent_index;
@@ -371,14 +378,10 @@ impl ProcessInstanceTable {
         file_root_identity: &str,
         volume_map: &BTreeMap<String, String>,
     ) -> bool {
+        let _ = volume_map;
         self.attributed_image_identity(attribution)
             .is_some_and(|image_identity| {
-                relative_path_identity_with_volume_map(
-                    &image_identity,
-                    file_root_identity,
-                    volume_map,
-                )
-                .is_some()
+                relative_path_identity_pre_normalized(&image_identity, file_root_identity).is_some()
             })
     }
 
@@ -442,8 +445,7 @@ impl ProcessInstanceTable {
             if !include_descendants || !visited.insert(current_index) {
                 return false;
             }
-            let Some(parent_index) = self.parent_instance_index(&self.instances[current_index])
-            else {
+            let Some(parent_index) = self.parent_indices[current_index] else {
                 return false;
             };
             current_index = parent_index;

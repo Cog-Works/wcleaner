@@ -75,16 +75,31 @@ fn get_long_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
         .encode_wide()
         .chain(Some(0))
         .collect::<Vec<u16>>();
-    let mut output = vec![0u16; 32768];
+    // Start with a small stack buffer and grow only for genuinely long paths
+    // instead of zeroing 64 KiB on every file event.
+    let mut buffer = [0u16; 1024];
     // SAFETY: both strings are valid null-terminated UTF-16 buffers for the
-    // duration of the call, and `output` has the supplied element capacity.
+    // duration of the call, and `buffer` has the supplied element capacity.
     let length =
-        unsafe { GetLongPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) };
-    if length == 0 || length as usize >= output.len() {
+        unsafe { GetLongPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    if length == 0 {
+        return None;
+    }
+    if (length as usize) < buffer.len() {
+        return Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+            &buffer[..length as usize],
+        )));
+    }
+    let mut grown = vec![0u16; length as usize + 1];
+    // SAFETY: both strings are valid null-terminated UTF-16 buffers for the
+    // duration of the call, and `grown` has the supplied element capacity.
+    let length =
+        unsafe { GetLongPathNameW(input.as_ptr(), grown.as_mut_ptr(), grown.len() as u32) };
+    if length == 0 || length as usize >= grown.len() {
         return None;
     }
     Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
-        &output[..length as usize],
+        &grown[..length as usize],
     )))
 }
 
@@ -102,7 +117,15 @@ pub fn normalize_path_identity_with_volume_map(
     path: &str,
     volume_map: &BTreeMap<String, String>,
 ) -> String {
-    let mut normalized = path.trim().replace('/', "\\").to_ascii_lowercase();
+    let trimmed = path.trim();
+    let mut normalized = String::with_capacity(trimmed.len());
+    for character in trimmed.chars() {
+        if character == '/' {
+            normalized.push('\\');
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
     if let Some(rest) = normalized.strip_prefix("\\\\?\\unc\\") {
         // Extended UNC identity keeps its namespace-leading double backslash.
         // Kernel FileIO events expose the same namespace below \Device\Mup
@@ -165,6 +188,15 @@ pub fn relative_path_identity_with_volume_map(
     volume_map: &BTreeMap<String, String>,
 ) -> Option<String> {
     let normalized = normalize_path_identity_with_volume_map(path, volume_map);
+    relative_path_identity_pre_normalized(&normalized, root_identity)
+}
+
+/// Relative identity for a path that has already been normalized with
+/// [`normalize_path_identity_with_volume_map`].
+pub fn relative_path_identity_pre_normalized(
+    normalized: &str,
+    root_identity: &str,
+) -> Option<String> {
     if normalized == root_identity {
         return Some(String::new());
     }

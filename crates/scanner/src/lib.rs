@@ -12,7 +12,8 @@ use std::sync::{
 use walkdir::WalkDir;
 use wcleaner_core::{
     CandidateAssessment, CandidateDisposition, CleanupTarget, Confidence, EvidenceKind,
-    OwnershipEvidence, RegistryView, ScanIntensity, assess_candidate, normalize_path,
+    OwnershipEvidence, RegistryView, ScanIntensity, assess_candidate_normalized,
+    normalize_exclusions, normalize_path, path_is_within_normalized,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -58,6 +59,8 @@ pub struct FileCandidate {
     pub logical_bytes: u64,
     pub reclaimable_bytes: u64,
     pub assessment: CandidateAssessment,
+    #[serde(skip)]
+    pub modified_unix_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -88,6 +91,7 @@ fn scan_file_roots_with_handle_budget(
     let mut seen_paths = HashSet::new();
     let mut seen_files = HashSet::new();
     let mut seen_roots = HashSet::new();
+    let normalized_exclusions = normalize_exclusions(&options.custom_exclusions);
     let mut visited = 0usize;
     let mut roots = options.roots.clone();
     roots.sort_by_key(|root| normalize_path(&root.path.to_string_lossy()));
@@ -160,7 +164,10 @@ fn scan_file_roots_with_handle_budget(
                 continue;
             }
 
-            let metadata = match std::fs::symlink_metadata(path) {
+            // WalkDir keeps this entry's non-following metadata from the
+            // directory enumeration on Windows; re-statting the path is a
+            // redundant syscall per entry.
+            let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     report.issues.push(FileScanIssue {
@@ -178,7 +185,7 @@ fn scan_file_roots_with_handle_budget(
                 0
             };
             let mut reclaimable_bytes = 0;
-            if metadata.is_file() {
+            if metadata.is_file() && logical_bytes != 0 {
                 match Handle::from_path(path) {
                     Ok(handle) => {
                         if seen_files.contains(&handle) {
@@ -205,13 +212,19 @@ fn scan_file_roots_with_handle_budget(
                     }
                 }
             }
-            let assessment = assess_candidate(
+            let modified_unix_seconds = metadata.modified().ok().and_then(|modified| {
+                modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| duration.as_secs())
+            });
+            let assessment = assess_candidate_normalized(
                 &normalized,
                 &root.evidence,
                 &options.intensity,
                 root.similar_name_only,
                 root.shared_dependency,
-                &options.custom_exclusions,
+                &normalized_exclusions,
             );
             report.candidates.push(FileCandidate {
                 path: normalized,
@@ -220,6 +233,7 @@ fn scan_file_roots_with_handle_budget(
                 logical_bytes,
                 reclaimable_bytes,
                 assessment,
+                modified_unix_seconds,
             });
         }
     }
@@ -312,6 +326,11 @@ pub enum RegistryValueVisit {
     Cancelled,
 }
 
+pub type RegistryKeyContents = (
+    Result<Vec<String>, String>,
+    Result<Vec<(String, String)>, String>,
+);
+
 pub trait RegistryProvider {
     fn subkeys(&self, view: &RegistryView, key_path: &str) -> Result<Vec<String>, String>;
     fn values(&self, view: &RegistryView, key_path: &str) -> Result<Vec<(String, String)>, String>;
@@ -352,6 +371,13 @@ pub trait RegistryProvider {
         }
         Ok(RegistryValueVisit::Complete)
     }
+
+    /// Read subkeys and values with one provider round-trip. Providers whose
+    /// keys are expensive to open (the real Windows registry) override this
+    /// so each scanned key is opened once instead of twice.
+    fn key_contents(&self, view: &RegistryView, key_path: &str) -> RegistryKeyContents {
+        (self.subkeys(view, key_path), self.values(view, key_path))
+    }
 }
 
 pub fn scan_registry_roots(
@@ -367,37 +393,6 @@ const MAX_REGISTRY_VALUE_BYTES_PER_KEY: usize = 1 << 20;
 enum RegistryContext {
     Parent,
     Incomplete,
-}
-
-struct RegistryExclusionIndex {
-    keys: HashSet<String>,
-}
-
-impl RegistryExclusionIndex {
-    fn new(exclusions: &[String]) -> Self {
-        let keys = exclusions
-            .iter()
-            .map(|exclusion| normalize_registry_path(exclusion))
-            .filter(|exclusion| !exclusion.is_empty())
-            .collect();
-        Self { keys }
-    }
-
-    fn excludes(&self, normalized_key: &str) -> bool {
-        if self.keys.is_empty() {
-            return false;
-        }
-        let mut current = normalized_key;
-        loop {
-            if self.keys.contains(current) {
-                return true;
-            }
-            let Some(index) = current.rfind('\\') else {
-                return false;
-            };
-            current = &current[..index];
-        }
-    }
 }
 
 fn compile_match_terms(terms: &[String]) -> Vec<String> {
@@ -436,10 +431,10 @@ fn scan_registry_with_context(
 ) -> RegistryScanReport {
     let mut report = RegistryScanReport::default();
     let mut seen = HashSet::new();
-    let exclusions = RegistryExclusionIndex::new(&options.custom_exclusions);
     let mut visited = 0usize;
     let mut roots = options.roots.clone();
     roots.sort_by_key(|root| normalize_registry_path(&root.key_path));
+    let normalized_exclusions = normalize_exclusions(&options.custom_exclusions);
 
     'roots: for root in roots {
         let terms = compile_match_terms(&root.match_terms);
@@ -462,7 +457,10 @@ fn scan_registry_with_context(
             }
             visited += 1;
             let normalized = normalize_registry_path(&key_path);
-            if exclusions.excludes(&normalized) {
+            if normalized_exclusions
+                .iter()
+                .any(|exclusion| path_is_within_normalized(&normalized, exclusion))
+            {
                 report.excluded_branches.push(RegistryExcludedBranch {
                     key_path: normalized,
                     view: root.view.clone(),
@@ -555,13 +553,13 @@ fn scan_registry_with_context(
                             view: root.view.clone(),
                             kind: RegistryCandidateKind::Value,
                             shared_parent: true,
-                            assessment: assess_candidate(
+                            assessment: assess_candidate_normalized(
                                 &normalized,
                                 &evidence,
                                 &options.intensity,
                                 false,
                                 false,
-                                &options.custom_exclusions,
+                                &normalized_exclusions,
                             ),
                         });
                     }
@@ -575,13 +573,13 @@ fn scan_registry_with_context(
                         view: root.view.clone(),
                         kind: RegistryCandidateKind::Key,
                         shared_parent: false,
-                        assessment: assess_candidate(
+                        assessment: assess_candidate_normalized(
                             &normalized,
                             &root.evidence,
                             &options.intensity,
                             false,
                             false,
-                            &options.custom_exclusions,
+                            &normalized_exclusions,
                         ),
                     });
                 }
@@ -625,9 +623,18 @@ fn evidence_with_detail(evidence: &[OwnershipEvidence], detail: String) -> Vec<O
 }
 
 fn normalize_registry_path(path: &str) -> String {
-    path.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let mut normalized = String::with_capacity(path.len());
+    for character in path.chars() {
+        if character == '/' {
+            normalized.push('\\');
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
+    while normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
 }
 
 fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
@@ -970,6 +977,7 @@ mod tests {
                     logical_bytes: 0,
                     reclaimable_bytes: 0,
                     assessment: assessment(CandidateDisposition::Candidate),
+                    modified_unix_seconds: None,
                 },
                 FileCandidate {
                     path: r"c:\fixture\child.exe".into(),
@@ -978,6 +986,7 @@ mod tests {
                     logical_bytes: 1,
                     reclaimable_bytes: 1,
                     assessment: assessment(CandidateDisposition::Candidate),
+                    modified_unix_seconds: None,
                 },
                 FileCandidate {
                     path: r"c:\fixture\shared.dll".into(),
@@ -986,6 +995,7 @@ mod tests {
                     logical_bytes: 1,
                     reclaimable_bytes: 1,
                     assessment: assessment(CandidateDisposition::ManualReview),
+                    modified_unix_seconds: None,
                 },
             ],
             issues: vec![],
@@ -1128,6 +1138,7 @@ mod tests {
                 disposition: CandidateDisposition::Candidate,
                 reasons: vec![],
             },
+            modified_unix_seconds: None,
         };
         let key_candidate = |path: &str| RegistryCandidate {
             key_path: path.into(),

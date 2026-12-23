@@ -162,7 +162,14 @@ fn builtin_spec(definition: BuiltinToolDefinition) -> WindowsToolSpec {
 /// The 22 rows documented in the reference manual's Windows Tools matrix.
 /// Help text is original, concise operational guidance rather than a copy of
 /// the vendor manual.
-pub fn builtin_windows_tools_catalog() -> Vec<WindowsToolSpec> {
+static BUILTIN_CATALOG: std::sync::LazyLock<Vec<WindowsToolSpec>> =
+    std::sync::LazyLock::new(build_builtin_windows_tools_catalog);
+
+pub fn builtin_windows_tools_catalog() -> &'static [WindowsToolSpec] {
+    &BUILTIN_CATALOG
+}
+
+fn build_builtin_windows_tools_catalog() -> Vec<WindowsToolSpec> {
     let all = all_reference_platforms();
     let clients = client_reference_platforms();
     let mut malicious_removal_platforms = all.clone();

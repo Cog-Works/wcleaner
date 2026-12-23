@@ -1,8 +1,6 @@
 use super::*;
 use crate::precision::{Pattern, PatternMode};
-use wcleaner_core::settings::{
-    AccentColor, KNOWN_MODULE_IDS, Theme, UiSettings, load_settings, save_settings,
-};
+use wcleaner_core::settings::{AccentColor, KNOWN_MODULE_IDS, Theme, UiSettings, save_settings};
 
 fn setting(heading: impl Into<String>, body: View) -> View {
     card()
@@ -20,7 +18,7 @@ fn save(
 ) -> bool {
     // Read the latest validated settings instead of overwriting unrelated
     // preferences from an earlier render. Nothing here stores approval state.
-    let mut settings = load_settings();
+    let mut settings = ui.current_settings();
     let language = settings.language.clone();
     change(&mut settings);
     match save_settings(&settings) {
@@ -543,7 +541,7 @@ pub(crate) fn settings_view(
     panels: SettingsPanels,
     pattern: Signal<Pattern>,
 ) -> View {
-    let current = load_settings();
+    let current = settings_ui.current_settings();
     let reset_ui = settings_ui.clone();
     let reset_status = status.clone();
     let reset_theme = theme_signal.clone();

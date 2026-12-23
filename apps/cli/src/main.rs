@@ -954,13 +954,44 @@ enum BackupCommand {
     },
 }
 
+fn files_byte_equal(left: &std::path::Path, right: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(mut left_file), Ok(mut right_file)) =
+        (std::fs::File::open(left), std::fs::File::open(right))
+    else {
+        return false;
+    };
+    let (Ok(left_meta), Ok(right_meta)) = (left_file.metadata(), right_file.metadata()) else {
+        return false;
+    };
+    if left_meta.len() != right_meta.len() {
+        return false;
+    }
+    let mut left_buffer = [0u8; 64 * 1024];
+    let mut right_buffer = [0u8; 64 * 1024];
+    loop {
+        let left_read = match left_file.read(&mut left_buffer) {
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        let right_read = match right_file.read(&mut right_buffer) {
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        if left_read != right_read {
+            return false;
+        }
+        if left_read == 0 {
+            return true;
+        }
+        if left_buffer[..left_read] != right_buffer[..right_read] {
+            return false;
+        }
+    }
+}
+
 fn cleanup_target_set_fingerprint(targets: &[wcleaner_core::CleanupTarget]) -> String {
-    let mut encoded = targets
-        .iter()
-        .map(|target| serde_json::to_string(target).unwrap_or_default())
-        .collect::<Vec<_>>();
-    encoded.sort();
-    wcleaner_core::approval_fingerprint(encoded.join("\n").as_bytes())
+    wcleaner_core::cleanup_target_set_fingerprint(targets)
 }
 
 fn require_reviewed_target_set(
@@ -981,6 +1012,14 @@ fn resolve_exact_store_apps(
     entries: &[wcleaner_windows::StoreAppEntry],
     package_full_names: &[String],
 ) -> anyhow::Result<Vec<wcleaner_windows::StoreAppEntry>> {
+    let mut by_package =
+        std::collections::HashMap::<&str, Vec<&wcleaner_windows::StoreAppEntry>>::new();
+    for entry in entries {
+        by_package
+            .entry(entry.package_full_name.as_str())
+            .or_default()
+            .push(entry);
+    }
     let mut seen = std::collections::BTreeSet::new();
     let mut selected = Vec::new();
     for package in package_full_names {
@@ -989,10 +1028,8 @@ fn resolve_exact_store_apps(
                 "duplicate package identity in removal batch: {package}"
             )));
         }
-        let matches = entries
-            .iter()
-            .filter(|entry| entry.package_full_name == *package)
-            .collect::<Vec<_>>();
+        let empty = Vec::new();
+        let matches = by_package.get(package.as_str()).unwrap_or(&empty);
         if matches.len() != 1 {
             return Err(target_invalid(format!(
                 "package identity must resolve to exactly one package in the approved account scope, found {}: {package}",
@@ -1538,6 +1575,16 @@ fn cleanup_target_identity(target: &wcleaner_core::CleanupTarget) -> String {
     }
 }
 
+fn sort_and_dedup_cleanup_targets(targets: &mut Vec<wcleaner_core::CleanupTarget>) {
+    let mut keyed = targets
+        .drain(..)
+        .map(|target| (cleanup_target_identity(&target), target))
+        .collect::<Vec<_>>();
+    keyed.sort_by(|left, right| left.0.cmp(&right.0));
+    keyed.dedup_by(|left, right| left.0 == right.0);
+    *targets = keyed.into_iter().map(|(_, target)| target).collect();
+}
+
 fn select_automatic_cleanup_targets(
     targets: &[wcleaner_core::CleanupTarget],
     selections: &[String],
@@ -1545,13 +1592,12 @@ fn select_automatic_cleanup_targets(
     if selections.is_empty() {
         return Ok(targets.to_vec());
     }
-    let mut by_identity: std::collections::BTreeMap<String, Vec<&wcleaner_core::CleanupTarget>> =
-        std::collections::BTreeMap::new();
-    for target in targets {
+    let mut by_identity = std::collections::HashMap::<String, Vec<usize>>::new();
+    for (index, target) in targets.iter().enumerate() {
         by_identity
             .entry(cleanup_target_identity(target))
             .or_default()
-            .push(target);
+            .push(index);
     }
     let mut selected = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -1563,17 +1609,15 @@ fn select_automatic_cleanup_targets(
         if !seen.insert(normalized.clone()) {
             continue;
         }
-        let matches = by_identity
-            .get(&normalized)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let empty = Vec::new();
+        let matches = by_identity.get(&normalized).unwrap_or(&empty);
         if matches.len() != 1 {
             return Err(target_invalid(format!(
                 "cleanup target selection must match exactly one automatic candidate, found {}: {selection}",
                 matches.len()
             )));
         }
-        selected.push(matches[0].clone());
+        selected.push(targets[matches[0]].clone());
     }
     Ok(selected)
 }
@@ -1793,7 +1837,10 @@ fn portable_registry_hive_form(identity: &str) -> String {
 }
 
 fn normalize_capture_path_text(path: &str) -> String {
-    let replaced = path.replace('/', "\\");
+    let replaced: String = path
+        .chars()
+        .map(|character| if character == '/' { '\\' } else { character })
+        .collect();
     let prefix_len = if replaced.starts_with("\\\\") {
         2
     } else if replaced.starts_with(char::from(92)) {
@@ -1801,19 +1848,23 @@ fn normalize_capture_path_text(path: &str) -> String {
     } else {
         0
     };
-    let body = &replaced[prefix_len..];
-    let normalized_body = body
+    let mut normalized = String::with_capacity(replaced.len());
+    normalized.push_str(&replaced[..prefix_len]);
+    let mut first = true;
+    for component in replaced[prefix_len..]
         .split(char::from(92))
         .filter(|component| !component.is_empty())
-        .collect::<Vec<_>>()
-        .join("\\");
-    format!("{}{normalized_body}", &replaced[..prefix_len])
+    {
+        if !first {
+            normalized.push('\\');
+        }
+        first = false;
+        normalized.push_str(component);
+    }
+    normalized
 }
 
-fn capture_file_path_is_portable(
-    path: &str,
-    mappings: &[wcleaner_tracing::PathScopeMapping],
-) -> bool {
+fn capture_file_path_is_portable_prepared(path: &str, normalized_roots: &[String]) -> bool {
     let normalized = normalize_capture_path_text(path);
     if normalized
         .split(char::from(92))
@@ -1821,19 +1872,42 @@ fn capture_file_path_is_portable(
     {
         return false;
     }
-    mappings.iter().any(|mapping| {
-        let root = normalize_capture_path_text(&mapping.root)
-            .trim_end_matches(char::from(92))
-            .to_string();
-        normalized.eq_ignore_ascii_case(&root)
-            || normalized
-                .get(..root.len() + 1)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&format!("{root}\\")))
+    normalized_roots.iter().any(|root| {
+        normalized.eq_ignore_ascii_case(root)
+            || (normalized.len() > root.len()
+                && normalized
+                    .get(..root.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(root))
+                && normalized.as_bytes().get(root.len()) == Some(&b'\\'))
     })
 }
 
+#[cfg(test)]
+fn capture_file_path_is_portable(
+    path: &str,
+    mappings: &[wcleaner_tracing::PathScopeMapping],
+) -> bool {
+    let normalized_roots = mappings
+        .iter()
+        .map(|mapping| {
+            normalize_capture_path_text(&mapping.root)
+                .trim_end_matches(char::from(92))
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    capture_file_path_is_portable_prepared(path, &normalized_roots)
+}
+
 fn capture_registry_identity_is_portable(identity: &str, current_user_sid: Option<&str>) -> bool {
-    let normalized = identity.trim().replace('/', "\\").to_ascii_lowercase();
+    let trimmed = identity.trim();
+    let mut normalized = String::with_capacity(trimmed.len());
+    for character in trimmed.chars() {
+        if character == '/' {
+            normalized.push('\\');
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
     if normalized == "hklm" || normalized.starts_with("hklm\\") {
         return true;
     }
@@ -1876,6 +1950,14 @@ fn convert_captured_records(
     let current_user_sid = broad_capture
         .then(wcleaner_windows::current_user_sid)
         .flatten();
+    let normalized_portable_roots = path_scopes
+        .iter()
+        .map(|mapping| {
+            normalize_capture_path_text(&mapping.root)
+                .trim_end_matches(char::from(92))
+                .to_string()
+        })
+        .collect::<Vec<_>>();
     // Repeated create/write cycles of the same target collapse into one
     // record, keeping the strongest evidence.
     let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -1889,7 +1971,10 @@ fn convert_captured_records(
                 ..
             } => {
                 if broad_capture {
-                    if !capture_file_path_is_portable(normalized_path, path_scopes) {
+                    if !capture_file_path_is_portable_prepared(
+                        normalized_path,
+                        &normalized_portable_roots,
+                    ) {
                         skipped_unscoped += 1;
                         continue;
                     }
@@ -3899,10 +3984,7 @@ fn privacy_cleanup_targets_for_path(
             selection.targets.push(target);
         }
     }
-    selection.targets.sort_by_key(cleanup_target_identity);
-    selection
-        .targets
-        .dedup_by(|left, right| cleanup_target_identity(left) == cleanup_target_identity(right));
+    sort_and_dedup_cleanup_targets(&mut selection.targets);
     selection.exclusions.sort_by(|left, right| {
         left.identity
             .cmp(&right.identity)
@@ -4141,10 +4223,7 @@ fn collect_windows_registry_privacy_targets(
         }
         append_registry_value_targets(&mut collection, &key_path, max_entries);
     }
-    collection.targets.sort_by_key(cleanup_target_identity);
-    collection
-        .targets
-        .dedup_by(|left, right| cleanup_target_identity(left) == cleanup_target_identity(right));
+    sort_and_dedup_cleanup_targets(&mut collection.targets);
     collection.issues.sort();
     collection.issues.dedup();
     collection
@@ -4264,6 +4343,28 @@ fn windows_registry_privacy_targets(
     Ok(None)
 }
 
+fn office_file_mru_targets_from_keys(
+    keys: &[wcleaner_windows::OfficeMruRegistryKey],
+) -> anyhow::Result<Vec<wcleaner_core::CleanupTarget>> {
+    let mut targets = Vec::new();
+    for key in keys {
+        if !key.supported_version || !key.supported_application {
+            continue;
+        }
+        for value_name in wcleaner_windows::office_mru_history_value_names(&key.key_path)
+            .map_err(|error| anyhow::anyhow!(error))?
+        {
+            targets.push(wcleaner_core::CleanupTarget::RegistryValue {
+                key_path: key.key_path.clone(),
+                value_name,
+                view: wcleaner_core::RegistryView::X64,
+            });
+        }
+    }
+    sort_and_dedup_cleanup_targets(&mut targets);
+    Ok(targets)
+}
+
 fn office_history_targets(
     category: &str,
     registry_roots: &PrivacyRegistryRoots,
@@ -4281,29 +4382,10 @@ fn office_history_targets(
             }
         }
         "file-mru" => {
-            let mut targets = Vec::new();
             let office_base = office_user_registry_base(registry_roots);
-            for key in wcleaner_windows::discover_office_mru_registry_keys_under(&office_base)
-                .map_err(|error| anyhow::anyhow!(error))?
-            {
-                if !key.supported_version || !key.supported_application {
-                    continue;
-                }
-                for value_name in wcleaner_windows::office_mru_history_value_names(&key.key_path)
-                    .map_err(|error| anyhow::anyhow!(error))?
-                {
-                    targets.push(wcleaner_core::CleanupTarget::RegistryValue {
-                        key_path: key.key_path.clone(),
-                        value_name,
-                        view: wcleaner_core::RegistryView::X64,
-                    });
-                }
-            }
-            targets.sort_by_key(cleanup_target_identity);
-            targets.dedup_by(|left, right| {
-                cleanup_target_identity(left) == cleanup_target_identity(right)
-            });
-            Ok(targets)
+            let keys = wcleaner_windows::discover_office_mru_registry_keys_under(&office_base)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            office_file_mru_targets_from_keys(&keys)
         }
         _ => Err(target_invalid(format!(
             "unsupported Office history category: {category}"
@@ -4351,18 +4433,42 @@ fn load_store_app_entries_for_cli(
         .map_err(|error| anyhow::anyhow!(error))
 }
 
-fn store_app_matches(entry: &wcleaner_windows::StoreAppEntry, patterns: &[String]) -> bool {
+struct CompiledWildcardPatterns {
+    patterns: Vec<wcleaner_exporters::WildcardPattern>,
+}
+
+impl CompiledWildcardPatterns {
+    fn new(patterns: &[String]) -> Self {
+        Self {
+            patterns: patterns
+                .iter()
+                .map(|pattern| wcleaner_exporters::WildcardPattern::parse(pattern))
+                .collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    fn matches_any(&self, text: &str) -> bool {
+        self.patterns.iter().any(|pattern| pattern.matches(text))
+    }
+}
+
+fn store_app_matches(
+    entry: &wcleaner_windows::StoreAppEntry,
+    patterns: &CompiledWildcardPatterns,
+) -> bool {
     patterns.is_empty()
-        || patterns.iter().any(|pattern| {
-            wcleaner_exporters::wildcard_matches(pattern, &entry.name)
-                || wcleaner_exporters::wildcard_matches(pattern, &entry.package_full_name)
-                || wcleaner_exporters::wildcard_matches(pattern, &entry.package_family_name)
-                || wcleaner_exporters::wildcard_matches(pattern, &entry.publisher)
-                || entry
-                    .install_location
-                    .as_deref()
-                    .is_some_and(|path| wcleaner_exporters::wildcard_matches(pattern, path))
-        })
+        || patterns.matches_any(&entry.name)
+        || patterns.matches_any(&entry.package_full_name)
+        || patterns.matches_any(&entry.package_family_name)
+        || patterns.matches_any(&entry.publisher)
+        || entry
+            .install_location
+            .as_deref()
+            .is_some_and(|path| patterns.matches_any(path))
 }
 
 fn store_app_export_row(entry: &wcleaner_windows::StoreAppEntry) -> Vec<String> {
@@ -4420,7 +4526,10 @@ const STORE_APP_EXPORT_HEADERS: [&str; 22] = [
     "Non Removable Evidence",
 ];
 
-fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
+fn inventory_matches(
+    entry: &wcleaner_core::InstallEntry,
+    patterns: &CompiledWildcardPatterns,
+) -> bool {
     if patterns.is_empty() {
         return true;
     }
@@ -4432,21 +4541,19 @@ fn inventory_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -
         entry.registry_key.as_deref(),
         entry.product_id.as_deref(),
     ];
-    patterns.iter().any(|pattern| {
-        wcleaner_exporters::wildcard_matches(pattern, &entry.stable_id)
-            || wcleaner_exporters::wildcard_matches(pattern, &entry.display_name)
-            || optional_fields
-                .iter()
-                .flatten()
-                .any(|value| wcleaner_exporters::wildcard_matches(pattern, value))
-    })
+    patterns.matches_any(&entry.stable_id)
+        || patterns.matches_any(&entry.display_name)
+        || optional_fields
+            .iter()
+            .flatten()
+            .any(|value| patterns.matches_any(value))
 }
 
-fn inventory_name_matches(entry: &wcleaner_core::InstallEntry, patterns: &[String]) -> bool {
-    patterns.is_empty()
-        || patterns
-            .iter()
-            .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, &entry.display_name))
+fn inventory_name_matches(
+    entry: &wcleaner_core::InstallEntry,
+    patterns: &CompiledWildcardPatterns,
+) -> bool {
+    patterns.is_empty() || patterns.matches_any(&entry.display_name)
 }
 
 #[derive(Clone, ValueEnum)]
@@ -4612,9 +4719,15 @@ fn attach_journal_evidence(
     if !include_details {
         return Ok(());
     }
+    let operation_ids = operations
+        .iter()
+        .map(|operation| operation.operation_id.clone())
+        .collect::<Vec<_>>();
+    let mut journals = store.operation_journal_entries_for_ids(&operation_ids)?;
     for operation in operations {
-        operation.journal_evidence = store
-            .operation_journal_entries(&operation.operation_id)?
+        operation.journal_evidence = journals
+            .remove(&operation.operation_id)
+            .unwrap_or_default()
             .into_iter()
             .filter(|entry| entry.transition.starts_with("evidence:"))
             .map(|entry| {
@@ -4686,8 +4799,8 @@ fn attach_backup_links(
     operations: &mut [HistoryExportOperation],
     vault: &std::path::Path,
 ) -> Result<(), anyhow::Error> {
-    let file_catalog = wcleaner_backup::list_file_backups(vault)?;
-    let registry_catalog = wcleaner_backup::registry::list_registry_backups(vault)?;
+    let file_catalog = wcleaner_backup::list_file_backups_unverified(vault)?;
+    let registry_catalog = wcleaner_backup::registry::list_registry_backups_unverified(vault)?;
     apply_backup_links(operations, &file_catalog.backups, &registry_catalog.backups);
     Ok(())
 }
@@ -4977,7 +5090,13 @@ fn collect_execution_outcome(
 
 fn print_operation_output(output: &impl serde::Serialize) -> anyhow::Result<()> {
     let value = serde_json::to_value(output)?;
-    println!("{}", serde_json::to_string_pretty(&value)?);
+    {
+        use std::io::Write as _;
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        serde_json::to_writer_pretty(&mut lock, &value)?;
+        writeln!(lock)?;
+    }
     let mut cancelled = false;
     let mut failed_items = 0;
     collect_execution_outcome(&value, &mut cancelled, &mut failed_items);
@@ -5024,15 +5143,18 @@ fn cli_cancellation_token() -> anyhow::Result<std::sync::Arc<std::sync::atomic::
 }
 
 fn print_complete_ndjson_lines(pending: &mut Vec<u8>) {
-    while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
-        let mut line = pending.drain(..=newline).collect::<Vec<_>>();
-        if line.last() == Some(&b'\n') {
-            line.pop();
+    let mut consumed = 0usize;
+    while let Some(relative) = pending[consumed..].iter().position(|byte| *byte == b'\n') {
+        let end = consumed + relative;
+        let mut line_end = end;
+        if line_end > consumed && pending[line_end - 1] == b'\r' {
+            line_end -= 1;
         }
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        println!("{}", String::from_utf8_lossy(&line));
+        println!("{}", String::from_utf8_lossy(&pending[consumed..line_end]));
+        consumed = end + 1;
+    }
+    if consumed > 0 {
+        pending.drain(..consumed);
     }
 }
 
@@ -5888,7 +6010,7 @@ fn update_journal_path() -> std::path::PathBuf {
 }
 
 fn hex_encode(data: &[u8]) -> String {
-    data.iter().map(|byte| format!("{byte:02x}")).collect()
+    wcleaner_core::hex_lower(data)
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
@@ -6152,7 +6274,7 @@ fn apply_staged_update(
                 String::new(),
                 wcleaner_windows::file_attributes_of(dir),
                 wcleaner_windows::security_descriptor_bytes(dir)
-                    .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                    .map(|bytes| wcleaner_core::hex_lower(&bytes)),
                 root_mod,
                 root_acc,
             ));
@@ -6239,14 +6361,8 @@ fn apply_staged_update(
                                         .map(|r| r.to_string_lossy().replace('\\', "/"))
                                         .unwrap_or_default(),
                                     wcleaner_windows::file_attributes_of(&path),
-                                    wcleaner_windows::security_descriptor_bytes(&path).map(
-                                        |bytes| {
-                                            bytes
-                                                .iter()
-                                                .map(|b| format!("{b:02x}"))
-                                                .collect::<String>()
-                                        },
-                                    ),
+                                    wcleaner_windows::security_descriptor_bytes(&path)
+                                        .map(|bytes| wcleaner_core::hex_lower(&bytes)),
                                     mod_t,
                                     acc_t,
                                 ));
@@ -6290,24 +6406,17 @@ fn apply_staged_update(
                                         // sha256, verified before restore so
                                         // a tampered or partial snapshot can
                                         // never be restored over the install.
-                                        let snapshot_bytes = match std::fs::read(&target) {
-                                            Ok(bytes) => bytes,
-                                            Err(error) => {
+                                        let hex = match wcleaner_core::sha256_file_hex(&target) {
+                                            Some(hex) => hex,
+                                            None => {
                                                 snapshot_error = Some(format!(
-                                                    "snapshot hash of {} failed: {error}",
+                                                    "snapshot hash of {} failed",
                                                     target.display()
                                                 ));
                                                 break;
                                             }
                                         };
                                         {
-                                            let bytes = &snapshot_bytes;
-                                            use sha2::Digest as _;
-                                            let digest = sha2::Sha256::digest(bytes);
-                                            let hex = digest
-                                                .iter()
-                                                .map(|byte| format!("{byte:02x}"))
-                                                .collect::<String>();
                                             let rel = target
                                                 .strip_prefix(&rollback_root)
                                                 .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -6316,12 +6425,7 @@ fn apply_staged_update(
                                                 wcleaner_windows::file_attributes_of(&target);
                                             let sd_hex =
                                                 wcleaner_windows::security_descriptor_bytes(&path)
-                                                    .map(|bytes| {
-                                                        bytes
-                                                            .iter()
-                                                            .map(|b| format!("{b:02x}"))
-                                                            .collect::<String>()
-                                                    });
+                                                    .map(|bytes| wcleaner_core::hex_lower(&bytes));
                                             let src_meta = std::fs::symlink_metadata(&path).ok();
                                             let nanos_of =
                                                 |result: std::io::Result<std::time::SystemTime>| {
@@ -6411,10 +6515,7 @@ fn apply_staged_update(
                 {
                     use sha2::Digest as _;
                     let digest = sha2::Sha256::digest(manifest_bytes.as_bytes());
-                    integrity_manifest_sha256 = digest
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>();
+                    integrity_manifest_sha256 = wcleaner_core::hex_lower(&digest);
                 }
                 if let Err(error) = std::fs::write(
                     rollback_root.join("snapshot-integrity.json"),
@@ -6618,9 +6719,8 @@ fn system_time_to_ticks(time: std::time::SystemTime) -> u64 {
 /// manifest), Ok(false) when the metadata itself is type-malformed — a
 /// degraded condition the caller must count and surface rather than treat
 /// as success or absence. Operational failures remain hard errors.
-fn apply_file_times_from_manifest(
-    integrity: &[serde_json::Value],
-    rel: &str,
+fn apply_file_times_from_entry(
+    entry: Option<&serde_json::Value>,
     target: &std::path::Path,
 ) -> anyhow::Result<bool> {
     // File timestamp fidelity comes from the integrity manifest (nanosecond
@@ -6628,10 +6728,7 @@ fn apply_file_times_from_manifest(
     // metadata, which copy semantics may have perturbed. Missing keys mean the
     // snapshot predates file-time fidelity and are skipped. Application is
     // fail-closed: a file whose times cannot be restored is not exact.
-    let Some(entry) = integrity
-        .iter()
-        .find(|e| e.get("path").and_then(|v| v.as_str()) == Some(rel))
-    else {
+    let Some(entry) = entry else {
         return Ok(true);
     };
     // Type validation: a present key with a non-u64 value (string, negative,
@@ -6795,10 +6892,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
         {
             use sha2::Digest as _;
             let digest = sha2::Sha256::digest(&integrity_bytes);
-            let actual_manifest = digest
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
+            let actual_manifest = wcleaner_core::hex_lower(&digest);
             if actual_manifest != expected_manifest {
                 return Err(operational_trace_error(
                     "integrity manifest does not match the journal record; refusing to restore",
@@ -6810,7 +6904,15 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             serde_json::from_str(&integrity_text).map_err(|error| {
                 operational_trace_error(format!("integrity manifest corrupt: {error}"))
             })?;
-        use sha2::Digest as _;
+        let integrity_index: std::collections::HashMap<&str, &serde_json::Value> = integrity
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|rel| (rel, entry))
+            })
+            .collect();
         for entry in &integrity {
             let rel = entry.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let is_dir_entry = entry.get("dir").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -6834,14 +6936,9 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
             }
             let expected = entry.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
             let file_path = std::path::Path::new(snapshot).join(rel.replace('/', "\\"));
-            let bytes = std::fs::read(&file_path).map_err(|error| {
-                operational_trace_error(format!("snapshot file {rel} unreadable: {error}"))
+            let hex = wcleaner_core::sha256_file_hex(&file_path).ok_or_else(|| {
+                operational_trace_error(format!("snapshot file {rel} unreadable"))
             })?;
-            let digest = sha2::Sha256::digest(&bytes);
-            let hex = digest
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
             if hex != expected {
                 return Err(operational_trace_error(format!(
                     "snapshot file {rel} fails integrity verification; refusing to restore a tampered snapshot"
@@ -6888,10 +6985,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
             let snap_file = snapshot_root.join(rel.replace("/", "\\"));
-            match (std::fs::read(target_path), std::fs::read(&snap_file)) {
-                (Ok(current), Ok(expected)) => current != expected,
-                _ => true,
-            }
+            !files_byte_equal(target_path, &snap_file)
         });
         let mut stack: Vec<(std::path::PathBuf, std::path::PathBuf)> =
             vec![(snapshot_root.clone(), install_dir.clone())];
@@ -7001,10 +7095,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 ))
                             })?;
                     }
-                    let already_exact = match (std::fs::read(&path), std::fs::read(&target)) {
-                        (Ok(snapshot_bytes), Ok(target_bytes)) => snapshot_bytes == target_bytes,
-                        _ => false,
-                    };
+                    let already_exact = files_byte_equal(&path, &target);
                     if already_exact {
                         // Identical bytes do not imply identical metadata:
                         // timestamps, attributes, and descriptors must round-trip.
@@ -7012,6 +7103,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             .strip_prefix(&snapshot_root)
                             .map(|r| r.to_string_lossy().replace('\\', "/"))
                             .unwrap_or_default();
+                        let manifest_entry = integrity_index.get(rel_text.as_str()).copied();
                         // A file whose bytes match but whose times cannot be
                         // written (classically the locked running image) is not
                         // exact: fall through to the copy path, which either
@@ -7036,17 +7128,13 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             // manifest values whose live times cannot be
                             // corrected count as a fidelity MISMATCH — a
                             // distinct diagnostic class, never conflated.
-                            match apply_file_times_from_manifest(&integrity, &rel_text, &target) {
+                            match apply_file_times_from_entry(manifest_entry, &target) {
                                 Ok(true) => true,
                                 Ok(false) => {
                                     restore_time_malformed += 1;
                                     true
                                 }
                                 Err(_) => {
-                                    let manifest_entry = integrity.iter().find(|entry| {
-                                        entry.get("path").and_then(|v| v.as_str())
-                                            == Some(rel_text.as_str())
-                                    });
                                     let live_ticks =
                                         std::fs::symlink_metadata(&target).ok().map(|meta| {
                                             (
@@ -7081,16 +7169,10 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 }
                             }
                         } else {
-                            apply_file_times_from_manifest(&integrity, &rel_text, &target)
-                                .unwrap_or(false)
+                            apply_file_times_from_entry(manifest_entry, &target).unwrap_or(false)
                         };
                         if times_exact {
-                            if let Some(attrs) = integrity
-                                .iter()
-                                .find(|entry| {
-                                    entry.get("path").and_then(|v| v.as_str())
-                                        == Some(rel_text.as_str())
-                                })
+                            if let Some(attrs) = manifest_entry
                                 .and_then(|entry| entry.get("attributes"))
                                 .and_then(|v| v.as_u64())
                             {
@@ -7104,12 +7186,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             }
                             // ACL fidelity applies on the skip path too: identical
                             // bytes say nothing about the security descriptor.
-                            if let Some(sd_hex) = integrity
-                                .iter()
-                                .find(|entry| {
-                                    entry.get("path").and_then(|v| v.as_str())
-                                        == Some(rel_text.as_str())
-                                })
+                            if let Some(sd_hex) = manifest_entry
                                 .and_then(|entry| entry.get("security_descriptor"))
                                 .and_then(|v| v.as_str())
                             {
@@ -7143,15 +7220,11 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                 .strip_prefix(&snapshot_root)
                                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                                 .unwrap_or_default();
-                            if !apply_file_times_from_manifest(&integrity, &rel_text, &target)? {
+                            let manifest_entry = integrity_index.get(rel_text.as_str()).copied();
+                            if !apply_file_times_from_entry(manifest_entry, &target)? {
                                 restore_time_malformed += 1;
                             }
-                            if let Some(attrs) = integrity
-                                .iter()
-                                .find(|entry| {
-                                    entry.get("path").and_then(|v| v.as_str())
-                                        == Some(rel_text.as_str())
-                                })
+                            if let Some(attrs) = manifest_entry
                                 .and_then(|entry| entry.get("attributes"))
                                 .and_then(|v| v.as_u64())
                             {
@@ -7165,12 +7238,7 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                             }
                             // ACL fidelity: apply the captured raw security descriptor
                             // after attributes, since descriptor application can reset them.
-                            if let Some(sd_hex) = integrity
-                                .iter()
-                                .find(|entry| {
-                                    entry.get("path").and_then(|v| v.as_str())
-                                        == Some(rel_text.as_str())
-                                })
+                            if let Some(sd_hex) = manifest_entry
                                 .and_then(|entry| entry.get("security_descriptor"))
                                 .and_then(|v| v.as_str())
                             {
@@ -7245,9 +7313,10 @@ fn recover_update_journal(restore: bool, confirm: bool) -> anyhow::Result<serde_
                                     // Byte content is what the boot replacement must
                                     // guarantee; malformed time metadata degrades but
                                     // must not block the deferral itself.
-                                    let _ = apply_file_times_from_manifest(
-                                        &integrity,
-                                        &rel,
+                                    let boot_manifest_entry =
+                                        integrity_index.get(rel.as_str()).copied();
+                                    let _ = apply_file_times_from_entry(
+                                        boot_manifest_entry,
                                         &boot_stage,
                                     )
                                     .map_err(|error| {
@@ -7885,7 +7954,7 @@ fn run_catalog_command(command: CatalogCommand) -> anyhow::Result<()> {
                 ))
             })?;
             let catalog_index_version = cached.index_version;
-            let matcher = wcleaner_catalog_matching::CatalogMatcher::from_owned(cached);
+            let matcher = wcleaner_catalog_matching::CatalogMatcher::from_owned_cached(cached);
             let arch = architecture.as_deref().map(|token| match token {
                 "x64" => Ok(wcleaner_tracing::TraceArchitecture::X64),
                 "x86" => Ok(wcleaner_tracing::TraceArchitecture::X86),
@@ -9268,6 +9337,14 @@ fn resolve_vendor_batch_entries(
     forced_msi: bool,
     prefer_quiet: bool,
 ) -> anyhow::Result<Vec<wcleaner_core::InstallEntry>> {
+    let mut by_stable_id =
+        std::collections::HashMap::<&str, Vec<&wcleaner_core::InstallEntry>>::new();
+    for entry in entries {
+        by_stable_id
+            .entry(entry.stable_id.as_str())
+            .or_default()
+            .push(entry);
+    }
     let mut seen_stable_ids = std::collections::BTreeSet::new();
     let mut selected_entries = Vec::new();
     for stable_id in stable_ids {
@@ -9276,10 +9353,8 @@ fn resolve_vendor_batch_entries(
                 "duplicate stable install ID in batch: {stable_id}"
             )));
         }
-        let matches = entries
-            .iter()
-            .filter(|entry| entry.stable_id == *stable_id)
-            .collect::<Vec<_>>();
+        let empty = Vec::new();
+        let matches = by_stable_id.get(stable_id.as_str()).unwrap_or(&empty);
         if matches.len() != 1 {
             return Err(target_invalid(format!(
                 "stable install ID must resolve to exactly one entry, found {}: {stable_id}",
@@ -9953,24 +10028,8 @@ fn execute_worker_monitored_capture(
             handoff_path.display()
         )
     })?;
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(
-        &mut std::io::Read::take(handoff_file, 256 * 1024 * 1024 + 1),
-        &mut bytes,
-    )
-    .with_context(|| {
-        format!(
-            "failed to read elevated capture handoff {}",
-            handoff_path.display()
-        )
-    })?;
-    if bytes.len() > 256 * 1024 * 1024 {
-        return Err(blocked_by_state(format!(
-            "elevated capture handoff exceeds the 256 MiB safety limit: {}",
-            handoff_path.display()
-        )));
-    }
-    let bundle: wcleaner_capture::MonitoredInstallerCaptureBundle = serde_json::from_slice(&bytes)
+    let reader = std::io::BufReader::new(std::io::Read::take(handoff_file, 256 * 1024 * 1024 + 1));
+    let bundle: wcleaner_capture::MonitoredInstallerCaptureBundle = serde_json::from_reader(reader)
         .map_err(|error| {
             operational_trace_error(format!("elevated capture handoff is malformed: {error}"))
         })?;
@@ -10639,15 +10698,14 @@ fn run_tools_command(command: ToolsCommand) -> anyhow::Result<()> {
             );
         }
         ToolsCommand::List { match_patterns } => {
+            let compiled_patterns = CompiledWildcardPatterns::new(&match_patterns);
             let tools = wcleaner_windows::windows_tools_status()
                 .map_err(|error| anyhow::anyhow!(error))?
                 .into_iter()
                 .filter(|tool| {
-                    match_patterns.is_empty()
-                        || match_patterns.iter().any(|pattern| {
-                            wcleaner_exporters::wildcard_matches(pattern, &tool.spec.name)
-                                || wcleaner_exporters::wildcard_matches(pattern, &tool.spec.id)
-                        })
+                    compiled_patterns.is_empty()
+                        || compiled_patterns.matches_any(&tool.spec.name)
+                        || compiled_patterns.matches_any(&tool.spec.id)
                 })
                 .collect::<Vec<_>>();
             println!("{}", serde_json::to_string_pretty(&tools)?);
@@ -13055,11 +13113,13 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 },
         } => {
             let entries = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?;
+            let compiled_match = CompiledWildcardPatterns::new(&match_patterns);
+            let compiled_name = CompiledWildcardPatterns::new(&match_name_patterns);
             let selected: Vec<_> = entries
                 .iter()
                 .filter(|entry| include_hidden || !entry.hidden)
-                .filter(|entry| inventory_matches(entry, &match_patterns))
-                .filter(|entry| inventory_name_matches(entry, &match_name_patterns))
+                .filter(|entry| inventory_matches(entry, &compiled_match))
+                .filter(|entry| inventory_name_matches(entry, &compiled_name))
                 .skip(offset)
                 .take(limit.unwrap_or(usize::MAX))
                 .collect();
@@ -13133,10 +13193,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     inventory_fixture,
                 },
         } => {
+            let compiled_match = CompiledWildcardPatterns::new(&match_patterns);
             let entries = load_desktop_install_entries_for_cli(inventory_fixture.as_ref())?
                 .into_iter()
                 .filter(|entry| include_hidden || !entry.hidden)
-                .filter(|entry| inventory_matches(entry, &match_patterns))
+                .filter(|entry| inventory_matches(entry, &compiled_match))
                 .skip(offset)
                 .take(limit.unwrap_or(usize::MAX))
                 .collect::<Vec<_>>();
@@ -13603,8 +13664,9 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             command: BackupCommand::ListFiles { vault },
         } => {
             let vault = resolve_backup_vault(vault)?;
-            let catalog = wcleaner_backup::list_file_backups(&vault)?;
-            let (copies, corrupt_copies) = wcleaner_backup::list_file_copy_backups(&vault)?;
+            let catalog = wcleaner_backup::list_file_backups_unverified(&vault)?;
+            let (copies, corrupt_copies) =
+                wcleaner_backup::list_file_copy_backups_unverified(&vault)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -13621,9 +13683,9 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let vault = resolve_backup_vault(vault)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&wcleaner_backup::registry::list_registry_backups(
-                    &vault
-                )?)?
+                serde_json::to_string_pretty(
+                    &wcleaner_backup::registry::list_registry_backups_unverified(&vault)?
+                )?
             );
         }
         Command::Backup {
@@ -13633,7 +13695,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &wcleaner_backup::registry::list_registry_hive_backups(&vault)?
+                    &wcleaner_backup::registry::list_registry_hive_backups_unverified(&vault)?
                 )?
             );
         }
@@ -13689,11 +13751,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "fixed_programdata_default"
             };
             let vault = resolve_backup_vault(vault)?;
-            let files = wcleaner_backup::list_file_backups(&vault)?;
+            let files = wcleaner_backup::list_file_backups_unverified(&vault)?;
             let (file_copies, corrupt_file_copies) =
-                wcleaner_backup::list_file_copy_backups(&vault)?;
-            let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
-            let hives = wcleaner_backup::registry::list_registry_hive_backups(&vault)?;
+                wcleaner_backup::list_file_copy_backups_unverified(&vault)?;
+            let registry = wcleaner_backup::registry::list_registry_backups_unverified(&vault)?;
+            let hives = wcleaner_backup::registry::list_registry_hive_backups_unverified(&vault)?;
             let mut vault_bytes = 0u64;
             if vault.is_dir() {
                 for entry in walkdir::WalkDir::new(&vault).follow_links(false) {
@@ -14229,9 +14291,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     inventory_fixture,
                 },
         } => {
+            let compiled_patterns = CompiledWildcardPatterns::new(&match_patterns);
             let entries = load_store_app_entries_for_cli(inventory_fixture.as_ref())?
                 .into_iter()
-                .filter(|entry| store_app_matches(entry, &match_patterns))
+                .filter(|entry| store_app_matches(entry, &compiled_patterns))
                 .collect::<Vec<_>>();
             println!("{}", serde_json::to_string_pretty(&entries)?);
         }
@@ -14246,9 +14309,10 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     inventory_fixture,
                 },
         } => {
+            let compiled_patterns = CompiledWildcardPatterns::new(&match_patterns);
             let entries = load_store_app_entries_for_cli(inventory_fixture.as_ref())?
                 .into_iter()
-                .filter(|entry| store_app_matches(entry, &match_patterns))
+                .filter(|entry| store_app_matches(entry, &compiled_patterns))
                 .skip(offset)
                 .take(limit.unwrap_or(usize::MAX))
                 .collect::<Vec<_>>();
@@ -14730,14 +14794,13 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
         Command::Autoruns {
             command: AutorunsCommand::List { match_patterns },
         } => {
+            let compiled_patterns = CompiledWildcardPatterns::new(&match_patterns);
             let entries = wcleaner_windows::enumerate_startup_entries()
                 .into_iter()
                 .filter(|entry| {
-                    match_patterns.is_empty()
-                        || match_patterns.iter().any(|pattern| {
-                            wcleaner_exporters::wildcard_matches(pattern, &entry.name)
-                                || wcleaner_exporters::wildcard_matches(pattern, &entry.command)
-                        })
+                    compiled_patterns.is_empty()
+                        || compiled_patterns.matches_any(&entry.name)
+                        || compiled_patterns.matches_any(&entry.command)
                 })
                 .collect::<Vec<_>>();
             println!("{}", serde_json::to_string_pretty(&entries)?);
@@ -14745,21 +14808,18 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
         Command::Autoruns {
             command: AutorunsCommand::Services { match_patterns },
         } => {
+            let compiled_patterns = CompiledWildcardPatterns::new(&match_patterns);
             let entries = wcleaner_windows::enumerate_services()
                 .map_err(|error| anyhow::anyhow!(error))?
                 .into_iter()
                 .filter(|entry| {
-                    match_patterns.is_empty()
-                        || match_patterns.iter().any(|pattern| {
-                            wcleaner_exporters::wildcard_matches(pattern, &entry.name)
-                                || wcleaner_exporters::wildcard_matches(
-                                    pattern,
-                                    &entry.display_name,
-                                )
-                                || entry.path_name.as_deref().is_some_and(|path| {
-                                    wcleaner_exporters::wildcard_matches(pattern, path)
-                                })
-                        })
+                    compiled_patterns.is_empty()
+                        || compiled_patterns.matches_any(&entry.name)
+                        || compiled_patterns.matches_any(&entry.display_name)
+                        || entry
+                            .path_name
+                            .as_deref()
+                            .is_some_and(|path| compiled_patterns.matches_any(path))
                 })
                 .collect::<Vec<_>>();
             let entries = entries
@@ -14780,18 +14840,18 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
         Command::Autoruns {
             command: AutorunsCommand::Tasks { match_patterns },
         } => {
+            let compiled_patterns = CompiledWildcardPatterns::new(&match_patterns);
             let entries = wcleaner_windows::enumerate_scheduled_tasks()
                 .map_err(|error| anyhow::anyhow!(error))?
                 .into_iter()
                 .filter(|entry| {
-                    match_patterns.is_empty()
-                        || match_patterns.iter().any(|pattern| {
-                            wcleaner_exporters::wildcard_matches(pattern, &entry.task_name)
-                                || wcleaner_exporters::wildcard_matches(pattern, &entry.task_path)
-                                || entry.author.as_deref().is_some_and(|author| {
-                                    wcleaner_exporters::wildcard_matches(pattern, author)
-                                })
-                        })
+                    compiled_patterns.is_empty()
+                        || compiled_patterns.matches_any(&entry.task_name)
+                        || compiled_patterns.matches_any(&entry.task_path)
+                        || entry
+                            .author
+                            .as_deref()
+                            .is_some_and(|author| compiled_patterns.matches_any(author))
                 })
                 .collect::<Vec<_>>();
             let entries = entries
@@ -15026,14 +15086,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "service {name} is protected as {reason}; removal is refused"
                 )));
             }
-            if !wcleaner_windows::enumerate_startup_entries()
-                .into_iter()
-                .any(|entry| {
-                    entry
-                        .source
-                        .eq_ignore_ascii_case(&format!("service:{name}"))
-                })
-            {
+            if wcleaner_windows::service_startup_entry(&name).is_none() {
                 return Err(target_invalid(format!(
                     "service {name} was not found in the service inventory"
                 )));
@@ -15076,14 +15129,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 start_type.as_u32(),
             )
             .map_err(target_invalid)?;
-            if wcleaner_windows::enumerate_startup_entries()
-                .into_iter()
-                .any(|entry| {
-                    entry
-                        .source
-                        .eq_ignore_ascii_case(&format!("service:{name}"))
-                })
-            {
+            if wcleaner_windows::service_startup_entry(&name).is_some() {
                 return Err(target_invalid(format!(
                     "service {name} already exists in the service inventory"
                 )));
@@ -15240,14 +15286,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 )));
             }
             let desired_start_type = start_type.as_u32();
-            let service_entry = wcleaner_windows::enumerate_startup_entries()
-                .into_iter()
-                .find(|entry| {
-                    entry
-                        .source
-                        .eq_ignore_ascii_case(&format!("service:{name}"))
-                })
-                .ok_or_else(|| {
+            let service_entry =
+                wcleaner_windows::service_startup_entry(&name).ok_or_else(|| {
                     target_invalid(format!(
                         "service {name} was not found in the service inventory"
                     ))
@@ -16469,7 +16509,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 Vec::new()
             };
             let file_mru_targets = if include_file_mru {
-                office_history_targets("file-mru", &registry_roots)?
+                office_file_mru_targets_from_keys(&registry_mru_keys)?
             } else {
                 Vec::new()
             };
@@ -16482,6 +16522,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 &office_machine_registry_base(&registry_roots),
             );
             let office_installation_count = office_inventory.installations.len();
+            let office_running_processes = wcleaner_windows::office_processes_running();
             print_operation_output(&serde_json::json!({
                 "account_scope": "current_user",
                 "file_categories": file_categories,
@@ -16498,8 +16539,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 "file_mru_automatic_candidate_count": file_mru_targets.len(),
                 "file_mru_target_identity_preview": file_mru_targets.iter().take(100).map(cleanup_target_identity).collect::<Vec<_>>(),
                 "file_mru_selected_target_identities": selected_file_mru_targets.iter().map(cleanup_target_identity).collect::<Vec<_>>(),
-                "office_running": !wcleaner_windows::office_processes_running().is_empty(),
-                "running_process_ids": wcleaner_windows::office_processes_running().iter().map(|process| process.process_id).collect::<Vec<_>>(),
+                "office_running": !office_running_processes.is_empty(),
+                "running_process_ids": office_running_processes.iter().map(|process| process.process_id).collect::<Vec<_>>(),
                 "delete_blocked_when_running": true,
                 "registry_values_enumerated": true,
                 "content_enumerated": false,

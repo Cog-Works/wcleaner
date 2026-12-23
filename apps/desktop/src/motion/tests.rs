@@ -611,6 +611,9 @@ fn panel_shell(rig: &mut Rig) -> (zgx::compose::ViewHandle, Signal<bool>, Signal
         help_open: rig.ui.signal(false),
         pattern: rig.ui.signal(precision::Pattern::default()),
         search: precision::ViewRef::default(),
+        inventory_view: rig
+            .ui
+            .signal(wcleaner_core::inventory_view::InventoryViewState::default()),
         synthetic: true,
         elevated: Some(false),
     };

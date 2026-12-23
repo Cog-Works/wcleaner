@@ -22,6 +22,8 @@ BINARY_ASSETS = {
     STORE_LOGOS / "Square150x150Logo.png": "c31c6a23861ca45fe2623a52a23fcb3f17f19b907f3e013bbea5ee170fa82424",
     STORE_LOGOS / "Square44x44Logo.png": "568c5b5f4a3a53114df9ef43da9b2ff56ea1dfdbf67ae542be287ac1ace9cae9",
     STORE_LOGOS / "StoreLogo.png": "6df547ec1e0aa7815874eb4de7c4789670512078d741b2ea52179e13d05810da",
+    ROOT / "design" / "assets" / "junk-files.png": "f7f7bad4d662a8eea90117ce9c66d01cdef2799c749bfffa4b8f544bbff0e069",
+    ROOT / "website" / "assets" / "wcleaner-launch.mp4": "c42e0009b62e13b56f20e0b815f63bbc0a7652abb572cf5d4a6c6d0e59c99edf",
 }
 for path, digest in BINARY_ASSETS.items():
     if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:

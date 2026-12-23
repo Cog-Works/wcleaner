@@ -1,8 +1,7 @@
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     rc::Rc,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 use wcleaner_core::resources::tr;
@@ -17,9 +16,9 @@ use wcleaner_core::{
     InstallEntry,
     inventory_view::{
         InventoryColumn, InventoryEntryMetadata, InventoryGroupMode, InventoryListRow,
-        InventoryMergeSummary, InventoryProjection, InventoryProjectionCache, InventoryRow,
-        InventorySortDirection, InventoryViewMode, InventoryViewState, InventoryViewStateWriter,
-        InventoryVisualRow, inventory_empty_state_message,
+        InventoryMergeSummary, InventoryProjection, InventoryRow, InventorySortDirection,
+        InventoryViewMode, InventoryViewState, InventoryViewStateWriter, InventoryVisualRow,
+        inventory_empty_state_message, project_inventory_shared, visual_inventory_rows,
     },
 };
 use zgx::{compose::prelude::*, container_query::Query, reactive::Signal, semantics::Role};
@@ -59,15 +58,6 @@ fn now_epoch_seconds() -> u64 {
         .as_secs()
 }
 
-thread_local! {
-    static INVENTORY_PROJECTION_CACHE: RefCell<InventoryProjectionCache> =
-        RefCell::new(InventoryProjectionCache::default());
-}
-
-fn with_projection_cache<R>(action: impl FnOnce(&mut InventoryProjectionCache) -> R) -> R {
-    INVENTORY_PROJECTION_CACHE.with(|cache| action(&mut cache.borrow_mut()))
-}
-
 static VIEW_STATE_WRITER: OnceLock<Result<InventoryViewStateWriter, String>> = OnceLock::new();
 
 fn view_state_writer() -> Result<&'static InventoryViewStateWriter, String> {
@@ -95,41 +85,6 @@ pub(super) fn take_inventory_view_state_save_error() -> Option<String> {
 pub(super) fn flush_inventory_view_state_save() {
     if let Some(Ok(writer)) = VIEW_STATE_WRITER.get() {
         writer.wait_idle();
-    }
-}
-
-/// Compact switch key for the saved view. Big first-seen maps are excluded:
-/// they only change together with the inventory snapshot revision.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct InventoryViewKey {
-    view_mode: InventoryViewMode,
-    sort_column: InventoryColumn,
-    sort_direction: InventorySortDirection,
-    group_mode: InventoryGroupMode,
-    visible_columns: Vec<InventoryColumn>,
-    include_hidden: bool,
-    include_system: bool,
-    new_only: bool,
-    updates_only: bool,
-    comments: BTreeMap<String, String>,
-    custom_groups: BTreeMap<String, String>,
-    selected_ids: BTreeSet<String>,
-}
-
-pub(super) fn view_state_key(state: &InventoryViewState) -> InventoryViewKey {
-    InventoryViewKey {
-        view_mode: state.view_mode,
-        sort_column: state.sort_column,
-        sort_direction: state.sort_direction,
-        group_mode: state.group_mode,
-        visible_columns: state.visible_columns.clone(),
-        include_hidden: state.include_hidden,
-        include_system: state.include_system,
-        new_only: state.new_only,
-        updates_only: state.updates_only,
-        comments: state.comments.clone(),
-        custom_groups: state.custom_groups.clone(),
-        selected_ids: state.selected_ids.clone(),
     }
 }
 
@@ -363,20 +318,16 @@ pub(super) fn is_current(exec: &DesktopExec, entry: &InstallEntry) -> bool {
 pub(super) fn current_detail(exec: &DesktopExec, query: &Signal<String>) -> Option<InstallEntry> {
     let search = query.with_untracked(|s| s.to_lowercase());
     let entry = exec.data.with_untracked(|data| {
-        exec.inventory_view.with_untracked(|state| {
-            let projection = with_projection_cache(|cache| {
-                cache.project(
-                    data.inventory_revision,
-                    state,
-                    &data.entries,
-                    &data.entries_metadata,
-                    &search,
-                    now_epoch_seconds(),
-                )
-            });
-            let focused = exec.focused_program.with_untracked(Clone::clone);
-            detail_candidate(&projection, focused.as_deref()).map(|row| row.entry.clone())
-        })
+        let state = exec.inventory_view.with_untracked(Clone::clone);
+        let projection = project_inventory_shared(
+            &state,
+            &data.entries,
+            &data.entries_metadata,
+            &search,
+            now_epoch_seconds(),
+        );
+        let focused = exec.focused_program.with_untracked(Clone::clone);
+        detail_candidate(&projection, focused.as_deref()).map(|row| (*row.entry).clone())
     });
     entry.filter(|entry| is_current(exec, entry))
 }
@@ -470,8 +421,11 @@ fn execute_confirmed_vendor_uninstall(
     );
 }
 
-fn unique_snapshot(entries: &[InstallEntry], expected: &InstallEntry) -> bool {
-    let mut current = entries.iter().filter(|e| e.stable_id == expected.stable_id);
+fn unique_snapshot(entries: &[Arc<InstallEntry>], expected: &InstallEntry) -> bool {
+    let mut current = entries
+        .iter()
+        .map(|entry| entry.as_ref())
+        .filter(|e| e.stable_id == expected.stable_id);
     !expected.stable_id.trim().is_empty()
         && current.next() == Some(expected)
         && current.next().is_none()
@@ -601,9 +555,8 @@ fn field(label: &str, value: impl Into<String>) -> View {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inventory_list_filtered(
-    entries: Rc<Vec<InstallEntry>>,
+    entries: Rc<Vec<Arc<InstallEntry>>>,
     metadata: Rc<BTreeMap<String, InventoryEntryMetadata>>,
-    inventory_revision: u64,
     inventory_error: Option<String>,
     merge_summary: InventoryMergeSummary,
     search: &str,
@@ -618,61 +571,14 @@ pub(super) fn inventory_list_filtered(
     focused: Signal<Option<String>>,
     inspector_scroll: Signal<f32>,
 ) -> View {
-    view_state.with_untracked(|state| {
-        inventory_list_filtered_for_state(
-            state,
-            entries,
-            metadata,
-            inventory_revision,
-            inventory_error,
-            merge_summary,
-            search,
-            offset,
-            export_status,
-            view_state.clone(),
-            group_input,
-            comment_input,
-            exec,
-            armed_uninstall,
-            language,
-            focused,
-            inspector_scroll,
-        )
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn inventory_list_filtered_for_state(
-    state: &InventoryViewState,
-    entries: Rc<Vec<InstallEntry>>,
-    metadata: Rc<BTreeMap<String, InventoryEntryMetadata>>,
-    inventory_revision: u64,
-    inventory_error: Option<String>,
-    merge_summary: InventoryMergeSummary,
-    search: &str,
-    offset: Signal<f32>,
-    export_status: Signal<String>,
-    view_state: Signal<InventoryViewState>,
-    group_input: Signal<String>,
-    comment_input: NoteDraft,
-    exec: Option<Rc<DesktopExec>>,
-    armed_uninstall: Signal<Option<String>>,
-    language: &str,
-    focused: Signal<Option<String>>,
-    inspector_scroll: Signal<f32>,
-) -> View {
-    let (projection, visual_rows) = with_projection_cache(|cache| {
-        let projection = cache.project(
-            inventory_revision,
-            state,
-            &entries,
-            &metadata,
-            search,
-            now_epoch_seconds(),
-        );
-        let visual_rows = cache.visual_rows(&projection, state.view_mode);
-        (projection, visual_rows)
-    });
+    let state = view_state.get();
+    let projection = Rc::new(project_inventory_shared(
+        &state,
+        &entries,
+        &metadata,
+        search,
+        now_epoch_seconds(),
+    ));
 
     let c = colors();
     let ctx = Programs {
@@ -696,10 +602,10 @@ fn inventory_list_filtered_for_state(
         projection.total_entries,
         projection.visible_entries,
         search,
-        state,
+        &state,
     );
-    let title = ctx.page_header(&projection, detail, state, total, measured);
-    let toolbar = ctx.toolbar(state, group_input, merge_summary);
+    let title = ctx.page_header(&projection, detail, &state, total, measured);
+    let toolbar = ctx.toolbar(&state, group_input, merge_summary);
     let mut center = column()
         .min_w(0.)
         .min_h(0.)
@@ -759,9 +665,9 @@ fn inventory_list_filtered_for_state(
                 .text_wrap(true),
             );
         }
-        center = center.child(ctx.table(&projection, detail, state, offset, visual_rows));
+        center = center.child(ctx.table(&projection, detail, &state, offset));
     }
-    center = center.child(ctx.selection_actions(&projection, state, detail));
+    center = center.child(ctx.selection_actions(&projection, &state, detail));
     let mut split = row()
         .w_full()
         .min_w(0.)
@@ -845,17 +751,17 @@ mod tests {
     #[test]
     fn stale_blank_and_duplicate_records_are_never_live_targets() {
         let one = entry("one");
-        let same = [one.clone(), one.clone()];
+        let same = [Arc::new(one.clone()), Arc::new(one.clone())];
         assert!(!unique_snapshot(&[], &one));
         assert!(unique_snapshot(&same[..1], &one));
         assert!(!unique_snapshot(&same, &one));
         let blank = entry(" ");
-        assert!(!unique_snapshot(std::slice::from_ref(&blank), &blank));
+        assert!(!unique_snapshot(&[Arc::new(blank.clone())], &blank));
         let changed = InstallEntry {
             version: Some("2".to_owned()),
             ..one.clone()
         };
-        assert!(!unique_snapshot(&[changed], &one));
+        assert!(!unique_snapshot(&[Arc::new(changed)], &one));
     }
 
     pub(super) fn entry(id: &str) -> InstallEntry {
@@ -961,23 +867,5 @@ mod tests {
         assert_eq!(initials("OBS Studio"), "OB");
         assert_eq!(initials(""), "?");
         assert_eq!(initials("Ångström"), "ÅN");
-    }
-
-    #[test]
-    fn view_switch_key_tracks_selection_but_not_bulk_first_seen_maps() {
-        let base = InventoryViewState::default();
-        let mut selection = base.clone();
-        selection.toggle_selected("chosen");
-        assert_ne!(view_state_key(&base), view_state_key(&selection));
-        let mut first_seen = base.clone();
-        first_seen.first_seen_epoch.insert("bulk".to_owned(), 123);
-        assert_eq!(
-            view_state_key(&base),
-            view_state_key(&first_seen),
-            "first-seen bulk maps change with the inventory snapshot revision"
-        );
-        let mut commented = base.clone();
-        commented.set_comment("one", "note").unwrap();
-        assert_ne!(view_state_key(&base), view_state_key(&commented));
     }
 }
