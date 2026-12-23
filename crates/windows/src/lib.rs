@@ -648,30 +648,71 @@ fn test_desktop_install_fixture_path() -> Option<std::path::PathBuf> {
     }
 }
 
+/// Desktop install inventory plus any evidence that enumeration was partial.
+///
+/// Callers that use inventory to prove exclusive ownership must treat a
+/// non-empty `issues` list as insufficient evidence and fail closed.
+#[derive(Clone, Debug)]
+pub struct DesktopInstallDiscovery {
+    pub entries: Vec<InstallEntry>,
+    pub issues: Vec<String>,
+}
+
+impl DesktopInstallDiscovery {
+    pub fn is_complete(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
 pub fn discover_desktop_installs() -> Result<Vec<InstallEntry>, WindowsAdapterError> {
+    discover_desktop_installs_with_evidence().map(|discovery| discovery.entries)
+}
+
+pub fn discover_desktop_installs_with_evidence()
+-> Result<DesktopInstallDiscovery, WindowsAdapterError> {
     #[cfg(feature = "test-msi-inventory-override")]
     if let Some(path) = test_desktop_install_fixture_path() {
-        return load_desktop_install_discovery_fixture(&path).map_err(|detail| {
-            WindowsAdapterError::Os {
+        return load_desktop_install_discovery_fixture_document(&path)
+            .map_err(|detail| WindowsAdapterError::Os {
                 operation: format!("load desktop install discovery fixture {}", path.display()),
                 detail,
-            }
-        });
+            })
+            .and_then(|document| {
+                desktop_install_discovery_from_fixture_document(&document).map_err(|detail| {
+                    WindowsAdapterError::Os {
+                        operation: format!(
+                            "parse desktop install discovery fixture {}",
+                            path.display()
+                        ),
+                        detail,
+                    }
+                })
+            });
     }
 
     let mut entries = Vec::new();
+    let mut issues = Vec::new();
     let current_user_sid = current_user_sid();
     for root in [RegistryRoot::CurrentUser, RegistryRoot::LocalMachine] {
         for view in [RegistryView::X64, RegistryView::X86] {
-            if let Err(error) =
-                scan_uninstall_view(root, &view, current_user_sid.as_deref(), &mut entries)
-            {
+            if let Err(error) = scan_uninstall_view(
+                root,
+                &view,
+                current_user_sid.as_deref(),
+                &mut entries,
+                &mut issues,
+            ) {
+                let detail = format!("uninstall registry view unavailable: {error}");
                 tracing::debug!(?error, ?root, ?view, "uninstall registry view unavailable");
+                issues.push(detail);
             }
         }
     }
-    scan_msi_products(&mut entries);
-    Ok(finalize_desktop_install_entries(entries))
+    scan_msi_products(&mut entries, &mut issues);
+    Ok(DesktopInstallDiscovery {
+        entries: finalize_desktop_install_entries(entries),
+        issues,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -993,6 +1034,23 @@ pub fn install_entries_from_desktop_install_discovery_fixture(
     Ok(finalize_desktop_install_entries(entries))
 }
 
+pub fn desktop_install_discovery_from_fixture_document(
+    document: &DesktopInstallDiscoveryFixture,
+) -> Result<DesktopInstallDiscovery, String> {
+    let entries = install_entries_from_desktop_install_discovery_fixture(document)?;
+    let issues = document
+        .msi_enumeration_issues
+        .iter()
+        .map(|issue| {
+            format!(
+                "msi enumeration incomplete: context {:?}, user scope {:?}, status {}",
+                issue.context, issue.user_scope, issue.status
+            )
+        })
+        .collect();
+    Ok(DesktopInstallDiscovery { entries, issues })
+}
+
 pub fn load_desktop_install_discovery_fixture(
     path: &std::path::Path,
 ) -> Result<Vec<InstallEntry>, String> {
@@ -1005,6 +1063,7 @@ fn scan_uninstall_view(
     view: &RegistryView,
     current_user_sid: Option<&str>,
     entries: &mut Vec<InstallEntry>,
+    issues: &mut Vec<String>,
 ) -> Result<(), WindowsAdapterError> {
     let parent = match root {
         RegistryRoot::CurrentUser => CURRENT_USER,
@@ -1022,11 +1081,14 @@ fn scan_uninstall_view(
             Ok(child) => child,
             Err(error) => {
                 tracing::debug!(?error, child_name, "skipping unreadable uninstall key");
+                issues.push(format!("unreadable uninstall key {child_name}: {error}"));
                 continue;
             }
         };
-        if let Some(entry) = read_entry(root, view.clone(), current_user_sid, &child_name, &child) {
-            entries.push(entry);
+        match read_entry(root, view.clone(), current_user_sid, &child_name, &child) {
+            Ok(Some(entry)) => entries.push(entry),
+            Ok(None) => {}
+            Err(error) => issues.push(format!("unreadable uninstall key {child_name}: {error}")),
         }
     }
     Ok(())
@@ -1038,10 +1100,14 @@ fn read_entry(
     current_user_sid: Option<&str>,
     child_name: &str,
     key: &Key,
-) -> Option<InstallEntry> {
-    let display_name = key.get_string("DisplayName").ok()?.trim().to_string();
+) -> Result<Option<InstallEntry>, String> {
+    let display_name = match key.get_string("DisplayName") {
+        Ok(value) => value.trim().to_string(),
+        Err(error) if registry_error_is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(format!("DisplayName is unreadable: {error}")),
+    };
     if display_name.is_empty() {
-        return None;
+        return Ok(None);
     }
     let registry_path = format!(
         "{}\\{}\\{}",
@@ -1080,7 +1146,9 @@ fn read_entry(
             .map(|kb| u64::from(kb) * 1024),
         system_component: key.get_u32("SystemComponent").ok() == Some(1),
     };
-    install_entry_from_source_record(&record).ok()
+    install_entry_from_source_record(&record)
+        .map(Some)
+        .map_err(|error| format!("uninstall record is invalid: {error}"))
 }
 
 fn stable_install_id(
@@ -1102,22 +1170,22 @@ fn stable_install_id(
     stable_hex_digest(identity.as_bytes())
 }
 
-fn scan_msi_products(entries: &mut Vec<InstallEntry>) {
-    scan_msi_context(MSIINSTALLCONTEXT_MACHINE, None, entries);
+fn scan_msi_products(entries: &mut Vec<InstallEntry>, issues: &mut Vec<String>) {
+    scan_msi_context(MSIINSTALLCONTEXT_MACHINE, None, entries, issues);
     let all_users = w!("s-1-1-0");
     let mut scanned_user_context = false;
     for context in [
         MSIINSTALLCONTEXT_USERMANAGED,
         MSIINSTALLCONTEXT_USERUNMANAGED,
     ] {
-        scanned_user_context |= scan_msi_context(context, Some(all_users), entries);
+        scanned_user_context |= scan_msi_context(context, Some(all_users), entries, issues);
     }
     if !scanned_user_context {
         for context in [
             MSIINSTALLCONTEXT_USERMANAGED,
             MSIINSTALLCONTEXT_USERUNMANAGED,
         ] {
-            scan_msi_context(context, None, entries);
+            scan_msi_context(context, None, entries, issues);
         }
     }
 }
@@ -1126,13 +1194,29 @@ fn scan_msi_context(
     context: MSIINSTALLCONTEXT,
     user_sid: Option<PCWSTR>,
     entries: &mut Vec<InstallEntry>,
+    issues: &mut Vec<String>,
 ) -> bool {
     let scan = scan_msi_context_records_detailed(context, user_sid);
+    if let Some(status) = scan.error_status {
+        issues.push(format!(
+            "msi enumeration unavailable for context {}: status {status}",
+            context.0
+        ));
+    }
+    let record_count = scan.records.len();
+    let entries_before = entries.len();
     entries.extend(
         scan.records
             .iter()
             .filter_map(|record| install_entry_from_source_record(record).ok()),
     );
+    if entries.len() - entries_before < record_count {
+        issues.push(format!(
+            "msi enumeration could not normalize {} product record(s) for context {}",
+            record_count - (entries.len() - entries_before),
+            context.0
+        ));
+    }
     scan.saw_success
 }
 
@@ -1635,6 +1719,38 @@ pub struct ProgramDetailsMetadata {
     pub windows_installer: Option<bool>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct ProgramInventoryMetadata {
+    pub display_icon: Option<String>,
+    pub install_date: Option<String>,
+    pub website: Option<String>,
+    pub update_link: Option<String>,
+    pub help_link: Option<String>,
+}
+
+/// Narrow metadata read for the live desktop inventory. It deliberately skips
+/// install-location probing and fields the inventory view never displays, so
+/// startup cost scales only with the values needed to render program rows.
+pub fn program_inventory_metadata(entry: &InstallEntry) -> ProgramInventoryMetadata {
+    let mut metadata = ProgramInventoryMetadata::default();
+    let Some(key_path) = entry
+        .registry_key
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return metadata;
+    };
+    let view = entry.registry_view.clone().unwrap_or(RegistryView::X64);
+    if let Ok(key) = open_registry_path(&view, key_path) {
+        metadata.display_icon = optional_string(&key, "DisplayIcon");
+        metadata.install_date = optional_string(&key, "InstallDate");
+        metadata.website = optional_string(&key, "URLInfoAbout");
+        metadata.update_link = optional_string(&key, "URLUpdateInfo");
+        metadata.help_link = optional_string(&key, "HelpLink");
+    }
+    metadata
+}
+
 pub fn program_details_metadata(entry: &InstallEntry) -> ProgramDetailsMetadata {
     let mut metadata = ProgramDetailsMetadata::default();
     if let Some(location) = entry
@@ -1691,26 +1807,93 @@ pub fn program_details_metadata(entry: &InstallEntry) -> ProgramDetailsMetadata 
 
 pub fn finalize_desktop_install_entries(mut entries: Vec<InstallEntry>) -> Vec<InstallEntry> {
     dedupe_entries(&mut entries);
-    entries.sort_by(|left, right| {
-        left.display_name
-            .to_lowercase()
-            .cmp(&right.display_name.to_lowercase())
-            .then_with(|| left.version.cmp(&right.version))
-            .then_with(|| left.stable_id.cmp(&right.stable_id))
+    // Cache the lowercase display names instead of lowercasing both sides on
+    // every comparison. The tuple preserves the exact previous ordering.
+    entries.sort_by_cached_key(|entry| {
+        (
+            entry.display_name.to_lowercase(),
+            entry.version.clone(),
+            entry.stable_id.clone(),
+        )
     });
     entries
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum DedupeBucketKey {
+    Product {
+        product_id: String,
+        owner_sid: Option<String>,
+        account_scope: u8,
+    },
+    Metadata {
+        display_name: String,
+        version: Option<String>,
+        install_location: Option<String>,
+        owner_sid: Option<String>,
+        account_scope: u8,
+    },
+}
+
+fn account_scope_rank(scope: &AccountScope) -> u8 {
+    match scope {
+        AccountScope::CurrentUser => 0,
+        AccountScope::AllUsers => 1,
+        AccountScope::Machine => 2,
+    }
+}
+
+fn dedupe_bucket_key(entry: &InstallEntry) -> DedupeBucketKey {
+    let account_scope = account_scope_rank(&entry.account_scope);
+    match entry.product_id.as_deref() {
+        Some(product_id) => DedupeBucketKey::Product {
+            product_id: product_id.to_ascii_lowercase(),
+            owner_sid: entry.owner_sid.clone(),
+            account_scope,
+        },
+        None => DedupeBucketKey::Metadata {
+            display_name: entry.display_name.to_ascii_lowercase(),
+            version: entry.version.clone(),
+            install_location: entry.install_location.clone(),
+            owner_sid: entry.owner_sid.clone(),
+            account_scope,
+        },
+    }
+}
+
 fn dedupe_entries(entries: &mut Vec<InstallEntry>) {
     let mut unique = Vec::<InstallEntry>::new();
+    let mut buckets =
+        std::collections::HashMap::<DedupeBucketKey, std::collections::BTreeSet<usize>>::new();
     for entry in entries.drain(..) {
-        if let Some(index) = unique
-            .iter()
-            .position(|existing| same_install_record(existing, &entry))
-        {
+        let bucket = dedupe_bucket_key(&entry);
+        // Only records in the same bucket can satisfy same_install_record; the
+        // ordered index set keeps the first-match order identical to a linear
+        // scan while avoiding comparisons against unrelated inventory rows.
+        let matching_index = buckets.get(&bucket).and_then(|indices| {
+            indices
+                .iter()
+                .copied()
+                .find(|index| same_install_record(&unique[*index], &entry))
+        });
+        if let Some(index) = matching_index {
+            let previous_bucket = dedupe_bucket_key(&unique[index]);
             merge_install_record(&mut unique[index], entry);
+            let next_bucket = dedupe_bucket_key(&unique[index]);
+            if previous_bucket != next_bucket {
+                let empty = buckets.get_mut(&previous_bucket).is_some_and(|indices| {
+                    indices.remove(&index);
+                    indices.is_empty()
+                });
+                if empty {
+                    buckets.remove(&previous_bucket);
+                }
+                buckets.entry(next_bucket).or_default().insert(index);
+            }
         } else {
+            let index = unique.len();
             unique.push(entry);
+            buckets.entry(bucket).or_default().insert(index);
         }
     }
     *entries = unique;
@@ -2085,6 +2268,56 @@ pub fn remove_shell_integration(cli_exe: &std::path::Path) -> Result<Vec<ShellVe
 
 pub struct WindowsRegistryProvider;
 
+fn registry_key_value_counts(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+) -> Result<(u32, u32), String> {
+    let mut value_count = 0u32;
+    let mut max_name_len = 0u32;
+    // SAFETY: `hkey` is an open key owned by the caller. Optional output
+    // pointers are null; the two non-null pointers are valid writable `u32`s
+    // for the duration of the call.
+    let status = unsafe {
+        windows_sys::Win32::System::Registry::RegQueryInfoKeyW(
+            hkey,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut value_count,
+            &mut max_name_len,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+    }
+    Ok((value_count, max_name_len))
+}
+
+fn decode_registry_value_text(value_type: u32, data: &[u8]) -> String {
+    use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ};
+
+    if matches!(value_type, REG_SZ | REG_EXPAND_SZ) && data.len().is_multiple_of(2) {
+        let mut units = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect::<Vec<_>>();
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        if let Ok(text) = String::from_utf16(&units) {
+            return text;
+        }
+    }
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 impl wcleaner_scanner::RegistryProvider for WindowsRegistryProvider {
     fn subkeys(&self, view: &RegistryView, key_path: &str) -> Result<Vec<String>, String> {
         let key = open_registry_scan_path(view, key_path)?;
@@ -2108,6 +2341,122 @@ impl wcleaner_scanner::RegistryProvider for WindowsRegistryProvider {
                 (name, text)
             })
             .collect())
+    }
+
+    fn values_readable(&self, view: &RegistryView, key_path: &str) -> Result<(), String> {
+        let key = open_registry_scan_path(view, key_path)?;
+        // Querying key metadata requires KEY_QUERY_VALUE without allocating
+        // buffers sized to the largest value. Non-shared scan branches only
+        // need this readability evidence; they never match value data.
+        registry_key_value_counts(key.as_raw()).map(|_| ())
+    }
+
+    fn visit_values(
+        &self,
+        view: &RegistryView,
+        key_path: &str,
+        max_values: usize,
+        max_bytes: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        visit: &mut dyn FnMut(&str, &str),
+    ) -> Result<wcleaner_scanner::RegistryValueVisit, String> {
+        use std::sync::atomic::Ordering;
+        use wcleaner_scanner::RegistryValueVisit;
+        use windows_sys::Win32::System::Registry::{RegEnumValueW, RegQueryValueExW};
+
+        let key = open_registry_scan_path(view, key_path)?;
+        let hkey = key.as_raw();
+        let (value_count, max_name_len) = registry_key_value_counts(hkey)?;
+        if value_count == 0 {
+            return Ok(RegistryValueVisit::Complete);
+        }
+        let mut name_buffer = vec![0u16; (max_name_len as usize).saturating_add(1)];
+        let mut total_bytes = 0usize;
+        for index in 0..value_count {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+                return Ok(RegistryValueVisit::Cancelled);
+            }
+            if index as usize >= max_values {
+                return Ok(RegistryValueVisit::Truncated);
+            }
+            let mut name_len = name_buffer.len() as u32;
+            let mut value_type = 0u32;
+            // SAFETY: `hkey` is open; `name_buffer` is writable with capacity
+            // reported by RegQueryInfoKeyW + 1; data pointers are null so the
+            // call only populates the value name and type.
+            let status = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    name_buffer.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null(),
+                    &mut value_type,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if status != 0 {
+                return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+            }
+            if (name_len as usize) >= name_buffer.len() {
+                return Err("registry value name exceeded its reported bound".into());
+            }
+            name_buffer[name_len as usize] = 0;
+            let name = String::from_utf16_lossy(&name_buffer[..name_len as usize]);
+            let mut data_len = 0u32;
+            // SAFETY: the name is null-terminated in `name_buffer`; a null
+            // data pointer asks for the required byte count without writing.
+            let status = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    name_buffer.as_ptr(),
+                    std::ptr::null(),
+                    &mut value_type,
+                    std::ptr::null_mut(),
+                    &mut data_len,
+                )
+            };
+            if status != 0 {
+                return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+            }
+            let entry_bytes = name.len().saturating_add(data_len as usize);
+            if total_bytes.saturating_add(entry_bytes) > max_bytes {
+                return Ok(RegistryValueVisit::Truncated);
+            }
+            let mut data = vec![0u8; data_len as usize];
+            let mut actual_len = data_len;
+            // SAFETY: `data` is writable for `actual_len` bytes; the pointer is
+            // null only when the value has zero bytes.
+            let status = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    name_buffer.as_ptr(),
+                    std::ptr::null(),
+                    &mut value_type,
+                    if data.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        data.as_mut_ptr()
+                    },
+                    &mut actual_len,
+                )
+            };
+            if status != 0 {
+                return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+            }
+            if actual_len as usize > data.len() {
+                return Err("registry value grew beyond its reported byte count".into());
+            }
+            data.truncate(actual_len as usize);
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+            let text = decode_registry_value_text(value_type, &data);
+            visit(&name, &text);
+        }
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+            return Ok(RegistryValueVisit::Cancelled);
+        }
+        Ok(RegistryValueVisit::Complete)
     }
 }
 
@@ -7538,6 +7887,18 @@ unsafe fn wide_pointer_to_string(value: windows_sys::core::PWSTR) -> String {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct VendorExecutableBinding {
+    pub canonical_path: String,
+    pub sha256: String,
+    pub signature_status: String,
+    pub signer_thumbprint: Option<String>,
+    pub volume_serial_number: u32,
+    pub file_index_high: u32,
+    pub file_index_low: u32,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct VendorUninstallInvocation {
     pub stable_id: String,
     pub display_name: String,
@@ -7547,6 +7908,247 @@ pub struct VendorUninstallInvocation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msi_product_code: Option<String>,
     pub quiet_command: bool,
+    pub executable: VendorExecutableBinding,
+}
+
+fn normalized_program_path_text(path: &std::path::Path) -> String {
+    path.display()
+        .to_string()
+        .replace('/', "\\")
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase()
+}
+
+fn validate_vendor_program_path(program: &str) -> Result<std::path::PathBuf, String> {
+    if program.is_empty() || program.len() > 32_767 {
+        return Err("program path is empty or exceeds the Windows path limit".into());
+    }
+    if program.chars().any(|character| {
+        character.is_control() || matches!(character, '"' | '*' | '?' | '<' | '>' | '|')
+    }) {
+        return Err("program path contains characters that make its identity ambiguous".into());
+    }
+    if program.trim() != program {
+        return Err("program path has leading or trailing whitespace".into());
+    }
+    let text = program.replace('/', "\\");
+    let bytes = text.as_bytes();
+    if !text.starts_with(r"\\") && text.starts_with('\\') {
+        return Err("program path is root-relative or ambiguous".into());
+    }
+    if text.starts_with(r"\\") {
+        return Err(
+            "program path must be a local drive-absolute path, not UNC or a device path".into(),
+        );
+    }
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err("program path is not absolute".into());
+    }
+    if text[2..].contains(':') {
+        return Err("program path uses an alternate data stream or device suffix".into());
+    }
+    for part in text[3..].split('\\') {
+        if part.is_empty() {
+            return Err("program path contains an empty or trailing separator".into());
+        }
+        if part == "." || part == ".." {
+            return Err("program path contains relative or ambiguous components".into());
+        }
+        if part.ends_with('.') || part.ends_with(' ') {
+            return Err("program path contains a component ending in a dot or space".into());
+        }
+        let stem = part.split('.').next().unwrap_or(part).trim_end();
+        let reserved = matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if reserved {
+            return Err("program path uses a reserved device name".into());
+        }
+    }
+    let path = std::path::PathBuf::from(&text);
+    if !path.is_absolute() {
+        return Err("program path is not absolute".into());
+    }
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("program path does not exist in the current machine state".into());
+        }
+        Err(error) => {
+            return Err(format!("program path metadata is unavailable: {error}"));
+        }
+    };
+    if metadata_is_reparse_point(&metadata) {
+        return Err("program path is a reparse point or link".into());
+    }
+    if !metadata.is_file() {
+        return Err("program path is not a regular file".into());
+    }
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|error| format!("program path cannot be canonicalized: {error}"))?;
+    if !normalized_program_path_text(&canonical)
+        .eq_ignore_ascii_case(&normalized_program_path_text(&path))
+    {
+        return Err("program path is redirected or not canonical".into());
+    }
+    let canonical_metadata = std::fs::symlink_metadata(&canonical)
+        .map_err(|error| format!("canonical program metadata is unavailable: {error}"))?;
+    if metadata_is_reparse_point(&canonical_metadata) || !canonical_metadata.is_file() {
+        return Err("canonical program path is not a regular file".into());
+    }
+    Ok(canonical)
+}
+
+fn vendor_file_identity(file: &std::fs::File) -> Result<(u32, u32, u32, u64), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns a live handle and `info` is valid writable storage
+    // for the duration of the call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|error| format!("program file identity query failed: {error}"))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err("program file is a reparse point".into());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+        return Err("program path is not a regular file".into());
+    }
+    let size_bytes = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        size_bytes,
+    ))
+}
+
+fn sha256_open_file_hex(file: &mut std::fs::File) -> Result<String, String> {
+    use sha2::Digest as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("program file seek failed: {error}"))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("program file read failed: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Validate the executable path and capture its exact identity plus
+/// Authenticode evidence. This is safe to call during read-only review so an
+/// unsigned or legacy launcher can still be reported with log suggestions;
+/// elevated launch sites must additionally call
+/// [`validate_vendor_executable_trust`] or
+/// [`revalidate_vendor_uninstall_invocation`].
+pub fn bind_vendor_executable(program: &str) -> Result<VendorExecutableBinding, String> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let canonical = validate_vendor_program_path(program)?;
+    let canonical_text = normalized_program_path_text(&canonical);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(FILE_SHARE_READ.0);
+    let mut file = options
+        .open(&canonical)
+        .map_err(|error| format!("program file cannot be opened for verification: {error}"))?;
+    let identity_before = vendor_file_identity(&file)?;
+    let hash_before = sha256_open_file_hex(&mut file)?;
+    let signature = authenticode_signature(&canonical).map_err(|error| {
+        format!("vendor executable signature policy could not be evaluated: {error}")
+    })?;
+    let identity_after = vendor_file_identity(&file)?;
+    let hash_after = sha256_open_file_hex(&mut file)?;
+    if identity_before != identity_after || hash_before != hash_after {
+        return Err(
+            "vendor executable changed during identity verification; launch refused".into(),
+        );
+    }
+    Ok(VendorExecutableBinding {
+        canonical_path: canonical_text,
+        sha256: hash_after,
+        signature_status: signature.status,
+        signer_thumbprint: signature.signer_thumbprint,
+        volume_serial_number: identity_before.0,
+        file_index_high: identity_before.1,
+        file_index_low: identity_before.2,
+        size_bytes: identity_before.3,
+    })
+}
+
+/// Elevated launch policy: the exact bound executable must have a valid
+/// Authenticode signature and a signer certificate thumbprint.
+pub fn validate_vendor_executable_trust(binding: &VendorExecutableBinding) -> Result<(), String> {
+    if !binding.signature_status.eq_ignore_ascii_case("Valid") {
+        return Err(format!(
+            "elevated vendor executable is not signed by a trusted publisher (Authenticode status {}); unsigned or untrusted vendor launch is refused",
+            binding.signature_status
+        ));
+    }
+    if binding
+        .signer_thumbprint
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return Err(
+            "elevated vendor executable signature has no signer certificate thumbprint".to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub fn revalidate_vendor_uninstall_invocation(
+    invocation: &VendorUninstallInvocation,
+) -> Result<(), String> {
+    let current = bind_vendor_executable(&invocation.program).map_err(|error| {
+        format!("vendor executable failed pre-launch trust revalidation: {error}")
+    })?;
+    if current != invocation.executable {
+        return Err(
+            "vendor executable identity changed after resolution; launch refused before spawn"
+                .into(),
+        );
+    }
+    validate_vendor_executable_trust(&current)
+        .map_err(|error| format!("vendor executable failed pre-launch trust revalidation: {error}"))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -7604,14 +8206,7 @@ pub fn validate_vendor_maintenance_command(
         if file_name != "msiexec.exe" && file_name != "msiexec" && !file_name.ends_with(".exe") {
             return Err("maintenance program is not an executable".into());
         }
-        if !executable.is_absolute() {
-            return Err("maintenance program path is not absolute".into());
-        }
-        if !executable.is_file() {
-            return Err(
-                "maintenance program path does not exist in the current machine state".into(),
-            );
-        }
+        validate_vendor_program_path(&parsed.program)?;
     }
     Ok(parsed)
 }
@@ -7631,6 +8226,12 @@ pub fn launch_vendor_maintenance_program(
     } else {
         return Err("maintenance program path is not absolute".into());
     };
+    let binding = bind_vendor_executable(&executable).map_err(|error| {
+        format!("maintenance program failed pre-launch trust validation: {error}")
+    })?;
+    validate_vendor_executable_trust(&binding).map_err(|error| {
+        format!("maintenance program failed pre-launch trust validation: {error}")
+    })?;
     let child = std::process::Command::new(&executable)
         .args(arguments)
         .stdin(std::process::Stdio::null())
@@ -7712,22 +8313,16 @@ fn resolve_vendor_uninstall_invocation_with_mode(
                 "program is not an executable".into(),
             ));
         }
-        if !executable.is_absolute() {
-            return Err(VendorUninstallPlanError::UnsafeCommand(
-                "program path is not absolute".into(),
-            ));
-        }
-        if !executable.is_file() {
-            return Err(VendorUninstallPlanError::UnsafeCommand(
-                "program path does not exist in the current machine state".into(),
-            ));
-        }
+        validate_vendor_program_path(&parsed.program)
+            .map_err(VendorUninstallPlanError::UnsafeCommand)?;
     }
     let program = if parsed.windows_installer {
         windows_installer_executable_path()
     } else {
         parsed.program
     };
+    let executable =
+        bind_vendor_executable(&program).map_err(VendorUninstallPlanError::UnsafeCommand)?;
     Ok(VendorUninstallInvocation {
         stable_id: entry.stable_id.clone(),
         display_name: entry.display_name.clone(),
@@ -7736,6 +8331,7 @@ fn resolve_vendor_uninstall_invocation_with_mode(
         windows_installer: parsed.windows_installer,
         msi_product_code: None,
         quiet_command,
+        executable,
     })
 }
 
@@ -7785,10 +8381,13 @@ pub fn resolve_forced_msi_uninstall_invocation(
         .as_deref()
         .and_then(canonical_msi_product_code)
         .ok_or(VendorUninstallPlanError::MissingOrInvalidProductCode)?;
+    let program = windows_installer_executable_path();
+    let executable =
+        bind_vendor_executable(&program).map_err(VendorUninstallPlanError::UnsafeCommand)?;
     Ok(VendorUninstallInvocation {
         stable_id: entry.stable_id.clone(),
         display_name: entry.display_name.clone(),
-        program: windows_installer_executable_path(),
+        program,
         // Forced removal is the non-interactive recovery path for broken or
         // missing uninstallers. Interactive msiexec can block forever on a
         // modal error dialog (for example when the cached installer is gone),
@@ -7801,6 +8400,7 @@ pub fn resolve_forced_msi_uninstall_invocation(
         windows_installer: true,
         msi_product_code: Some(product_code),
         quiet_command: true,
+        executable,
     })
 }
 
@@ -8215,6 +8815,175 @@ pub fn browser_inventory_for_current_user() -> wcleaner_browser::BrowserInventor
     browser_inventory_for_roots(&roots)
 }
 
+pub const IPC_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub const IPC_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub const IPC_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub const IPC_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35 * 60);
+
+#[derive(Debug)]
+pub enum ElevatedIpcFrameError {
+    Io(std::io::Error),
+    Oversized(usize),
+    Truncated,
+    DeadlineExceeded,
+    Malformed(String),
+}
+
+impl std::fmt::Display for ElevatedIpcFrameError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "IPC I/O failed: {error}"),
+            Self::Oversized(limit) => {
+                write!(formatter, "IPC frame exceeded the {limit} byte limit")
+            }
+            Self::Truncated => write!(formatter, "IPC frame ended without a complete line"),
+            Self::DeadlineExceeded => write!(formatter, "IPC frame deadline exceeded"),
+            Self::Malformed(detail) => write!(formatter, "malformed IPC frame: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for ElevatedIpcFrameError {}
+
+fn ipc_remaining(
+    deadline: std::time::Instant,
+) -> Result<std::time::Duration, ElevatedIpcFrameError> {
+    deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(ElevatedIpcFrameError::DeadlineExceeded)
+}
+
+pub fn read_bounded_ipc_line(
+    reader: &mut std::io::BufReader<std::net::TcpStream>,
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> Result<Option<String>, ElevatedIpcFrameError> {
+    use std::io::BufRead as _;
+
+    let mut bytes = Vec::new();
+    loop {
+        let remaining = ipc_remaining(deadline)?;
+        reader
+            .get_ref()
+            .set_read_timeout(Some(remaining))
+            .map_err(ElevatedIpcFrameError::Io)?;
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(ElevatedIpcFrameError::DeadlineExceeded);
+                }
+                continue;
+            }
+            Err(error) => return Err(ElevatedIpcFrameError::Io(error)),
+        };
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return Err(ElevatedIpcFrameError::Truncated);
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        match newline {
+            Some(position) => {
+                if bytes.len() + position > max_bytes {
+                    return Err(ElevatedIpcFrameError::Oversized(max_bytes));
+                }
+                let content_end = if position > 0 && available[position - 1] == b'\r' {
+                    position - 1
+                } else {
+                    position
+                };
+                bytes.extend_from_slice(&available[..content_end]);
+                reader.consume(position + 1);
+                let line = String::from_utf8(bytes).map_err(|_| {
+                    ElevatedIpcFrameError::Malformed("IPC line is not valid UTF-8".into())
+                })?;
+                return Ok(Some(line));
+            }
+            None => {
+                let chunk_len = available.len();
+                if bytes.len() + chunk_len > max_bytes {
+                    return Err(ElevatedIpcFrameError::Oversized(max_bytes));
+                }
+                bytes.extend_from_slice(&available[..chunk_len]);
+                reader.consume(chunk_len);
+            }
+        }
+    }
+}
+
+pub fn write_bounded_ipc_line(
+    writer: &mut std::net::TcpStream,
+    line: &str,
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> Result<(), ElevatedIpcFrameError> {
+    use std::io::Write as _;
+
+    if line.len() > max_bytes {
+        return Err(ElevatedIpcFrameError::Oversized(max_bytes));
+    }
+    let mut payload = Vec::with_capacity(line.len().saturating_add(1));
+    payload.extend_from_slice(line.as_bytes());
+    payload.push(b'\n');
+    let mut written = 0;
+    while written < payload.len() {
+        let remaining = ipc_remaining(deadline)?;
+        writer
+            .set_write_timeout(Some(remaining))
+            .map_err(ElevatedIpcFrameError::Io)?;
+        match writer.write(&payload[written..]) {
+            Ok(0) => {
+                return Err(ElevatedIpcFrameError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "IPC write made no progress",
+                )));
+            }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(ElevatedIpcFrameError::DeadlineExceeded);
+                }
+            }
+            Err(error) => return Err(ElevatedIpcFrameError::Io(error)),
+        }
+    }
+    loop {
+        let remaining = ipc_remaining(deadline)?;
+        writer
+            .set_write_timeout(Some(remaining))
+            .map_err(ElevatedIpcFrameError::Io)?;
+        match writer.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(ElevatedIpcFrameError::DeadlineExceeded);
+                }
+            }
+            Err(error) => return Err(ElevatedIpcFrameError::Io(error)),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ElevatedIpcError {
     #[error("failed to generate IPC secret: {0}")]
@@ -8227,6 +8996,8 @@ pub enum ElevatedIpcError {
     Rejected(String),
     #[error("timed out waiting for elevated worker IPC")]
     Timeout,
+    #[error("elevated worker operation outcome is unknown: {0}")]
+    UnknownOutcome(String),
 }
 
 pub struct ElevatedIpcSession {
@@ -8235,6 +9006,8 @@ pub struct ElevatedIpcSession {
     secret_path: std::path::PathBuf,
     operation_id: String,
     worker: ElevatedWorkerLaunch,
+    response_timeout: std::time::Duration,
+    plan_bound: bool,
 }
 
 impl ElevatedIpcSession {
@@ -8250,25 +9023,72 @@ impl ElevatedIpcSession {
         &mut self,
         request: &wcleaner_core::PrivilegedRequest,
     ) -> Result<serde_json::Value, ElevatedIpcError> {
-        use std::io::{BufRead, Write};
-        let line = serde_json::to_string(request).map_err(|error| {
-            ElevatedIpcError::Io(format!("failed to encode typed request: {error}"))
-        })?;
-        writeln!(self.writer, "{line}").map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-        self.writer
-            .flush()
-            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-        let mut response = String::new();
-        self.reader
-            .read_line(&mut response)
-            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-        if response.is_empty() {
-            return Err(ElevatedIpcError::Io(
-                "elevated worker closed IPC without a response".into(),
-            ));
+        let line = if self.plan_bound {
+            // The first validated request binds one immutable plan and approval
+            // to this authenticated worker session. Later requests carry only
+            // the typed operation and execution clock, avoiding O(items x plan)
+            // serialization while retaining per-item worker validation.
+            let mut value = serde_json::to_value(request).map_err(|error| {
+                ElevatedIpcError::Io(format!("failed to encode typed request: {error}"))
+            })?;
+            if let Some(object) = value.as_object_mut() {
+                object.remove("plan");
+                object.remove("approval");
+            }
+            serde_json::to_string(&value).map_err(|error| {
+                ElevatedIpcError::Io(format!("failed to encode bound request: {error}"))
+            })?
+        } else {
+            serde_json::to_string(request).map_err(|error| {
+                ElevatedIpcError::Io(format!("failed to encode typed request: {error}"))
+            })?
+        };
+        if line.len() > IPC_MAX_FRAME_BYTES {
+            return Err(ElevatedIpcError::Io(format!(
+                "typed request exceeds the {IPC_MAX_FRAME_BYTES} byte IPC frame limit; request was not sent"
+            )));
         }
-        serde_json::from_str(&response)
-            .map_err(|error| ElevatedIpcError::Io(format!("invalid worker response: {error}")))
+        let write_deadline = std::time::Instant::now() + IPC_WRITE_TIMEOUT;
+        write_bounded_ipc_line(
+            &mut self.writer,
+            &line,
+            IPC_MAX_FRAME_BYTES,
+            write_deadline,
+        )
+        .map_err(|error| {
+            ElevatedIpcError::UnknownOutcome(format!(
+                "failed to deliver request to elevated worker ({error}); operation outcome is unknown"
+            ))
+        })?;
+        let read_deadline = std::time::Instant::now() + self.response_timeout;
+        let response =
+            match read_bounded_ipc_line(&mut self.reader, IPC_MAX_FRAME_BYTES, read_deadline) {
+                Ok(Some(response)) => response,
+                Ok(None) => {
+                    return Err(ElevatedIpcError::UnknownOutcome(
+                        "elevated worker closed IPC without a response".into(),
+                    ));
+                }
+                Err(ElevatedIpcFrameError::DeadlineExceeded) => {
+                    return Err(ElevatedIpcError::UnknownOutcome(
+                        "timed out waiting for the elevated worker response".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(ElevatedIpcError::UnknownOutcome(format!(
+                        "elevated worker response was incomplete or invalid ({error})"
+                    )));
+                }
+            };
+        let parsed: serde_json::Value = serde_json::from_str(&response).map_err(|error| {
+            ElevatedIpcError::UnknownOutcome(format!("invalid worker response: {error}"))
+        })?;
+        if !self.plan_bound
+            && parsed.get("status").and_then(serde_json::Value::as_str) != Some("rejected")
+        {
+            self.plan_bound = true;
+        }
+        Ok(parsed)
     }
 }
 
@@ -8282,8 +9102,6 @@ impl Drop for ElevatedIpcSession {
 pub fn launch_authenticated_worker_session(
     plan: &wcleaner_core::OperationPlan,
 ) -> Result<ElevatedIpcSession, ElevatedIpcError> {
-    use std::io::{BufRead, Write};
-
     if plan.id.is_empty() {
         return Err(ElevatedIpcError::Rejected(
             "operation id must not be empty".into(),
@@ -8324,8 +9142,11 @@ pub fn launch_authenticated_worker_session(
             std::thread::sleep(std::time::Duration::from_millis(25));
         };
 
-        let mut writer = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
-            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        let mut writer = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
         let reader_stream = writer
             .try_clone()
             .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
@@ -8339,14 +9160,29 @@ pub fn launch_authenticated_worker_session(
         };
         let hello = serde_json::to_string(&hello)
             .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-        writeln!(writer, "{hello}").map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-        writer
-            .flush()
-            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
-        let mut response = String::new();
-        reader
-            .read_line(&mut response)
-            .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
+        let hello_deadline = std::time::Instant::now() + IPC_HANDSHAKE_TIMEOUT;
+        write_bounded_ipc_line(&mut writer, &hello, IPC_MAX_FRAME_BYTES, hello_deadline).map_err(
+            |error| match error {
+                ElevatedIpcFrameError::DeadlineExceeded => ElevatedIpcError::Timeout,
+                other => ElevatedIpcError::Io(other.to_string()),
+            },
+        )?;
+        let ready_deadline = std::time::Instant::now() + IPC_HANDSHAKE_TIMEOUT;
+        let response = match read_bounded_ipc_line(&mut reader, IPC_MAX_FRAME_BYTES, ready_deadline)
+        {
+            Ok(Some(response)) => response,
+            Ok(None) => {
+                return Err(ElevatedIpcError::Io(
+                    "elevated worker closed IPC before the session handshake completed".into(),
+                ));
+            }
+            Err(ElevatedIpcFrameError::DeadlineExceeded) => return Err(ElevatedIpcError::Timeout),
+            Err(error) => {
+                return Err(ElevatedIpcError::Io(format!(
+                    "elevated worker handshake response was invalid: {error}"
+                )));
+            }
+        };
         let response_json: serde_json::Value = serde_json::from_str(&response)
             .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
         if response_json.get("status").and_then(|value| value.as_str()) != Some("ready") {
@@ -8363,6 +9199,8 @@ pub fn launch_authenticated_worker_session(
             secret_path: secret_path.clone(),
             operation_id: plan.id.clone(),
             worker,
+            response_timeout: IPC_RESPONSE_TIMEOUT,
+            plan_bound: false,
         })
     })();
     if result.is_err() {
@@ -12261,6 +13099,34 @@ mod registry_encoding_tests {
     }
 
     #[test]
+    fn registry_scan_value_decoding_matches_registry_crate_text_rules() {
+        let utf16 = "Fixture ✓"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decode_registry_value_text(windows_sys::Win32::System::Registry::REG_SZ, &utf16),
+            "Fixture ✓"
+        );
+        assert_eq!(
+            decode_registry_value_text(windows_sys::Win32::System::Registry::REG_EXPAND_SZ, &utf16),
+            "Fixture ✓"
+        );
+        assert_eq!(
+            decode_registry_value_text(
+                windows_sys::Win32::System::Registry::REG_DWORD,
+                &[0x34, 0x12, 0x00, 0x00]
+            ),
+            "34120000"
+        );
+        assert_eq!(
+            decode_registry_value_text(windows_sys::Win32::System::Registry::REG_SZ, &[0xff]),
+            "ff"
+        );
+    }
+
+    #[test]
     fn restore_point_descriptions_preserve_unicode_and_enforce_bounds() {
         let description = restore_point_description("WCleaner uninstall ✓").unwrap();
         assert_eq!(description[0], 'W' as u16);
@@ -13406,6 +14272,346 @@ name"
         let second = wcleaner_backup::registry::RegistryBackupIo::machine_fingerprint(&io);
         assert_eq!(first, second);
         assert!(first.len() >= 32);
+    }
+
+    fn vendor_fixture_entry(uninstall_command: String) -> InstallEntry {
+        InstallEntry {
+            stable_id: "fixture".into(),
+            display_name: "Fixture".into(),
+            version: Some("1.0".into()),
+            publisher: Some("Fixture Corp".into()),
+            install_location: None,
+            uninstall_command: Some(uninstall_command),
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: AccountScope::Machine,
+            kind: InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn vendor_binding_binds_review_targets_and_rejects_untrusted_or_redirected_launches() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
+        assert!(source.is_file());
+        let program = temp.path().join("vendor-uninstall.exe");
+        std::fs::copy(source, &program).unwrap();
+        let command = format!("\"{}\" /uninstall", program.display());
+        let entry = vendor_fixture_entry(command.clone());
+        let invocation =
+            resolve_vendor_uninstall_invocation(std::slice::from_ref(&entry), "fixture").unwrap();
+        assert_eq!(invocation.executable.signature_status, "Valid");
+        assert!(invocation.executable.signer_thumbprint.is_some());
+        assert_eq!(invocation.executable.sha256.len(), 64);
+        revalidate_vendor_uninstall_invocation(&invocation).unwrap();
+
+        let mut tampered = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&program)
+            .unwrap();
+        std::io::Write::write_all(&mut tampered, b"tampered").unwrap();
+        drop(tampered);
+        let error = revalidate_vendor_uninstall_invocation(&invocation).unwrap_err();
+        assert!(
+            error.contains("revalidation") || error.contains("changed"),
+            "unexpected revalidation error: {error}"
+        );
+        let tampered_invocation =
+            resolve_vendor_uninstall_invocation(std::slice::from_ref(&entry), "fixture")
+                .expect("read-only review can still report a changed signed file");
+        assert_ne!(
+            tampered_invocation.executable.signature_status, "Valid",
+            "tampered executable must no longer have a valid signature"
+        );
+        let error = revalidate_vendor_uninstall_invocation(&tampered_invocation).unwrap_err();
+        assert!(
+            error.contains("trusted publisher") || error.contains("signature"),
+            "unexpected tampered launch error: {error}"
+        );
+
+        let unsigned = temp.path().join("unsigned.exe");
+        std::fs::write(&unsigned, b"MZ-not-signed").unwrap();
+        let unsigned_entry = vendor_fixture_entry(format!("\"{}\" /uninstall", unsigned.display()));
+        let unsigned_invocation = resolve_vendor_uninstall_invocation(&[unsigned_entry], "fixture")
+            .expect("read-only review must not fail for an unsigned legacy launcher");
+        assert_ne!(unsigned_invocation.executable.signature_status, "Valid");
+        let error = revalidate_vendor_uninstall_invocation(&unsigned_invocation).unwrap_err();
+        assert!(
+            error.contains("trusted publisher"),
+            "unexpected unsigned launch error: {error}"
+        );
+
+        let real = temp.path().join("real-target");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::copy(source, real.join("vendor.exe")).unwrap();
+        let link = temp.path().join("linked-target");
+        create_junction(&link, &real.display().to_string()).unwrap();
+        let redirected_entry = vendor_fixture_entry(format!(
+            "\"{}\" /uninstall",
+            link.join("vendor.exe").display()
+        ));
+        let error =
+            resolve_vendor_uninstall_invocation(&[redirected_entry], "fixture").unwrap_err();
+        assert!(
+            matches!(&error, VendorUninstallPlanError::UnsafeCommand(message) if message.contains("redirected") || message.contains("reparse")),
+            "unexpected redirected error: {error}"
+        );
+    }
+
+    #[test]
+    fn desktop_install_discovery_fixture_marks_partial_msi_enumeration_incomplete() {
+        let complete = DesktopInstallDiscoveryFixture::new(Vec::new());
+        let discovery = desktop_install_discovery_from_fixture_document(&complete).unwrap();
+        assert!(discovery.is_complete());
+
+        let mut partial = DesktopInstallDiscoveryFixture::new(Vec::new());
+        partial.msi_enumeration_issues.push(MsiEnumerationIssue {
+            context: MsiInstallContext::Machine,
+            user_scope: MsiEnumerationUserScope::Machine,
+            status: 5,
+        });
+        let discovery = desktop_install_discovery_from_fixture_document(&partial).unwrap();
+        assert!(!discovery.is_complete());
+        assert!(
+            discovery
+                .issues
+                .iter()
+                .any(|issue| issue.contains("msi enumeration incomplete"))
+        );
+    }
+
+    #[test]
+    fn vendor_resolution_rejects_ambiguous_and_non_regular_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory_named_exe = temp.path().join("folder.exe");
+        std::fs::create_dir(&directory_named_exe).unwrap();
+        for command in [
+            r"vendor.exe /uninstall".to_string(),
+            r"C:\Program Files\Fixture\..\evil.exe /uninstall".to_string(),
+            r"\\server\share\vendor.exe /uninstall".to_string(),
+            r"C:\Program Files\Fixture\vendor.exe:stream /uninstall".to_string(),
+            format!("\"{}\" /uninstall", directory_named_exe.display()),
+        ] {
+            let entry = vendor_fixture_entry(command);
+            let error = resolve_vendor_uninstall_invocation(&[entry], "fixture").unwrap_err();
+            assert!(
+                matches!(&error, VendorUninstallPlanError::UnsafeCommand(_)),
+                "ambiguous path was not rejected: {error}"
+            );
+            assert!(
+                !error.to_string().is_empty(),
+                "rejection must carry a diagnostic"
+            );
+        }
+    }
+
+    fn ipc_loopback_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(address).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn ipc_framing_enforces_bounds_truncation_and_deadlines() {
+        use std::io::{BufReader, Write as _};
+        use std::time::{Duration, Instant};
+
+        let (client, mut server) = ipc_loopback_pair();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let handle = std::thread::spawn(move || {
+            server.write_all(b"hello\r\n").unwrap();
+        });
+        assert_eq!(
+            read_bounded_ipc_line(&mut reader, 16, Instant::now() + Duration::from_secs(2))
+                .unwrap()
+                .as_deref(),
+            Some("hello")
+        );
+        handle.join().unwrap();
+
+        let (client, mut server) = ipc_loopback_pair();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let handle = std::thread::spawn(move || {
+            let _ = server.write_all(&[b'x'; 17]);
+        });
+        assert!(matches!(
+            read_bounded_ipc_line(&mut reader, 16, Instant::now() + Duration::from_secs(2)),
+            Err(ElevatedIpcFrameError::Oversized(16))
+        ));
+        handle.join().unwrap();
+
+        let (client, mut server) = ipc_loopback_pair();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let handle = std::thread::spawn(move || {
+            server.write_all(b"partial").unwrap();
+            let _ = server.shutdown(std::net::Shutdown::Write);
+        });
+        assert!(matches!(
+            read_bounded_ipc_line(&mut reader, 16, Instant::now() + Duration::from_secs(2)),
+            Err(ElevatedIpcFrameError::Truncated)
+        ));
+        handle.join().unwrap();
+
+        let (client, mut server) = ipc_loopback_pair();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let handle = std::thread::spawn(move || {
+            let _ = server.write_all(b"x");
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let started = Instant::now();
+        assert!(matches!(
+            read_bounded_ipc_line(&mut reader, 16, Instant::now() + Duration::from_millis(120)),
+            Err(ElevatedIpcFrameError::DeadlineExceeded)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "whole-message deadline was not enforced: {:?}",
+            started.elapsed()
+        );
+        handle.join().unwrap();
+
+        let (mut client, _server) = ipc_loopback_pair();
+        assert!(matches!(
+            write_bounded_ipc_line(
+                &mut client,
+                &"x".repeat(17),
+                16,
+                Instant::now() + Duration::from_secs(1)
+            ),
+            Err(ElevatedIpcFrameError::Oversized(16))
+        ));
+    }
+
+    fn ipc_fixture_request() -> wcleaner_core::PrivilegedRequest {
+        let plan = wcleaner_core::OperationPlan {
+            id: "ipc-fixture".into(),
+            module: wcleaner_core::Module::JunkFiles,
+            account_scope: AccountScope::Machine,
+            scan_intensity: None,
+            targets: vec![],
+            requested_by_sid: "S-1-5-21-fixture".into(),
+            created_epoch_seconds: 1,
+        };
+        let approval = wcleaner_core::Approval {
+            operation_id: plan.id.clone(),
+            plan_fingerprint: plan.fingerprint(),
+            account_scope: plan.account_scope.clone(),
+            granted_by_sid: plan.requested_by_sid.clone(),
+            expires_epoch_seconds: 100,
+        };
+        wcleaner_core::PrivilegedRequest {
+            plan,
+            approval,
+            operation: wcleaner_core::PrivilegedOperation::CreateRestorePoint {
+                operation_id: "ipc-fixture".into(),
+            },
+            executing_user_sid: "S-1-5-21-fixture".into(),
+            now_epoch_seconds: 1,
+        }
+    }
+
+    fn ipc_fixture_session(
+        client: std::net::TcpStream,
+        response_timeout: std::time::Duration,
+    ) -> ElevatedIpcSession {
+        let reader = std::io::BufReader::new(client.try_clone().unwrap());
+        ElevatedIpcSession {
+            reader,
+            writer: client,
+            secret_path: std::env::temp_dir()
+                .join(format!("wcleaner-ipc-test-{}.secret", std::process::id())),
+            operation_id: "ipc-fixture".into(),
+            worker: ElevatedWorkerLaunch {
+                process_handle: std::ptr::null_mut(),
+            },
+            response_timeout,
+            plan_bound: false,
+        }
+    }
+
+    #[test]
+    fn elevated_ipc_client_bounds_responses_and_treats_disconnects_as_unknown() {
+        use std::io::{BufReader, Write as _};
+        use std::time::{Duration, Instant};
+
+        let (client, mut server) = ipc_loopback_pair();
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let line = read_bounded_ipc_line(
+                &mut reader,
+                IPC_MAX_FRAME_BYTES,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(line.contains("ipc-fixture"));
+            write_bounded_ipc_line(
+                &mut server,
+                r#"{"status":"completed"}"#,
+                IPC_MAX_FRAME_BYTES,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        });
+        let mut session = ipc_fixture_session(client, Duration::from_secs(5));
+        let response = session.send_request(&ipc_fixture_request()).unwrap();
+        assert_eq!(response["status"], "completed");
+        handle.join().unwrap();
+
+        for behavior in ["disconnect", "truncated", "malformed"] {
+            let (client, mut server) = ipc_loopback_pair();
+            let handle = std::thread::spawn(move || {
+                let mut reader = BufReader::new(server.try_clone().unwrap());
+                let _ = read_bounded_ipc_line(
+                    &mut reader,
+                    IPC_MAX_FRAME_BYTES,
+                    Instant::now() + Duration::from_secs(5),
+                );
+                match behavior {
+                    "disconnect" => {}
+                    "truncated" => {
+                        let _ = server.write_all(br#"{"status":"#);
+                        let _ = server.shutdown(std::net::Shutdown::Write);
+                    }
+                    "malformed" => {
+                        let _ = server.write_all(b"not-json\n");
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            let mut session = ipc_fixture_session(client, Duration::from_secs(5));
+            let error = session.send_request(&ipc_fixture_request()).unwrap_err();
+            assert!(
+                matches!(error, ElevatedIpcError::UnknownOutcome(_)),
+                "{behavior}: unexpected error {error:?}"
+            );
+            handle.join().unwrap();
+        }
+
+        let (client, server) = ipc_loopback_pair();
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let _ = read_bounded_ipc_line(
+                &mut reader,
+                IPC_MAX_FRAME_BYTES,
+                Instant::now() + Duration::from_secs(5),
+            );
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        let mut session = ipc_fixture_session(client, Duration::from_millis(120));
+        let started = Instant::now();
+        let error = session.send_request(&ipc_fixture_request()).unwrap_err();
+        assert!(matches!(error, ElevatedIpcError::UnknownOutcome(_)));
+        assert!(started.elapsed() < Duration::from_millis(350));
+        handle.join().unwrap();
     }
 }
 

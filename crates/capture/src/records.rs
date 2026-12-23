@@ -65,7 +65,7 @@ pub fn captured_change_records_with_options(
         .volume_device_map
         .clone()
         .unwrap_or_else(snapshot_volume_device_map);
-    let process_instances = ProcessInstanceTable::from_events(events);
+    let process_instances = ProcessInstanceTable::from_events_with_volume_map(events, &volume_map);
     let extraction = captured_change_records_with_process_instances(
         events,
         scope,
@@ -104,8 +104,8 @@ pub fn captured_change_records_with_options(
         .iter()
         .map(|path| monitor_path_identity(path, &volume_map))
         .collect::<BTreeSet<_>>();
-    let included_process_roots = process_instances
-        .process_instance_indices_matching_image_paths(&include_image_paths, &volume_map);
+    let included_process_roots =
+        process_instances.process_instance_indices_matching_image_paths(&include_image_paths);
     let mut process_inclusions =
         (!include_image_paths.is_empty()).then(|| CaptureProcessInclusionReport {
             configured_image_paths: include_image_paths.len(),
@@ -120,7 +120,6 @@ pub fn captured_change_records_with_options(
                     &record.attribution,
                     &process_image_paths,
                     &process_image_names,
-                    &volume_map,
                 )
         })
         .collect::<Vec<_>>();
@@ -219,7 +218,7 @@ pub fn captured_change_records_with_options(
                         &record.attribution,
                         root_instance_index,
                     ) && process_instances
-                        .attributed_image_identity(&record.attribution, &volume_map)
+                        .attributed_image_identity(&record.attribution)
                         .is_some_and(|image_identity| {
                             installer_written_image_identities.contains(&image_identity)
                         });

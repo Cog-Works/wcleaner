@@ -14,7 +14,7 @@ use fs2::FileExt as _;
 use crate::error::CaptureError;
 use crate::paths::snapshot_volume_device_map;
 use crate::time::capture_system_time_epoch_nanoseconds;
-use crate::tracerpt::parse_tracerpt_xml_detailed;
+use crate::tracerpt::parse_tracerpt_xml_detailed_with_limit;
 use crate::types::{
     CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureBuffering, CaptureCompleteness,
     CaptureCompletenessState, CaptureProvider, CaptureRecording, CaptureResourceLimits,
@@ -304,16 +304,17 @@ impl CaptureSession {
             }
         };
         let trace_bytes = xml.len() as u64;
-        let mut trace = parse_tracerpt_xml_detailed(&xml)?;
-        if trace.events.len() > self.config.resource_limits.maximum_events {
-            let error = CaptureError::ResourceLimit(format!(
-                "tracerpt XML contains {} events, exceeding the configured limit of {}",
-                trace.events.len(),
-                self.config.resource_limits.maximum_events
-            ));
-            cancel_state_for_resource_limit(&self.state_path, &error);
-            return Err(error);
-        }
+        let mut trace = match parse_tracerpt_xml_detailed_with_limit(
+            &xml,
+            self.config.resource_limits.maximum_events,
+        ) {
+            Ok(trace) => trace,
+            Err(error @ CaptureError::ResourceLimit(_)) => {
+                cancel_state_for_resource_limit(&self.state_path, &error);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         finalize_capture_session_state(&self.state_path)?;
         let session_state = read_capture_session_state(&self.state_path)?;
         let paused_events_excluded = exclude_paused_events(&mut trace.events, &session_state);

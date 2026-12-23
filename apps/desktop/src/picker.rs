@@ -296,6 +296,9 @@ fn picker_view(cx: &mut zgx::compose::Context, window: zgx_desktop::WindowHandle
             }
             if matches!(cx.event, zgx::input::InputEvent::PointerDown { .. }) {
                 generation_for_press.set(generation_for_press.get() + 1);
+                if let Some(flag) = cancel_for_keys.borrow().as_ref() {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
                 state_for_press.set(PickerState::Dragging);
             }
             // Escape closes the picker: handled directly rather than through a
@@ -617,6 +620,14 @@ type ScanCancel =
 
 type SharedOutcome<T> = std::sync::Arc<std::sync::Mutex<Option<Result<T, String>>>>;
 
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn perform_action(
     state: &zgx::reactive::Signal<PickerState>,
     action: &str,
@@ -790,26 +801,29 @@ fn perform_action(
             let outcome_worker = outcome.clone();
             let id_worker = id.clone();
             std::thread::spawn(move || {
-                let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
-                let result = entries
-                    .iter()
-                    .find(|entry| entry.stable_id == id_worker)
-                    .map(|entry| {
-                        let targets = crate::forced_scan_targets(entry, Some(cancel.clone()));
-                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                            return Err("cancelled".to_string());
-                        }
-                        let fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&targets);
-                        // Concrete bounded identities for operator review: the
-                        // first few exact targets plus the total count.
-                        let sample = targets
-                            .iter()
-                            .take(4)
-                            .map(wcleaner_core::cleanup_target_identity)
-                            .collect::<Vec<_>>();
-                        Ok((targets.len(), fingerprint, sample))
-                    })
-                    .unwrap_or_else(|| Err("install entry vanished".to_string()));
+                let result = match wcleaner_windows::discover_desktop_installs() {
+                    Err(error) => Err(format!("inventory discovery unavailable: {error}")),
+                    Ok(entries) => entries
+                        .iter()
+                        .find(|entry| entry.stable_id == id_worker)
+                        .map(|entry| {
+                            let targets = crate::forced_scan_targets(entry, Some(cancel.clone()));
+                            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                return Err("cancelled".to_string());
+                            }
+                            let fingerprint =
+                                wcleaner_core::cleanup_target_set_fingerprint(&targets);
+                            // Concrete bounded identities for operator review: the
+                            // first few exact targets plus the total count.
+                            let sample = targets
+                                .iter()
+                                .take(4)
+                                .map(wcleaner_core::cleanup_target_identity)
+                                .collect::<Vec<_>>();
+                            Ok((targets.len(), fingerprint, sample))
+                        })
+                        .unwrap_or_else(|| Err("install entry vanished".to_string())),
+                };
                 *outcome_worker.lock().unwrap() = Some(result);
             });
             let state_poll = state.clone();
@@ -917,28 +931,69 @@ fn perform_action(
                 std::sync::Arc::new(std::sync::Mutex::new(None));
             let operation_id_worker = operation_id_slot.clone();
             std::thread::spawn(move || {
-                let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
-                let entry = entries
-                    .iter()
-                    .find(|entry| entry.stable_id == stable_id)
-                    .cloned();
-                let result = match entry {
-                    Some(entry) => crate::execute_journaled_forced_removal(
-                        &entry,
-                        &fingerprint_worker,
-                        Some(exec_cancel),
-                        Some(operation_id_worker),
-                    ),
-                    None => Err("Stale: install entry vanished — refused".into()),
+                let result = match wcleaner_windows::discover_desktop_installs() {
+                    Err(error) => Err(format!("inventory discovery unavailable: {error}")),
+                    Ok(entries) => {
+                        let entry = entries
+                            .iter()
+                            .find(|entry| entry.stable_id == stable_id)
+                            .cloned();
+                        match entry {
+                            Some(entry) => crate::execute_journaled_forced_removal(
+                                &entry,
+                                &fingerprint_worker,
+                                Some(exec_cancel),
+                                Some(operation_id_worker),
+                            ),
+                            None => Err("Stale: install entry vanished — refused".into()),
+                        }
+                    }
                 };
                 *outcome_worker.lock().unwrap() = Some(result);
+            });
+            // One read-only connection per forced-removal attempt, opened and
+            // queried on this progress thread — never on the UI thread and
+            // never by loading the newest history records.
+            let progress: std::sync::Arc<std::sync::Mutex<Option<(usize, usize)>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
+            let progress_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let progress_worker = progress.clone();
+            let progress_stop_worker = progress_stop.clone();
+            let operation_id_progress = operation_id_slot.clone();
+            std::thread::spawn(move || {
+                let mut store: Option<wcleaner_storage::ReadOnlyStore> = None;
+                let mut open_attempts = 0u32;
+                while !progress_stop_worker.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Some(operation_id) = operation_id_progress.lock().unwrap().clone() {
+                        if store.is_none()
+                            && open_attempts < 10
+                            && crate::desktop_history_database().is_file()
+                        {
+                            open_attempts += 1;
+                            store = crate::open_history_read_only().ok();
+                        }
+                        if let Some(store) = store.as_ref()
+                            && let Some(update) =
+                                crate::forced_removal_progress_with_store(store, &operation_id)
+                        {
+                            let mut slot = progress_worker.lock().unwrap();
+                            if slot.as_ref().is_none_or(|(done, _)| update.0 >= *done) {
+                                *slot = Some(update);
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
             });
             let state_poll = state.clone();
             let outcome_poll = outcome.clone();
             let label_progress = label.clone();
-            let operation_id_poll = operation_id_slot.clone();
+            let progress_poll = progress.clone();
+            let stop_guard = StopOnDrop(progress_stop);
             tasks.spawn(async move {
+                let _stop_guard = stop_guard;
                 let mut ticks = 0u32;
+                let mut last_progress: Option<(usize, usize)> = None;
                 loop {
                     zgx::timer::sleep(Duration::from_millis(150)).await;
                     if !matches!(
@@ -950,16 +1005,16 @@ fn perform_action(
                     ) {
                         return;
                     }
-                    // Item progress from the journal: the executing thread
-                    // checkpoints every item, so the read-only operation
-                    // history honestly reports completed versus total.
+                    // Item progress comes from the background journal reader;
+                    // an unavailable journal leaves the base label untouched
+                    // and never infers completion.
                     ticks += 1;
                     if ticks.is_multiple_of(10) {
-                        let operation_id = operation_id_poll.lock().unwrap().clone();
-                        let progress = operation_id
-                            .as_deref()
-                            .and_then(crate::forced_removal_progress);
-                        if let Some((done, total)) = progress {
+                        let progress = *progress_poll.lock().unwrap();
+                        if let Some((done, total)) = progress
+                            && last_progress != Some((done, total))
+                        {
+                            last_progress = Some((done, total));
                             log_action("forced_progress", &format!("{done}/{total}"));
                             let progress_label =
                                 format!("{label_progress} ({done} of {total} items)");
@@ -1163,74 +1218,88 @@ fn perform_action(
                 label: title.clone(),
             });
         }
-        ("uninstall", PickerState::UninstallArmed { stable_id, .. }) => {
+        ("uninstall", PickerState::UninstallArmed { stable_id, label }) => {
             log_action("uninstall_confirm", &stable_id);
-            let entries = wcleaner_windows::discover_desktop_installs().unwrap_or_default();
-            let entry = entries
-                .iter()
-                .find(|entry| entry.stable_id == stable_id)
-                .cloned();
-            match entry {
-                // Stale rejection: the inventory entry must still exist at
-                // confirm time — a product removed between resolution and
-                // confirmation is never uninstalled by accident.
-                None => {
-                    log_action("uninstall_stale_refused", &stable_id);
-                    state.set(PickerState::ActionOutcome {
-                        text: "Stale: inventory entry no longer exists — refused".into(),
-                    });
-                }
-                Some(entry) => {
-                    // The vendor uninstaller can run for minutes: execution
-                    // happens off the UI thread exactly like forced removal,
-                    // with the outcome applied when the worker finishes.
-                    let display_name = entry.display_name.clone();
-                    let outcome: SharedOutcome<String> =
-                        std::sync::Arc::new(std::sync::Mutex::new(None));
-                    let outcome_worker = outcome.clone();
-                    std::thread::spawn(move || {
-                        let result = crate::execute_vendor_uninstall_entry(&entry);
-                        *outcome_worker.lock().unwrap() = Some(result);
-                    });
-                    let state_poll = state.clone();
-                    let outcome_poll = outcome.clone();
-                    tasks.spawn(async move {
-                        loop {
-                            zgx::timer::sleep(Duration::from_millis(150)).await;
-                            if !matches!(
-                                state_poll.with_untracked(Clone::clone),
-                                PickerState::Executing {
-                                    kind: PickerExecutionKind::VendorUninstall,
-                                    ..
+            // Discovery and stale re-verification run off the UI thread;
+            // pointer-down and state changes cancel before any execution.
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            *scan_cancel.borrow_mut() = Some(cancel.clone());
+            let outcome: SharedOutcome<String> = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let outcome_worker = outcome.clone();
+            let cancel_worker = cancel.clone();
+            let stable_id_worker = stable_id.clone();
+            std::thread::spawn(move || {
+                let result = match wcleaner_windows::discover_desktop_installs() {
+                    Err(error) => Err(format!("inventory discovery unavailable: {error}")),
+                    Ok(entries) => {
+                        let entry = entries
+                            .iter()
+                            .find(|entry| entry.stable_id == stable_id_worker)
+                            .cloned();
+                        if cancel_worker.load(std::sync::atomic::Ordering::Acquire) {
+                            Err("Stale: picker changed before uninstall started — refused".into())
+                        } else {
+                            match entry {
+                                None => {
+                                    Err("Stale: inventory entry no longer exists — refused".into())
                                 }
-                            ) {
-                                return;
-                            }
-                            let result = outcome_poll.lock().unwrap().clone();
-                            if let Some(result) = result {
-                                match result {
-                                    Ok(message) => {
-                                        log_action("uninstall_completed", &message);
-                                        state_poll
-                                            .set(PickerState::ActionOutcome { text: message });
-                                    }
-                                    Err(error) => {
-                                        log_action("uninstall_failed", &error);
-                                        state_poll.set(PickerState::ActionOutcome {
-                                            text: format!("Uninstall failed: {error}"),
-                                        });
+                                Some(entry) => {
+                                    if cancel_worker.load(std::sync::atomic::Ordering::Acquire) {
+                                        Err(
+                                            "Stale: picker changed before uninstall started — refused"
+                                                .into(),
+                                        )
+                                    } else {
+                                        crate::execute_vendor_uninstall_entry(&entry)
                                     }
                                 }
-                                return;
                             }
                         }
-                    });
-                    state.set(PickerState::Executing {
-                        label: format!("vendor uninstall of {display_name}"),
-                        kind: PickerExecutionKind::VendorUninstall,
-                    });
+                    }
+                };
+                *outcome_worker.lock().unwrap() = Some(result);
+            });
+            let state_poll = state.clone();
+            let outcome_poll = outcome.clone();
+            let cancel_poll = cancel;
+            tasks.spawn(async move {
+                loop {
+                    zgx::timer::sleep(Duration::from_millis(150)).await;
+                    if !matches!(
+                        state_poll.with_untracked(Clone::clone),
+                        PickerState::Executing {
+                            kind: PickerExecutionKind::VendorUninstall,
+                            ..
+                        }
+                    ) {
+                        cancel_poll.store(true, std::sync::atomic::Ordering::Release);
+                        return;
+                    }
+                    let result = outcome_poll.lock().unwrap().clone();
+                    if let Some(result) = result {
+                        match result {
+                            Ok(message) => {
+                                log_action("uninstall_completed", &message);
+                                state_poll.set(PickerState::ActionOutcome { text: message });
+                            }
+                            Err(error) => {
+                                log_action("uninstall_failed", &error);
+                                let text = if error.starts_with("Stale:") {
+                                    error
+                                } else {
+                                    format!("Uninstall failed: {error}")
+                                };
+                                state_poll.set(PickerState::ActionOutcome { text });
+                            }
+                        }
+                        return;
+                    }
                 }
-            }
+            });
+            state.set(PickerState::Executing {
+                label: format!("vendor uninstall of {label}"),
+                kind: PickerExecutionKind::VendorUninstall,
+            });
         }
         _ => {}
     }

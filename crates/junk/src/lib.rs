@@ -77,15 +77,28 @@ pub fn build_junk_preview(
     exclusions: &[String],
     min_age_days: Option<u64>,
 ) -> JunkPreview {
+    let compiled_patterns = patterns
+        .iter()
+        .map(|pattern| CompiledNamePattern::compile(pattern))
+        .collect::<Vec<_>>();
+    let compiled_exclusions = CompiledExclusions::compile(exclusions);
     let mut preview = JunkPreview::default();
+    if compiled_patterns.is_empty() {
+        return preview;
+    }
+    let mut lower_name = Vec::new();
+    let mut path_scratch = String::new();
+    let mut path_chars = Vec::new();
     for candidate in &report.candidates {
         if !is_potential_regular_file(candidate) {
             continue;
         }
         let name = file_name(&candidate.path);
-        if !patterns
+        lower_name.clear();
+        lower_name.extend(name.to_lowercase().chars());
+        if !compiled_patterns
             .iter()
-            .any(|pattern| wcleaner_exporters::wildcard_matches(pattern, name))
+            .any(|pattern| pattern.matches(&lower_name))
         {
             continue;
         }
@@ -97,7 +110,7 @@ pub fn build_junk_preview(
             continue;
         }
         if candidate.assessment.disposition == CandidateDisposition::Excluded
-            || junk_path_is_excluded(&candidate.path, exclusions)
+            || compiled_exclusions.is_excluded(&candidate.path, &mut path_scratch, &mut path_chars)
         {
             continue;
         }
@@ -134,73 +147,225 @@ pub fn build_junk_preview(
 /// than an escape character; `*` and `?` cannot be literal characters in
 /// Windows filenames.
 pub fn junk_path_is_excluded(path: &str, exclusions: &[String]) -> bool {
-    exclusions
-        .iter()
-        .any(|exclusion| junk_exclusion_matches(path, exclusion))
+    let compiled = CompiledExclusions::compile(exclusions);
+    let mut path_scratch = String::new();
+    let mut path_chars = Vec::new();
+    compiled.is_excluded(path, &mut path_scratch, &mut path_chars)
 }
 
-fn junk_exclusion_matches(path: &str, exclusion: &str) -> bool {
-    let path = normalize_junk_path(path);
-    let exclusion = normalize_junk_path(exclusion);
-    if exclusion.is_empty() {
-        return false;
-    }
-    if path == exclusion || path.starts_with(&format!("{exclusion}\\")) {
-        return true;
-    }
-    if !exclusion.contains('*') && !exclusion.contains('?') {
-        return false;
-    }
-    if wildcard_path_matches(&exclusion, &path) {
-        return true;
-    }
-    // Exclusion patterns name directories. A pattern that exactly matches an
-    // ancestor directory also excludes every file below that directory even
-    // when the pattern itself does not consume the descendant separators.
-    for (index, character) in path.char_indices() {
-        if character == '\\' && wildcard_path_matches(&exclusion, &path[..index]) {
-            return true;
+#[derive(Clone, Copy, Debug)]
+enum NameToken {
+    Literal(char),
+    AnySingle,
+    AnyMany,
+}
+
+struct CompiledNamePattern {
+    tokens: Vec<NameToken>,
+}
+
+impl CompiledNamePattern {
+    fn compile(pattern: &str) -> Self {
+        let mut tokens = Vec::new();
+        let mut escaped = false;
+        for character in pattern.to_lowercase().chars() {
+            if escaped {
+                tokens.push(NameToken::Literal(character));
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '*' {
+                tokens.push(NameToken::AnyMany);
+            } else if character == '?' {
+                tokens.push(NameToken::AnySingle);
+            } else {
+                tokens.push(NameToken::Literal(character));
+            }
         }
+        if escaped {
+            tokens.push(NameToken::Literal('\\'));
+        }
+        Self { tokens }
     }
-    false
+
+    fn matches(&self, text: &[char]) -> bool {
+        let mut pattern_index = 0usize;
+        let mut text_index = 0usize;
+        let mut star_index = None;
+        let mut star_text_index = 0usize;
+
+        while text_index < text.len() {
+            match self.tokens.get(pattern_index) {
+                Some(NameToken::Literal(expected)) if *expected == text[text_index] => {
+                    pattern_index += 1;
+                    text_index += 1;
+                }
+                Some(NameToken::AnySingle) => {
+                    pattern_index += 1;
+                    text_index += 1;
+                }
+                Some(NameToken::AnyMany) => {
+                    star_index = Some(pattern_index);
+                    star_text_index = text_index;
+                    pattern_index += 1;
+                }
+                _ => {
+                    let Some(star) = star_index else {
+                        return false;
+                    };
+                    pattern_index = star + 1;
+                    star_text_index += 1;
+                    text_index = star_text_index;
+                }
+            }
+        }
+        while matches!(self.tokens.get(pattern_index), Some(NameToken::AnyMany)) {
+            pattern_index += 1;
+        }
+        pattern_index == self.tokens.len()
+    }
 }
 
-fn normalize_junk_path(path: &str) -> String {
-    path.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+#[derive(Clone, Copy, Debug)]
+enum PathToken {
+    Literal(char),
+    AnySingle,
+    AnyMany,
 }
 
-fn wildcard_path_matches(pattern: &str, text: &str) -> bool {
-    let pattern = pattern.chars().collect::<Vec<_>>();
-    let text = text.chars().collect::<Vec<_>>();
+fn compile_path_tokens(pattern: &str) -> Vec<PathToken> {
+    pattern
+        .chars()
+        .map(|character| match character {
+            '*' => PathToken::AnyMany,
+            '?' => PathToken::AnySingle,
+            _ => PathToken::Literal(character),
+        })
+        .collect()
+}
+
+fn path_tokens_match(tokens: &[PathToken], text: &[char]) -> bool {
     let mut pattern_index = 0usize;
     let mut text_index = 0usize;
     let mut star_index = None;
     let mut star_text_index = 0usize;
 
     while text_index < text.len() {
-        if pattern_index < pattern.len()
-            && (pattern[pattern_index] == '?' || pattern[pattern_index] == text[text_index])
-        {
-            pattern_index += 1;
-            text_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
-            star_index = Some(pattern_index);
-            star_text_index = text_index;
-            pattern_index += 1;
-        } else if let Some(star) = star_index {
-            pattern_index = star + 1;
-            star_text_index += 1;
-            text_index = star_text_index;
-        } else {
-            return false;
+        match tokens.get(pattern_index) {
+            Some(PathToken::Literal(expected)) if *expected == text[text_index] => {
+                pattern_index += 1;
+                text_index += 1;
+            }
+            Some(PathToken::AnySingle) => {
+                pattern_index += 1;
+                text_index += 1;
+            }
+            Some(PathToken::AnyMany) => {
+                star_index = Some(pattern_index);
+                star_text_index = text_index;
+                pattern_index += 1;
+            }
+            _ => {
+                let Some(star) = star_index else {
+                    return false;
+                };
+                pattern_index = star + 1;
+                star_text_index += 1;
+                text_index = star_text_index;
+            }
         }
     }
-    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+    while matches!(tokens.get(pattern_index), Some(PathToken::AnyMany)) {
         pattern_index += 1;
     }
-    pattern_index == pattern.len()
+    pattern_index == tokens.len()
+}
+
+struct CompiledExclusion {
+    normalized: String,
+    tokens: Vec<PathToken>,
+    has_wildcard: bool,
+}
+
+struct CompiledExclusions {
+    patterns: Vec<CompiledExclusion>,
+}
+
+impl CompiledExclusions {
+    fn compile(exclusions: &[String]) -> Self {
+        let mut patterns = Vec::new();
+        for exclusion in exclusions {
+            let normalized = normalize_junk_path(exclusion);
+            if normalized.is_empty() {
+                continue;
+            }
+            let has_wildcard = normalized.contains('*') || normalized.contains('?');
+            let tokens = if has_wildcard {
+                compile_path_tokens(&normalized)
+            } else {
+                Vec::new()
+            };
+            patterns.push(CompiledExclusion {
+                normalized,
+                tokens,
+                has_wildcard,
+            });
+        }
+        Self { patterns }
+    }
+
+    fn is_excluded(
+        &self,
+        path: &str,
+        path_scratch: &mut String,
+        path_chars: &mut Vec<char>,
+    ) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        normalize_junk_path_into(path, path_scratch);
+        let needs_chars = self.patterns.iter().any(|pattern| pattern.has_wildcard);
+        if needs_chars {
+            path_chars.clear();
+            path_chars.extend(path_scratch.chars());
+        }
+        self.patterns.iter().any(|exclusion| {
+            if exclusion.has_wildcard {
+                if path_tokens_match(&exclusion.tokens, path_chars) {
+                    return true;
+                }
+                // Exclusion patterns name directories. A pattern that matches
+                // an ancestor directory also excludes every file below it.
+                for (index, character) in path_chars.iter().enumerate() {
+                    if *character == '\\'
+                        && path_tokens_match(&exclusion.tokens, &path_chars[..index])
+                    {
+                        return true;
+                    }
+                }
+                false
+            } else {
+                let path = path_scratch.as_str();
+                path == exclusion.normalized
+                    || path
+                        .strip_prefix(&exclusion.normalized)
+                        .is_some_and(|rest| rest.starts_with('\\'))
+            }
+        })
+    }
+}
+
+fn normalize_junk_path(path: &str) -> String {
+    let mut normalized = String::new();
+    normalize_junk_path_into(path, &mut normalized);
+    normalized
+}
+
+fn normalize_junk_path_into(path: &str, out: &mut String) {
+    out.clear();
+    out.push_str(&path.replace('/', "\\").to_lowercase());
+    let trimmed = out.trim_end_matches('\\').len();
+    out.truncate(trimmed);
 }
 
 pub fn junk_candidate_meets_age(candidate: &FileCandidate, min_age_days: Option<u64>) -> bool {
@@ -593,5 +758,136 @@ mod tests {
             "{:?}",
             candidate.assessment
         );
+    }
+
+    #[test]
+    fn compiled_name_patterns_preserve_exporter_wildcard_semantics() {
+        let patterns = [
+            "*.tmp",
+            "~*.*",
+            "a?c",
+            r"foo\*bar",
+            r"foo\\bar",
+            "*.TMP",
+            "İ*",
+            "?",
+            r"*\?",
+            r"trail\",
+        ];
+        let texts = [
+            "a.tmp",
+            "A.TMP",
+            "~x.y",
+            "abc",
+            "foo*bar",
+            r"foo\bar",
+            "foo\u{130}b",
+            "FOO*bar",
+            "",
+            "q",
+            "trail\\",
+        ];
+        for pattern in patterns {
+            let compiled = CompiledNamePattern::compile(pattern);
+            for text in texts {
+                let lowered = text.to_lowercase().chars().collect::<Vec<_>>();
+                assert_eq!(
+                    compiled.matches(&lowered),
+                    wcleaner_exporters::wildcard_matches(pattern, text),
+                    "pattern={pattern:?} text={text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_filters_keep_scope_results_stable_across_pattern_counts() {
+        let report = FileScanReport {
+            candidates: vec![
+                candidate(r"c:\root\a.tmp", 3, CandidateDisposition::Candidate),
+                candidate(
+                    r"c:\root\nested\deep\report.TMP",
+                    5,
+                    CandidateDisposition::Candidate,
+                ),
+                candidate(
+                    r"c:\root\excluded-one\skip.tmp",
+                    7,
+                    CandidateDisposition::Candidate,
+                ),
+                candidate(r"c:\root\keep.docx", 9, CandidateDisposition::Candidate),
+                candidate(r"c:\root\photo.jpg", 13, CandidateDisposition::Candidate),
+                candidate(
+                    r"c:\root\review.dmp",
+                    11,
+                    CandidateDisposition::ManualReview,
+                ),
+            ],
+            issues: Vec::new(),
+            truncated: false,
+            cancelled: false,
+        };
+        let exclusions = vec![r"c:\root\excluded-*".to_string()];
+        let mut one = vec![
+            "*.tmp".to_string(),
+            "*.dmp".to_string(),
+            "*.docx".to_string(),
+            "*.jpg".to_string(),
+        ];
+        let preview_one = build_junk_preview(&report, &one, &exclusions, None);
+        for extra in 0..18 {
+            one.push(format!("nomatch-{extra}.zzz"));
+        }
+        let preview_twenty = build_junk_preview(&report, &one, &exclusions, None);
+        for extra in 18..98 {
+            one.push(format!("nomatch-{extra}.zzz"));
+        }
+        let preview_hundred = build_junk_preview(&report, &one, &exclusions, None);
+
+        for preview in [&preview_twenty, &preview_hundred] {
+            assert_eq!(
+                preview
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.path.as_str())
+                    .collect::<Vec<_>>(),
+                preview_one
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.path.as_str())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(preview.automatic_targets, preview_one.automatic_targets);
+            assert_eq!(
+                preview.eligible_logical_bytes,
+                preview_one.eligible_logical_bytes
+            );
+            assert_eq!(
+                preview.eligible_reclaimable_bytes,
+                preview_one.eligible_reclaimable_bytes
+            );
+            assert_eq!(
+                preview.review_logical_bytes,
+                preview_one.review_logical_bytes
+            );
+            assert_eq!(
+                preview.review_reclaimable_bytes,
+                preview_one.review_reclaimable_bytes
+            );
+            assert_eq!(preview.protected_documents_excluded, 2);
+        }
+        assert_eq!(
+            preview_one.candidates.len(),
+            3,
+            "{:?}",
+            preview_one.candidates
+        );
+        assert_eq!(preview_one.eligible_logical_bytes, 8);
+        assert_eq!(preview_one.review_logical_bytes, 19);
+        assert!(preview_one.candidates.iter().all(|candidate| {
+            !candidate.path.ends_with("skip.tmp")
+                && !candidate.path.ends_with("keep.docx")
+                && !candidate.path.ends_with("photo.jpg")
+        }));
     }
 }

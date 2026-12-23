@@ -8,14 +8,16 @@ use wcleaner_storage::{
 };
 
 use crate::registry::{
-    RegistryBackupError, RegistryBackupIo, RegistryBackupManifest, RegistryKeySnapshot,
+    RegistryBackupCatalog, RegistryBackupError, RegistryBackupIo, RegistryBackupManifest,
+    RegistryHiveBackupCatalog, RegistryHiveBackupManifest, RegistryKeySnapshot,
     list_registry_backups, list_registry_hive_backups, purge_registry_backup,
-    purge_registry_hive_backup, read_registry_backup, restore_registry_backup,
+    purge_registry_hive_backup, read_registry_backup, read_registry_backup_snapshot,
+    restore_registry_backup,
 };
 use crate::{
-    BackupError, SecurityMetadataIo, hash_file, is_reparse_point, list_file_backups,
-    list_file_copy_backups, purge_file_backup, purge_file_copy_backup,
-    restore_backup_selective_with_security, verify_backup,
+    BackupCatalog, BackupError, BackupManifest, FileCopyBackup, SecurityMetadataIo, hash_file,
+    is_reparse_point, list_file_backups, list_file_copy_backups, purge_file_backup,
+    purge_file_copy_backup, restore_backup_selective_with_security, verify_backup,
 };
 
 const ROLLBACK_EVIDENCE_KIND: &str = "backup-rollback";
@@ -247,18 +249,27 @@ pub fn active_recovery_backup_ids(
     for (operation_id, _) in store.unfinished_operations()? {
         if let Some(record) = store.operation_history_record(&operation_id)? {
             for item in record.items {
-                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&item.payload_json) {
-                    collect_backup_id_strings(&payload, &mut ids);
-                }
+                let payload = serde_json::from_str::<serde_json::Value>(&item.payload_json)
+                    .map_err(|error| {
+                        BackupManagerError::InvalidRollbackJournal(format!(
+                            "operation {operation_id} item payload is not valid JSON: {error}"
+                        ))
+                    })?;
+                collect_backup_id_strings(&payload, &mut ids);
             }
         }
         if let Some(plan) = store.operation_plan(&operation_id)? {
             collect_backup_id_strings(&serde_json::to_value(plan)?, &mut ids);
         }
         for entry in store.operation_journal_entries(&operation_id)? {
-            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&entry.payload_json) {
-                collect_backup_id_strings(&payload, &mut ids);
-            }
+            let payload = serde_json::from_str::<serde_json::Value>(&entry.payload_json).map_err(
+                |error| {
+                    BackupManagerError::InvalidRollbackJournal(format!(
+                        "operation {operation_id} journal payload is not valid JSON: {error}"
+                    ))
+                },
+            )?;
+            collect_backup_id_strings(&payload, &mut ids);
         }
     }
     let rollback_transition = format!("evidence:{ROLLBACK_EVIDENCE_KIND}");
@@ -411,6 +422,11 @@ fn rollback_states(
                 evidence.operation_id
             )));
         }
+        if evidence.backup_id.trim().is_empty() {
+            return Err(BackupManagerError::InvalidRollbackJournal(format!(
+                "rollback evidence for operation {operation_id} has an empty backup id"
+            )));
+        }
         let state = match evidence.event {
             RollbackEvent::Started => RollbackJournalState::InProgress,
             RollbackEvent::Completed => RollbackJournalState::Completed,
@@ -454,6 +470,12 @@ fn file_entry_target(
 
 fn assess_file_backup(vault: &Path, backup_id: &str) -> Result<FileAssessment, BackupManagerError> {
     let manifest = verify_backup(vault, backup_id)?;
+    assess_file_backup_manifest(&manifest)
+}
+
+fn assess_file_backup_manifest(
+    manifest: &crate::BackupManifest,
+) -> Result<FileAssessment, BackupManagerError> {
     let destination = PathBuf::from(&manifest.original_path);
     let mut conflicts = Vec::new();
     let mut missing_relative_paths = Vec::new();
@@ -475,7 +497,7 @@ fn assess_file_backup(vault: &Path, backup_id: &str) -> Result<FileAssessment, B
     }
 
     for entry in &manifest.entries {
-        let target = file_entry_target(&manifest, &destination, &entry.relative_path);
+        let target = file_entry_target(manifest, &destination, &entry.relative_path);
         match std::fs::symlink_metadata(&target) {
             Ok(metadata) => {
                 if entry.is_directory {
@@ -593,12 +615,29 @@ fn assess_registry_backup(
     backup_id: &str,
 ) -> Result<RegistryAssessment, BackupManagerError> {
     let (manifest, snapshot) = read_registry_backup(vault, backup_id)?;
+    assess_registry_snapshot(io, &manifest, snapshot)
+}
+
+fn assess_registry_backup_with_manifest(
+    io: &dyn RegistryBackupIo,
+    vault: &Path,
+    manifest: &RegistryBackupManifest,
+) -> Result<RegistryAssessment, BackupManagerError> {
+    let snapshot = read_registry_backup_snapshot(vault, manifest)?;
+    assess_registry_snapshot(io, manifest, snapshot)
+}
+
+fn assess_registry_snapshot(
+    io: &dyn RegistryBackupIo,
+    manifest: &RegistryBackupManifest,
+    snapshot: RegistryKeySnapshot,
+) -> Result<RegistryAssessment, BackupManagerError> {
     if manifest.machine_fingerprint != io.machine_fingerprint() {
         return Ok(unavailable_registry_assessment(
             "registry backup belongs to a different machine".into(),
         ));
     }
-    if let Some(reason) = registry_account_unavailable_reason(&manifest, io) {
+    if let Some(reason) = registry_account_unavailable_reason(manifest, io) {
         return Ok(unavailable_registry_assessment(reason));
     }
     let exists = match io.key_exists(&manifest.view, &manifest.key_path) {
@@ -807,18 +846,49 @@ fn backup_kind_rank(kind: RollbackBackupKind) -> u8 {
     }
 }
 
+struct RollbackCatalogs {
+    file: BackupCatalog,
+    registry: RegistryBackupCatalog,
+    hive: RegistryHiveBackupCatalog,
+    file_copy: Vec<FileCopyBackup>,
+    corrupt_file_copy_backup_ids: Vec<String>,
+}
+
+fn load_rollback_catalogs(vault: &Path) -> Result<RollbackCatalogs, BackupManagerError> {
+    let (file_copy, corrupt_file_copy_backup_ids) = list_file_copy_backups(vault)?;
+    Ok(RollbackCatalogs {
+        file: list_file_backups(vault)?,
+        registry: list_registry_backups(vault)?,
+        hive: list_registry_hive_backups(vault)?,
+        file_copy,
+        corrupt_file_copy_backup_ids,
+    })
+}
+
 fn build_preview(
     data: OperationData,
     vault: &Path,
     selected_backup_ids: Option<&[String]>,
     registry_io: &dyn RegistryBackupIo,
 ) -> Result<OperationRollbackPreview, BackupManagerError> {
+    let catalogs = load_rollback_catalogs(vault)?;
+    build_preview_with_catalogs(data, vault, selected_backup_ids, registry_io, &catalogs)
+}
+
+fn build_preview_with_catalogs(
+    data: OperationData,
+    vault: &Path,
+    selected_backup_ids: Option<&[String]>,
+    registry_io: &dyn RegistryBackupIo,
+    catalogs: &RollbackCatalogs,
+) -> Result<OperationRollbackPreview, BackupManagerError> {
     let operation_id = data.record.operation_id.clone();
     let journal_states = rollback_states(&data.journal, &operation_id)?;
-    let file_catalog = list_file_backups(vault)?;
-    let registry_catalog = list_registry_backups(vault)?;
-    let hive_catalog = list_registry_hive_backups(vault)?;
-    let (file_copy_catalog, corrupt_file_copy_backup_ids) = list_file_copy_backups(vault)?;
+    let file_catalog = &catalogs.file;
+    let registry_catalog = &catalogs.registry;
+    let hive_catalog = &catalogs.hive;
+    let file_copy_catalog = &catalogs.file_copy;
+    let corrupt_file_copy_backup_ids = catalogs.corrupt_file_copy_backup_ids.clone();
 
     let file_backups = file_catalog
         .backups
@@ -891,7 +961,7 @@ fn build_preview(
                 Some("restore already completed in the Backup Manager journal".into()),
             )
         } else {
-            let assessment = assess_registry_backup(registry_io, vault, &manifest.backup_id)?;
+            let assessment = assess_registry_backup_with_manifest(registry_io, vault, &manifest)?;
             (assessment.status, assessment.conflicts, assessment.detail)
         };
         backups.push(OperationRollbackBackup {
@@ -930,7 +1000,7 @@ fn build_preview(
                 Some("restore already completed in the Backup Manager journal".into()),
             )
         } else {
-            let assessment = assess_file_backup(vault, &manifest.backup_id)?;
+            let assessment = assess_file_backup_manifest(&manifest)?;
             (
                 assessment.status,
                 assessment.conflicts,
@@ -1051,9 +1121,9 @@ fn build_preview(
         missing_backup_ids,
         registry_hive_backup_ids_excluded: hive_ids,
         file_copy_backup_ids_excluded: copy_ids.into_iter().collect(),
-        corrupt_file_backup_ids: file_catalog.corrupt_backup_ids,
-        corrupt_registry_backup_ids: registry_catalog.corrupt_backup_ids,
-        corrupt_registry_hive_backup_ids: hive_catalog.corrupt_backup_ids,
+        corrupt_file_backup_ids: file_catalog.corrupt_backup_ids.clone(),
+        corrupt_registry_backup_ids: registry_catalog.corrupt_backup_ids.clone(),
+        corrupt_registry_hive_backup_ids: hive_catalog.corrupt_backup_ids.clone(),
         corrupt_file_copy_backup_ids,
         vendor_changes,
         other_non_reversible_changes,
@@ -1075,7 +1145,55 @@ pub fn inspect_operation_rollback(
 ) -> Result<OperationRollbackPreview, BackupManagerError> {
     let data = read_operation_data_readonly(store, operation_id)?
         .ok_or_else(|| BackupManagerError::MissingOperation(operation_id.into()))?;
-    build_preview(data, vault, selected_backup_ids, registry_io)
+    let catalogs = load_rollback_catalogs(vault)?;
+    build_preview_with_catalogs(data, vault, selected_backup_ids, registry_io, &catalogs)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OperationBackupDetails {
+    pub file_backups: Vec<BackupManifest>,
+    pub registry_backups: Vec<RegistryBackupManifest>,
+    pub registry_hive_backups: Vec<RegistryHiveBackupManifest>,
+    pub rollback: OperationRollbackPreview,
+}
+
+/// Read one operation's backup manifests and rollback preview from a single
+/// verified vault snapshot instead of re-enumerating/re-hashing catalogs for
+/// each section of an operation-details response.
+pub fn inspect_operation_backup_details(
+    store: &ReadOnlyStore,
+    vault: &Path,
+    operation_id: &str,
+    selected_backup_ids: Option<&[String]>,
+    registry_io: &dyn RegistryBackupIo,
+) -> Result<OperationBackupDetails, BackupManagerError> {
+    let data = read_operation_data_readonly(store, operation_id)?
+        .ok_or_else(|| BackupManagerError::MissingOperation(operation_id.into()))?;
+    let operation_id_owned = data.record.operation_id.clone();
+    let catalogs = load_rollback_catalogs(vault)?;
+    let rollback =
+        build_preview_with_catalogs(data, vault, selected_backup_ids, registry_io, &catalogs)?;
+    Ok(OperationBackupDetails {
+        file_backups: catalogs
+            .file
+            .backups
+            .into_iter()
+            .filter(|manifest| manifest.operation_id == operation_id_owned)
+            .collect(),
+        registry_backups: catalogs
+            .registry
+            .backups
+            .into_iter()
+            .filter(|manifest| manifest.operation_id == operation_id_owned)
+            .collect(),
+        registry_hive_backups: catalogs
+            .hive
+            .backups
+            .into_iter()
+            .filter(|manifest| manifest.operation_id == operation_id_owned)
+            .collect(),
+        rollback,
+    })
 }
 
 fn write_rollback_evidence(

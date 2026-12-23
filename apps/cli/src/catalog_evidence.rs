@@ -102,7 +102,7 @@ pub(crate) fn for_query(
     })();
     match loaded {
         Ok(cached) => {
-            let matcher = wcleaner_catalog_matching::CatalogMatcher::from_cached(&cached);
+            let matcher = wcleaner_catalog_matching::CatalogMatcher::from_owned(cached);
             let report = matcher.match_program(query);
             serde_json::json!({
                 "available": true,

@@ -1,6 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 use wcleaner_core::resources::tr;
@@ -9,13 +11,15 @@ use wcleaner_exporters::list::{column_value, format_size};
 use super::precision::{
     action, bottom_edge, caption, colors, control, heading, icon, mono, phrase, rule, space,
 };
+#[cfg(test)]
+use wcleaner_core::inventory_view::project_inventory;
 use wcleaner_core::{
     InstallEntry,
     inventory_view::{
         InventoryColumn, InventoryEntryMetadata, InventoryGroupMode, InventoryListRow,
-        InventoryMergeSummary, InventoryProjection, InventoryRow, InventorySortDirection,
-        InventoryViewMode, InventoryViewState, InventoryVisualRow, inventory_empty_state_message,
-        project_inventory, save_inventory_view_state, visual_inventory_rows,
+        InventoryMergeSummary, InventoryProjection, InventoryProjectionCache, InventoryRow,
+        InventorySortDirection, InventoryViewMode, InventoryViewState, InventoryViewStateWriter,
+        InventoryVisualRow, inventory_empty_state_message,
     },
 };
 use zgx::{compose::prelude::*, container_query::Query, reactive::Signal, semantics::Role};
@@ -55,6 +59,86 @@ fn now_epoch_seconds() -> u64 {
         .as_secs()
 }
 
+thread_local! {
+    static INVENTORY_PROJECTION_CACHE: RefCell<InventoryProjectionCache> =
+        RefCell::new(InventoryProjectionCache::default());
+}
+
+fn with_projection_cache<R>(action: impl FnOnce(&mut InventoryProjectionCache) -> R) -> R {
+    INVENTORY_PROJECTION_CACHE.with(|cache| action(&mut cache.borrow_mut()))
+}
+
+static VIEW_STATE_WRITER: OnceLock<Result<InventoryViewStateWriter, String>> = OnceLock::new();
+
+fn view_state_writer() -> Result<&'static InventoryViewStateWriter, String> {
+    VIEW_STATE_WRITER
+        .get_or_init(|| {
+            let path = wcleaner_core::inventory_view::inventory_view_state_path()
+                .ok_or_else(|| "LOCALAPPDATA is unavailable".to_string())?;
+            InventoryViewStateWriter::spawn(path)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+pub(super) fn queue_inventory_view_state_save(state: InventoryViewState) -> Result<(), String> {
+    view_state_writer()?.submit(state);
+    Ok(())
+}
+
+pub(super) fn take_inventory_view_state_save_error() -> Option<String> {
+    VIEW_STATE_WRITER.get()?.as_ref().ok()?.take_error()
+}
+
+/// Finish any coalesced preference write before the window closes so the last
+/// choice survives a restart.
+pub(super) fn flush_inventory_view_state_save() {
+    if let Some(Ok(writer)) = VIEW_STATE_WRITER.get() {
+        writer.wait_idle();
+    }
+}
+
+/// Compact switch key for the saved view. Big first-seen maps are excluded:
+/// they only change together with the inventory snapshot revision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct InventoryViewKey {
+    view_mode: InventoryViewMode,
+    sort_column: InventoryColumn,
+    sort_direction: InventorySortDirection,
+    group_mode: InventoryGroupMode,
+    visible_columns: Vec<InventoryColumn>,
+    include_hidden: bool,
+    include_system: bool,
+    new_only: bool,
+    updates_only: bool,
+    comments: BTreeMap<String, String>,
+    custom_groups: BTreeMap<String, String>,
+    selected_ids: BTreeSet<String>,
+}
+
+pub(super) fn view_state_key(state: &InventoryViewState) -> InventoryViewKey {
+    InventoryViewKey {
+        view_mode: state.view_mode,
+        sort_column: state.sort_column,
+        sort_direction: state.sort_direction,
+        group_mode: state.group_mode,
+        visible_columns: state.visible_columns.clone(),
+        include_hidden: state.include_hidden,
+        include_system: state.include_system,
+        new_only: state.new_only,
+        updates_only: state.updates_only,
+        comments: state.comments.clone(),
+        custom_groups: state.custom_groups.clone(),
+        selected_ids: state.selected_ids.clone(),
+    }
+}
+
+fn persist_view_state(state: InventoryViewState, status: &Signal<String>) {
+    if let Err(error) = queue_inventory_view_state_save(state) {
+        status.set(format!("Inventory view preference was not saved: {error}"));
+    }
+}
+
 fn mutate_view_state(
     view_state: &Signal<InventoryViewState>,
     status: &Signal<String>,
@@ -64,11 +148,14 @@ fn mutate_view_state(
     let current = view_state.with_untracked(Clone::clone);
     let mut next = current.clone();
     mutate(&mut next);
-    let save_result = (persist && next != current && crate::fixture::current().is_none())
-        .then(|| save_inventory_view_state(&next));
+    let saved = if persist && crate::fixture::current().is_none() && next != current {
+        Some(next.clone())
+    } else {
+        None
+    };
     view_state.set(next);
-    if let Some(Err(error)) = save_result {
-        status.set(format!("Inventory view preference was not saved: {error}"));
+    if let Some(state) = saved {
+        persist_view_state(state, status);
     }
 }
 
@@ -83,11 +170,14 @@ fn try_mutate_view_state(
         status.set(error);
         return false;
     }
-    let save_result = (next != current && crate::fixture::current().is_none())
-        .then(|| save_inventory_view_state(&next));
+    let saved = if crate::fixture::current().is_none() && next != current {
+        Some(next.clone())
+    } else {
+        None
+    };
     view_state.set(next);
-    if let Some(Err(error)) = save_result {
-        status.set(format!("Inventory view preference was not saved: {error}"));
+    if let Some(state) = saved {
+        persist_view_state(state, status);
     }
     true
 }
@@ -273,16 +363,20 @@ pub(super) fn is_current(exec: &DesktopExec, entry: &InstallEntry) -> bool {
 pub(super) fn current_detail(exec: &DesktopExec, query: &Signal<String>) -> Option<InstallEntry> {
     let search = query.with_untracked(|s| s.to_lowercase());
     let entry = exec.data.with_untracked(|data| {
-        let state = exec.inventory_view.with_untracked(Clone::clone);
-        let projection = project_inventory(
-            &state,
-            &data.entries,
-            &data.entries_metadata,
-            &search,
-            now_epoch_seconds(),
-        );
-        let focused = exec.focused_program.with_untracked(Clone::clone);
-        detail_candidate(&projection, focused.as_deref()).map(|row| row.entry.clone())
+        exec.inventory_view.with_untracked(|state| {
+            let projection = with_projection_cache(|cache| {
+                cache.project(
+                    data.inventory_revision,
+                    state,
+                    &data.entries,
+                    &data.entries_metadata,
+                    &search,
+                    now_epoch_seconds(),
+                )
+            });
+            let focused = exec.focused_program.with_untracked(Clone::clone);
+            detail_candidate(&projection, focused.as_deref()).map(|row| row.entry.clone())
+        })
     });
     entry.filter(|entry| is_current(exec, entry))
 }
@@ -509,6 +603,7 @@ fn field(label: &str, value: impl Into<String>) -> View {
 pub(super) fn inventory_list_filtered(
     entries: Rc<Vec<InstallEntry>>,
     metadata: Rc<BTreeMap<String, InventoryEntryMetadata>>,
+    inventory_revision: u64,
     inventory_error: Option<String>,
     merge_summary: InventoryMergeSummary,
     search: &str,
@@ -523,14 +618,61 @@ pub(super) fn inventory_list_filtered(
     focused: Signal<Option<String>>,
     inspector_scroll: Signal<f32>,
 ) -> View {
-    let state = view_state.get();
-    let projection = Rc::new(project_inventory(
-        &state,
-        &entries,
-        &metadata,
-        search,
-        now_epoch_seconds(),
-    ));
+    view_state.with_untracked(|state| {
+        inventory_list_filtered_for_state(
+            state,
+            entries,
+            metadata,
+            inventory_revision,
+            inventory_error,
+            merge_summary,
+            search,
+            offset,
+            export_status,
+            view_state.clone(),
+            group_input,
+            comment_input,
+            exec,
+            armed_uninstall,
+            language,
+            focused,
+            inspector_scroll,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inventory_list_filtered_for_state(
+    state: &InventoryViewState,
+    entries: Rc<Vec<InstallEntry>>,
+    metadata: Rc<BTreeMap<String, InventoryEntryMetadata>>,
+    inventory_revision: u64,
+    inventory_error: Option<String>,
+    merge_summary: InventoryMergeSummary,
+    search: &str,
+    offset: Signal<f32>,
+    export_status: Signal<String>,
+    view_state: Signal<InventoryViewState>,
+    group_input: Signal<String>,
+    comment_input: NoteDraft,
+    exec: Option<Rc<DesktopExec>>,
+    armed_uninstall: Signal<Option<String>>,
+    language: &str,
+    focused: Signal<Option<String>>,
+    inspector_scroll: Signal<f32>,
+) -> View {
+    let (projection, visual_rows) = with_projection_cache(|cache| {
+        let projection = cache.project(
+            inventory_revision,
+            state,
+            &entries,
+            &metadata,
+            search,
+            now_epoch_seconds(),
+        );
+        let visual_rows = cache.visual_rows(&projection, state.view_mode);
+        (projection, visual_rows)
+    });
 
     let c = colors();
     let ctx = Programs {
@@ -554,10 +696,10 @@ pub(super) fn inventory_list_filtered(
         projection.total_entries,
         projection.visible_entries,
         search,
-        &state,
+        state,
     );
-    let title = ctx.page_header(&projection, detail, &state, total, measured);
-    let toolbar = ctx.toolbar(&state, group_input, merge_summary);
+    let title = ctx.page_header(&projection, detail, state, total, measured);
+    let toolbar = ctx.toolbar(state, group_input, merge_summary);
     let mut center = column()
         .min_w(0.)
         .min_h(0.)
@@ -617,9 +759,9 @@ pub(super) fn inventory_list_filtered(
                 .text_wrap(true),
             );
         }
-        center = center.child(ctx.table(&projection, detail, &state, offset));
+        center = center.child(ctx.table(&projection, detail, state, offset, visual_rows));
     }
-    center = center.child(ctx.selection_actions(&projection, &state, detail));
+    center = center.child(ctx.selection_actions(&projection, state, detail));
     let mut split = row()
         .w_full()
         .min_w(0.)
@@ -819,5 +961,23 @@ mod tests {
         assert_eq!(initials("OBS Studio"), "OB");
         assert_eq!(initials(""), "?");
         assert_eq!(initials("Ångström"), "ÅN");
+    }
+
+    #[test]
+    fn view_switch_key_tracks_selection_but_not_bulk_first_seen_maps() {
+        let base = InventoryViewState::default();
+        let mut selection = base.clone();
+        selection.toggle_selected("chosen");
+        assert_ne!(view_state_key(&base), view_state_key(&selection));
+        let mut first_seen = base.clone();
+        first_seen.first_seen_epoch.insert("bulk".to_owned(), 123);
+        assert_eq!(
+            view_state_key(&base),
+            view_state_key(&first_seen),
+            "first-seen bulk maps change with the inventory snapshot revision"
+        );
+        let mut commented = base.clone();
+        commented.set_comment("one", "note").unwrap();
+        assert_ne!(view_state_key(&base), view_state_key(&commented));
     }
 }

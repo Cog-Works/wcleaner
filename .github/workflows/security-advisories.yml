@@ -1,0 +1,44 @@
+name: security-advisories
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - deny.toml
+      - scripts/check_github_advisories.py
+      - .github/workflows/security-advisories.yml
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - deny.toml
+      - scripts/check_github_advisories.py
+      - .github/workflows/security-advisories.yml
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master snapshot
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.22.3
+      - name: RustSec advisory, license, ban, and source check
+        run: cargo deny --locked check advisories licenses bans sources
+      - name: GitHub reviewed Rust advisories cross-check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_github_advisories.py --lockfile Cargo.lock --verbose

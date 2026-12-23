@@ -1,7 +1,11 @@
 //! Portable presentation shared by the Programs grid and its export action.
+use std::borrow::Cow;
+use std::io::{self, Write};
+use std::path::Path;
+
 use crate::{
-    InventoryExportFormat as Format, InventoryExportRow, export_inventory, export_table,
-    export_trace_list,
+    InventoryExportFormat as Format, write_inventory_entries, write_new_report_with, write_table,
+    write_trace_list,
 };
 use wcleaner_core::inventory_view::{InventoryColumn, InventoryRow};
 use wcleaner_trace_library::TraceLogSummary;
@@ -22,32 +26,42 @@ impl Snapshot {
     }
 
     pub fn render(&self, format: Format) -> String {
+        let mut bytes = Vec::new();
+        self.render_to(format, &mut bytes)
+            .expect("writing tabular output to memory cannot fail");
+        String::from_utf8(bytes).expect("tabular export output is valid UTF-8")
+    }
+
+    /// Stream the same bytes as `render` into `writer`, borrowing snapshot
+    /// rows and keeping only one row's cells in memory at a time.
+    pub fn render_to<W: Write + ?Sized>(&self, format: Format, writer: &mut W) -> io::Result<()> {
         match self {
             Self::Programs(programs, Some(columns)) => {
                 let headers = columns
                     .iter()
                     .map(|column| column.label())
                     .collect::<Vec<_>>();
-                let rows = programs
-                    .iter()
-                    .map(|program| {
+                write_table(
+                    writer,
+                    &headers,
+                    programs.iter().map(|program| {
                         columns
                             .iter()
-                            .map(|column| column_value(*column, program))
-                            .collect()
-                    })
-                    .collect::<Vec<_>>();
-                export_table(&headers, &rows, format)
+                            .map(|column| Cow::Owned(column_value(*column, program)))
+                    }),
+                    format,
+                )
             }
             Self::Programs(programs, None) => {
-                let rows = programs
-                    .iter()
-                    .map(|row| InventoryExportRow::from(&row.entry))
-                    .collect::<Vec<_>>();
-                export_inventory(&rows, format)
+                write_inventory_entries(writer, programs.iter().map(|row| &row.entry), format)
             }
-            Self::Traces(logs) => export_trace_list(logs, format),
+            Self::Traces(logs) => write_trace_list(writer, logs.iter(), format),
         }
+    }
+
+    /// Publish the rendered snapshot through the create-only staged writer.
+    pub fn write_report(&self, path: &Path, format: Format) -> io::Result<()> {
+        write_new_report_with(path, |writer| self.render_to(format, writer))
     }
 }
 

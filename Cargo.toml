@@ -85,6 +85,11 @@ zgx = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec
 zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 zgx-components = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 
+[patch."https://github.com/zeronsh/zgx"]
+# Upstream zgx-taffy still requests grid ^0.18.0, which contains
+# CVE-2026-42199. This local copy is the pinned crate with grid 1.0.1.
+zgx-taffy = { path = "vendor/zgx-taffy" }
+
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 winit = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }

@@ -878,13 +878,21 @@ enum BackupCommand {
         preview: bool,
     },
     /// Restore a copy-only file backup (e.g. a places.sqlite backed up before
-    /// row-level history cleanup) over its recorded source path after SHA-256
-    /// verification. This overwrites the current file at the source path.
+    /// row-level history cleanup) to its recorded source path after verification.
+    /// Refuses to overwrite existing different data; the destination must be
+    /// absent or byte-identical.
     RestoreCopy {
         #[arg(long)]
         vault: Option<PathBuf>,
         #[arg(long)]
         backup_id: String,
+        /// Explicitly replace an existing differing destination after first
+        /// creating a verified safety copy in the vault.
+        #[arg(long)]
+        replace: bool,
+        /// Confirmation required with --replace.
+        #[arg(long)]
+        confirm: bool,
     },
     RestoreRegistry {
         #[arg(long)]
@@ -1537,6 +1545,14 @@ fn select_automatic_cleanup_targets(
     if selections.is_empty() {
         return Ok(targets.to_vec());
     }
+    let mut by_identity: std::collections::BTreeMap<String, Vec<&wcleaner_core::CleanupTarget>> =
+        std::collections::BTreeMap::new();
+    for target in targets {
+        by_identity
+            .entry(cleanup_target_identity(target))
+            .or_default()
+            .push(target);
+    }
     let mut selected = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for selection in selections {
@@ -1547,27 +1563,44 @@ fn select_automatic_cleanup_targets(
         if !seen.insert(normalized.clone()) {
             continue;
         }
-        let matches = targets
-            .iter()
-            .filter(|target| cleanup_target_identity(target) == normalized)
-            .cloned()
-            .collect::<Vec<_>>();
+        let matches = by_identity
+            .get(&normalized)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if matches.len() != 1 {
             return Err(target_invalid(format!(
                 "cleanup target selection must match exactly one automatic candidate, found {}: {selection}",
                 matches.len()
             )));
         }
-        selected.extend(matches);
+        selected.push(matches[0].clone());
     }
     Ok(selected)
+}
+
+fn lock_recovery_purge_coordination(
+    database: &std::path::Path,
+) -> Result<Option<std::fs::File>, anyhow::Error> {
+    if !database.is_file() {
+        return Ok(None);
+    }
+    wcleaner_storage::lock_cleanup_database(database)
+        .map(Some)
+        .map_err(|error| {
+            blocked_by_state(format!(
+                "backup purge could not coordinate with active cleanup or recovery: {error}"
+            ))
+        })
 }
 
 fn active_recovery_backup_ids(
     database: &std::path::Path,
 ) -> Result<std::collections::BTreeSet<String>, anyhow::Error> {
     if !database.exists() {
-        return Ok(std::collections::BTreeSet::new());
+        return Err(blocked_by_state(format!(
+            "active recovery database is missing ({}) and cannot prove which backups are safe to purge",
+            database.display()
+        )));
     }
     let store = wcleaner_storage::ReadOnlyStore::open_existing(database)
         .map_err(|error| anyhow::anyhow!("active operation database unavailable: {error}"))?;
@@ -2961,8 +2994,10 @@ enum InventoryCommand {
     Export {
         #[arg(long)]
         include_hidden: bool,
-        /// Add registry view, quiet command line and account SID to tabular
-        /// formats. JSON already contains the complete entry.
+        /// Include full machine-use details: extra registry/command/account
+        /// columns in tabular formats, or the complete legacy InstallEntry
+        /// JSON array (with a privacy warning) instead of the minimized
+        /// shareable JSON projection.
         #[arg(long)]
         include_private_details: bool,
         #[arg(long, value_enum, default_value_t = InventoryOutputFormat::Json)]
@@ -3005,7 +3040,13 @@ fn render_inventory(
 ) -> anyhow::Result<String> {
     use wcleaner_exporters::InventoryExportFormat as Table;
     let table = match format {
-        InventoryOutputFormat::Json => return Ok(serde_json::to_string_pretty(entries)?),
+        InventoryOutputFormat::Json => {
+            return Ok(if include_private_details {
+                wcleaner_exporters::export_inventory_machine_json(entries)
+            } else {
+                wcleaner_exporters::export_inventory_shareable_json(entries)
+            });
+        }
         InventoryOutputFormat::Txt => Table::Txt,
         InventoryOutputFormat::Html => Table::Html,
         InventoryOutputFormat::Xls => Table::Xls,
@@ -4450,8 +4491,63 @@ struct HistoryExportOperation {
     unfinished_items: usize,
     item_state_counts: std::collections::BTreeMap<String, usize>,
     items: Vec<HistoryExportItem>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    items_truncated: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     journal_evidence: Vec<HistoryExportEvidence>,
+}
+
+fn export_history_summaries(
+    history: &[wcleaner_storage::OperationHistorySummary],
+) -> Vec<HistoryExportOperation> {
+    history
+        .iter()
+        .map(|operation| {
+            let failed_items = operation
+                .item_state_counts
+                .get("failed")
+                .copied()
+                .unwrap_or(0);
+            let unfinished_items = ["pending", "in_progress", "interrupted", "pending_restart"]
+                .iter()
+                .map(|state| {
+                    operation
+                        .item_state_counts
+                        .get(*state)
+                        .copied()
+                        .unwrap_or(0)
+                })
+                .sum();
+            HistoryExportOperation {
+                operation_id: operation.operation_id.clone(),
+                module: operation.module.clone(),
+                account_scope: operation.account_scope.clone(),
+                state: operation.state.clone(),
+                created_epoch_seconds: operation.created_epoch_seconds,
+                updated_epoch_seconds: operation.updated_epoch_seconds,
+                file_backup_ids: Vec::new(),
+                registry_backup_ids: Vec::new(),
+                reclaimed_bytes: 0,
+                total_items: operation.total_items,
+                failed_items,
+                unfinished_items,
+                item_state_counts: operation.item_state_counts.clone(),
+                items: operation
+                    .preview_items
+                    .iter()
+                    .map(|item| HistoryExportItem {
+                        item_key: item.item_key.clone(),
+                        state: item.state.clone(),
+                        updated_epoch_seconds: item.updated_epoch_seconds,
+                        package_outcome: None,
+                        target: None,
+                    })
+                    .collect(),
+                items_truncated: operation.total_items > operation.preview_items.len(),
+                journal_evidence: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 fn export_history(
@@ -4484,6 +4580,7 @@ fn export_history(
                 failed_items,
                 unfinished_items,
                 item_state_counts,
+                items_truncated: false,
                 journal_evidence: Vec::new(),
                 items: operation
                     .items
@@ -4532,38 +4629,66 @@ fn attach_journal_evidence(
     Ok(())
 }
 
+fn apply_backup_links(
+    operations: &mut [HistoryExportOperation],
+    file_backups: &[wcleaner_backup::BackupManifest],
+    registry_backups: &[wcleaner_backup::registry::RegistryBackupManifest],
+) {
+    let mut files_by_operation =
+        std::collections::BTreeMap::<&str, Vec<&wcleaner_backup::BackupManifest>>::new();
+    let mut reclaimed_by_operation = std::collections::BTreeMap::<&str, u64>::new();
+    for manifest in file_backups {
+        files_by_operation
+            .entry(manifest.operation_id.as_str())
+            .or_default()
+            .push(manifest);
+        let bytes = manifest
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_directory)
+            .map(|entry| entry.size_bytes)
+            .sum::<u64>();
+        let total = reclaimed_by_operation
+            .entry(manifest.operation_id.as_str())
+            .or_default();
+        *total = total.saturating_add(bytes);
+    }
+    let mut registry_by_operation = std::collections::BTreeMap::<
+        &str,
+        Vec<&wcleaner_backup::registry::RegistryBackupManifest>,
+    >::new();
+    for manifest in registry_backups {
+        registry_by_operation
+            .entry(manifest.operation_id.as_str())
+            .or_default()
+            .push(manifest);
+    }
+    for operation in operations {
+        if let Some(manifests) = files_by_operation.get(operation.operation_id.as_str()) {
+            operation
+                .file_backup_ids
+                .extend(manifests.iter().map(|manifest| manifest.backup_id.clone()));
+            if let Some(bytes) = reclaimed_by_operation.get(operation.operation_id.as_str()) {
+                operation.reclaimed_bytes = operation.reclaimed_bytes.saturating_add(*bytes);
+            }
+        }
+        if let Some(manifests) = registry_by_operation.get(operation.operation_id.as_str()) {
+            operation
+                .registry_backup_ids
+                .extend(manifests.iter().map(|manifest| manifest.backup_id.clone()));
+        }
+        operation.file_backup_ids.sort();
+        operation.registry_backup_ids.sort();
+    }
+}
+
 fn attach_backup_links(
     operations: &mut [HistoryExportOperation],
     vault: &std::path::Path,
 ) -> Result<(), anyhow::Error> {
     let file_catalog = wcleaner_backup::list_file_backups(vault)?;
     let registry_catalog = wcleaner_backup::registry::list_registry_backups(vault)?;
-    for operation in operations {
-        for manifest in file_catalog
-            .backups
-            .iter()
-            .filter(|manifest| manifest.operation_id == operation.operation_id)
-        {
-            operation.file_backup_ids.push(manifest.backup_id.clone());
-            operation.reclaimed_bytes = operation.reclaimed_bytes.saturating_add(
-                manifest
-                    .entries
-                    .iter()
-                    .filter(|entry| !entry.is_directory)
-                    .map(|entry| entry.size_bytes)
-                    .sum::<u64>(),
-            );
-        }
-        operation.registry_backup_ids.extend(
-            registry_catalog
-                .backups
-                .iter()
-                .filter(|manifest| manifest.operation_id == operation.operation_id)
-                .map(|manifest| manifest.backup_id.clone()),
-        );
-        operation.file_backup_ids.sort();
-        operation.registry_backup_ids.sort();
-    }
+    apply_backup_links(operations, &file_catalog.backups, &registry_catalog.backups);
     Ok(())
 }
 
@@ -5081,12 +5206,149 @@ fn select_update_package(
     Ok((parsed, package))
 }
 
+const MAX_IN_MEMORY_UPDATE_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UpdatePackageKind {
+    Msi,
+    Exe,
+}
+
+impl UpdatePackageKind {
+    fn from_url(url: &str) -> anyhow::Result<Self> {
+        let path = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if path.ends_with(".msi") {
+            Ok(Self::Msi)
+        } else if path.ends_with(".exe") {
+            Ok(Self::Exe)
+        } else {
+            Err(operational_trace_error(
+                "update package kind is unsupported; signed package URL must name an .msi or .exe installer",
+            ))
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Msi => "msi",
+            Self::Exe => "exe",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Msi => "msi",
+            Self::Exe => "exe",
+        }
+    }
+}
+
+fn update_package_kind_from_path(path: &std::path::Path) -> anyhow::Result<UpdatePackageKind> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("msi") => Ok(UpdatePackageKind::Msi),
+        Some("exe") => Ok(UpdatePackageKind::Exe),
+        _ => Err(operational_trace_error(
+            "update package kind is unknown; only verified .msi or .exe packages may be launched",
+        )),
+    }
+}
+
+fn sha256_file_hex(path: &std::path::Path) -> anyhow::Result<(u64, String)> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| operational_trace_error(format!("update package unreadable: {error}")))?;
+    let size = file
+        .metadata()
+        .map_err(|error| {
+            operational_trace_error(format!("update package metadata failed: {error}"))
+        })?
+        .len();
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| {
+            operational_trace_error(format!("update package read failed: {error}"))
+        })?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        hasher.update(&buffer[..read]);
+    }
+    if total != size {
+        return Err(operational_trace_error(
+            "update package changed size while verification was reading it",
+        ));
+    }
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok((total, hex))
+}
+
+fn verify_staged_update_package(
+    path: &std::path::Path,
+    expected_sha256: &str,
+    signer_thumbprint: &str,
+) -> anyhow::Result<UpdatePackageKind> {
+    let kind = update_package_kind_from_path(path)?;
+    let (size, hex) = sha256_file_hex(path)?;
+    if size == 0 || hex != expected_sha256.to_ascii_lowercase() {
+        return Err(operational_trace_error(
+            "staged package hash mismatch at apply time; refusing to execute tampered bytes",
+        ));
+    }
+    if signer_thumbprint.len() != 40
+        || !signer_thumbprint
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(target_invalid(
+            "--signer-thumbprint must be a 40-character hex sha1 thumbprint",
+        ));
+    }
+    let signature = wcleaner_windows::authenticode_signature(path).map_err(|error| {
+        operational_trace_error(format!("signature verification unavailable: {error}"))
+    })?;
+    if !signature.valid {
+        return Err(operational_trace_error(format!(
+            "staged package is not validly signed (status: {}); refusing to execute",
+            signature.status
+        )));
+    }
+    let actual_thumbprint = signature.signer_thumbprint.clone().ok_or_else(|| {
+        operational_trace_error("signed package carries no signer certificate thumbprint")
+    })?;
+    if actual_thumbprint != signer_thumbprint.to_ascii_uppercase() {
+        return Err(operational_trace_error(format!(
+            "signer mismatch: expected {}, package signed by {}; refusing to execute",
+            signer_thumbprint.to_ascii_uppercase(),
+            actual_thumbprint
+        )));
+    }
+    Ok(kind)
+}
+
 #[derive(Clone)]
 struct StagedUpdatePackage {
     version: String,
     size_bytes: u64,
     sha256: String,
     staged_path: String,
+    package_kind: &'static str,
 }
 
 fn staged_update_package_json(staged: &StagedUpdatePackage) -> serde_json::Value {
@@ -5096,6 +5358,7 @@ fn staged_update_package_json(staged: &StagedUpdatePackage) -> serde_json::Value
         "size_bytes": staged.size_bytes,
         "sha256": staged.sha256,
         "staged_path": staged.staged_path,
+        "package_kind": staged.package_kind,
         "note": "bytes verified before persistence; staging itself executes nothing",
     })
 }
@@ -5113,6 +5376,22 @@ fn stage_selected_update_package(
     package: &wcleaner_core::update::UpdatePackage,
 ) -> anyhow::Result<StagedUpdatePackage> {
     use sha2::Digest;
+    let kind = UpdatePackageKind::from_url(&package.url)?;
+    if !package
+        .version
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-'))
+    {
+        return Err(operational_trace_error(
+            "update package version contains unsupported path characters",
+        ));
+    }
+    if package.size_bytes == 0 || package.size_bytes > MAX_IN_MEMORY_UPDATE_PACKAGE_BYTES {
+        return Err(operational_trace_error(format!(
+            "update package size {} bytes is outside the supported in-memory verification budget of {} bytes",
+            package.size_bytes, MAX_IN_MEMORY_UPDATE_PACKAGE_BYTES
+        )));
+    }
     let staging_root = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -5121,7 +5400,11 @@ fn stage_selected_update_package(
     std::fs::create_dir_all(&staging_root).map_err(|error| {
         operational_trace_error(format!("update staging directory failed: {error}"))
     })?;
-    let staged_path = staging_root.join(format!("wcleaner-update-{}.bin", package.version));
+    let staged_path = staging_root.join(format!(
+        "wcleaner-update-{}.{}",
+        package.version,
+        kind.extension()
+    ));
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(120)))
         .tls_config(
@@ -5138,7 +5421,7 @@ fn stage_selected_update_package(
     let bytes = response
         .body_mut()
         .with_config()
-        .limit(package.size_bytes + 16)
+        .limit(package.size_bytes.saturating_add(16))
         .read_to_vec()
         .map_err(|error| operational_trace_error(format!("update package read failed: {error}")))?;
     if bytes.len() as u64 != package.size_bytes {
@@ -5167,6 +5450,7 @@ fn stage_selected_update_package(
         size_bytes: package.size_bytes,
         sha256: package.sha256.clone(),
         staged_path: staged_path.display().to_string(),
+        package_kind: kind.label(),
     })
 }
 
@@ -5814,7 +6098,6 @@ fn apply_staged_update(
     silent: bool,
     signer_thumbprint: &str,
 ) -> anyhow::Result<serde_json::Value> {
-    use sha2::Digest;
     if !confirm {
         return Err(target_invalid(
             "update apply replaces the running installation and requires --confirm",
@@ -5825,55 +6108,8 @@ fn apply_staged_update(
         return Err(target_invalid("--expected-sha256 must be 64 hex chars"));
     }
     let path = std::path::Path::new(staged_package);
-    let bytes = std::fs::read(path).map_err(|error| {
-        operational_trace_error(format!("staged update package unreadable: {error}"))
-    })?;
-    // Re-hash immediately before execution: staging time verification is
-    // necessary but not sufficient because the file could have been tampered
-    // with between download and apply.
-    let digest = sha2::Sha256::digest(&bytes);
-    let hex = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    if hex != expected_sha256.to_ascii_lowercase() {
-        return Err(operational_trace_error(
-            "staged package hash mismatch at apply time; refusing to execute tampered bytes",
-        ));
-    }
-    if signer_thumbprint.len() != 40
-        || !signer_thumbprint
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(target_invalid(
-            "--signer-thumbprint must be a 40-character hex sha1 thumbprint",
-        ));
-    }
-    // Real signer verification: the platform trust runtime must report the
-    // binary as validly signed AND the leaf signer certificate must be
-    // exactly the operator-approved thumbprint. Unsigned or wrong-signer
-    // bytes never execute, regardless of what manifest metadata claims.
-    let signature = wcleaner_windows::authenticode_signature(std::path::Path::new(staged_package))
-        .map_err(|error| {
-            operational_trace_error(format!("signature verification unavailable: {error}"))
-        })?;
-    if !signature.valid {
-        return Err(operational_trace_error(format!(
-            "staged package is not validly signed (status: {}); refusing to execute",
-            signature.status
-        )));
-    }
-    let actual_thumbprint = signature.signer_thumbprint.clone().ok_or_else(|| {
-        operational_trace_error("signed package carries no signer certificate thumbprint")
-    })?;
-    if actual_thumbprint != signer_thumbprint.to_ascii_uppercase() {
-        return Err(operational_trace_error(format!(
-            "signer mismatch: expected {}, package signed by {}; refusing to execute",
-            signer_thumbprint.to_ascii_uppercase(),
-            actual_thumbprint
-        )));
-    }
+    let package_kind = verify_staged_update_package(path, expected_sha256, signer_thumbprint)?;
+    let hex = expected_sha256.to_ascii_lowercase();
     // Snapshot the running installation before anything is replaced so an
     // interrupted or faulty upgrade can actually be rolled back, not merely
     // detected. Copying the running executable is permitted on Windows even
@@ -6257,14 +6493,22 @@ fn apply_staged_update(
     );
     // Launch detached so the installer can replace this running binary; the
     // process must not be a child that dies with us.
-    let lower = staged_package.to_ascii_lowercase();
     // Canonicalize before launch: CreateProcess does not resolve bare
     // relative filenames through the working directory the way a shell does.
     let canonical_package = std::fs::canonicalize(staged_package).map_err(|error| {
         operational_trace_error(format!("staged package path resolution failed: {error}"))
     })?;
+    // The rollback snapshot and journal take time. Re-verify the exact object
+    // we are about to launch after that window, not merely the earlier path.
+    let launch_kind =
+        verify_staged_update_package(&canonical_package, expected_sha256, signer_thumbprint)?;
+    if launch_kind != package_kind {
+        return Err(operational_trace_error(
+            "staged package kind changed between verification and launch",
+        ));
+    }
     let mut launch_path = canonical_package.to_string_lossy().to_string();
-    if lower.ends_with(".msi") {
+    if package_kind == UpdatePackageKind::Msi {
         // msiexec parses its package argument with shell-era path handling
         // and silently fails on the \?\ verbatim prefix canonicalize
         // produces; strip it for the msiexec invocation only. Executable
@@ -6274,8 +6518,9 @@ fn apply_staged_update(
             launch_path = stripped.to_string();
         }
     }
-    let mut command = if lower.ends_with(".msi") {
-        let mut c = std::process::Command::new("msiexec");
+    let mut command = if package_kind == UpdatePackageKind::Msi {
+        let mut c =
+            std::process::Command::new(wcleaner_windows::windows_installer_executable_path());
         c.arg("/i").arg(&launch_path);
         if silent {
             c.arg("/qn").arg("/norestart");
@@ -7639,7 +7884,8 @@ fn run_catalog_command(command: CatalogCommand) -> anyhow::Result<()> {
                     "no usable signed catalog cache: {error}; catalog search is offline-safe and never fabricates matches"
                 ))
             })?;
-            let matcher = wcleaner_catalog_matching::CatalogMatcher::from_cached(&cached);
+            let catalog_index_version = cached.index_version;
+            let matcher = wcleaner_catalog_matching::CatalogMatcher::from_owned(cached);
             let arch = architecture.as_deref().map(|token| match token {
                 "x64" => Ok(wcleaner_tracing::TraceArchitecture::X64),
                 "x86" => Ok(wcleaner_tracing::TraceArchitecture::X86),
@@ -7674,7 +7920,7 @@ fn run_catalog_command(command: CatalogCommand) -> anyhow::Result<()> {
                     "nearest": summary["nearest"],
                     "cache_issues": report.cache_issues,
                     "explanations": report.explanations,
-                    "catalog_index_version": cached.index_version,
+                    "catalog_index_version": catalog_index_version,
                     "local_trace_logs": local_trace_logs,
                     "read_only": true,
                     "execution_authorized": false,
@@ -12819,7 +13065,12 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 .collect();
             match format {
                 Some(InventoryOutputFormat::Json) => {
-                    println!("{}", serde_json::to_string_pretty(&selected)?);
+                    eprintln!("{}", wcleaner_exporters::MACHINE_INVENTORY_JSON_WARNING);
+                    let owned: Vec<_> = selected.iter().map(|entry| (*entry).clone()).collect();
+                    println!(
+                        "{}",
+                        wcleaner_exporters::export_inventory_machine_json(&owned)
+                    );
                 }
                 Some(other) => {
                     let owned: Vec<_> = selected.iter().map(|entry| (*entry).clone()).collect();
@@ -12889,10 +13140,44 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 .skip(offset)
                 .take(limit.unwrap_or(usize::MAX))
                 .collect::<Vec<_>>();
-            let contents = render_inventory(&entries, &format, include_private_details)?;
-            wcleaner_exporters::write_new_report(&output, &contents).with_context(|| {
-                format!("failed to create new inventory report {}", output.display())
-            })?;
+            let table = match format {
+                InventoryOutputFormat::Json => None,
+                InventoryOutputFormat::Txt => Some(wcleaner_exporters::InventoryExportFormat::Txt),
+                InventoryOutputFormat::Html => {
+                    Some(wcleaner_exporters::InventoryExportFormat::Html)
+                }
+                InventoryOutputFormat::Xls => Some(wcleaner_exporters::InventoryExportFormat::Xls),
+                InventoryOutputFormat::Csv => Some(wcleaner_exporters::InventoryExportFormat::Csv),
+            };
+            if let Some(table) = table {
+                let written = if include_private_details {
+                    wcleaner_exporters::write_inventory_details_report(
+                        &output,
+                        entries.iter(),
+                        table,
+                    )
+                } else {
+                    wcleaner_exporters::write_inventory_entries_report(
+                        &output,
+                        entries.iter(),
+                        table,
+                    )
+                };
+                written.with_context(|| {
+                    format!("failed to create new inventory report {}", output.display())
+                })?;
+            } else {
+                let contents = render_inventory(&entries, &format, include_private_details)?;
+                wcleaner_exporters::write_new_report(&output, &contents).with_context(|| {
+                    format!("failed to create new inventory report {}", output.display())
+                })?;
+            }
+            let json_warning = (matches!(format, InventoryOutputFormat::Json)
+                && include_private_details)
+                .then_some(wcleaner_exporters::MACHINE_INVENTORY_JSON_WARNING);
+            if json_warning.is_some() {
+                eprintln!("{}", wcleaner_exporters::MACHINE_INVENTORY_JSON_WARNING);
+            }
             print_operation_output(&serde_json::json!({
                 "status": "exported",
                 "format": match format {
@@ -12902,6 +13187,12 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     InventoryOutputFormat::Xls => "xls",
                     InventoryOutputFormat::Csv => "csv",
                 },
+                "json_profile": match format {
+                    InventoryOutputFormat::Json if include_private_details => Some("machine-use"),
+                    InventoryOutputFormat::Json => Some("shareable"),
+                    _ => None,
+                },
+                "warning": json_warning,
                 "output": output.display().to_string(),
                 "entries": entries.len(),
             }))?;
@@ -13459,12 +13750,8 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 })?;
             let mut output = export_history(&[record], include_targets);
             let vault = resolve_backup_vault(vault)?;
-            attach_backup_links(&mut output, &vault)?;
-            let files = wcleaner_backup::list_file_backups(&vault)?;
-            let registry = wcleaner_backup::registry::list_registry_backups(&vault)?;
-            let hives = wcleaner_backup::registry::list_registry_hive_backups(&vault)?;
             let registry_io = wcleaner_windows::WindowsRegistryBackupIo::default();
-            let rollback = wcleaner_backup::manager::inspect_operation_rollback(
+            let details = wcleaner_backup::manager::inspect_operation_backup_details(
                 &store,
                 &vault,
                 &operation_id,
@@ -13472,14 +13759,19 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 &registry_io,
             )
             .map_err(backup_manager_cli_error)?;
+            apply_backup_links(
+                &mut output,
+                &details.file_backups,
+                &details.registry_backups,
+            );
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "operation": output[0],
-                    "file_backups": files.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
-                    "registry_backups": registry.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
-                    "registry_hive_backups": hives.backups.iter().filter(|backup| backup.operation_id == operation_id).collect::<Vec<_>>(),
-                    "rollback": rollback,
+                    "file_backups": details.file_backups,
+                    "registry_backups": details.registry_backups,
+                    "registry_hive_backups": details.registry_hive_backups,
+                    "rollback": details.rollback,
                     "vendor_changes_reversible": false,
                     "read_only": true,
                 }))?
@@ -13686,17 +13978,53 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&manifest)?);
         }
         Command::Backup {
-            command: BackupCommand::RestoreCopy { vault, backup_id },
+            command:
+                BackupCommand::RestoreCopy {
+                    vault,
+                    backup_id,
+                    replace,
+                    confirm,
+                },
         } => {
             let vault = resolve_backup_vault(vault)?;
-            let restored = wcleaner_backup::restore_file_copy_backup(&vault, &backup_id)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "restored_path": restored,
-                    "backup_id": backup_id,
-                }))?
-            );
+            if replace {
+                if !confirm {
+                    return Err(approval_required(
+                        "replacing an existing copy-only restore destination requires --confirm after reviewing the conflict and ensuring applications using it are stopped",
+                    ));
+                }
+                let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                let now = elapsed.as_secs();
+                let safety_operation_id = format!(
+                    "restore-copy-safety-{backup_id}-{now}-{}",
+                    elapsed.subsec_nanos()
+                );
+                let outcome = wcleaner_backup::restore_file_copy_backup_replacing(
+                    &vault,
+                    &backup_id,
+                    &safety_operation_id,
+                    now,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "restored_path": outcome.destination,
+                        "safety_backup_id": outcome.safety_backup_id,
+                        "replaced_existing": outcome.safety_backup_id.is_some(),
+                        "backup_id": backup_id,
+                    }))?
+                );
+            } else {
+                let restored = wcleaner_backup::restore_file_copy_backup(&vault, &backup_id)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "restored_path": restored,
+                        "backup_id": backup_id,
+                        "replaced_existing": false,
+                    }))?
+                );
+            }
         }
         Command::Backup {
             command:
@@ -13738,6 +14066,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
+            let _cleanup_guard = lock_recovery_purge_coordination(&database)?;
             let active_backup_ids = active_recovery_backup_ids(&database)?;
             let report = wcleaner_backup::manager::purge_backups_older_than(
                 &vault,
@@ -13759,6 +14088,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             if !confirm {
                 return Err(approval_required("purging a backup requires --confirm"));
             }
+            let _cleanup_guard = lock_recovery_purge_coordination(&database)?;
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
                     "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
@@ -13782,6 +14112,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     "purging a copy-only backup requires --confirm",
                 ));
             }
+            let _cleanup_guard = lock_recovery_purge_coordination(&database)?;
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
                     "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
@@ -13803,6 +14134,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             if !confirm {
                 return Err(approval_required("purging a backup requires --confirm"));
             }
+            let _cleanup_guard = lock_recovery_purge_coordination(&database)?;
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
                     "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
@@ -13824,6 +14156,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             if !confirm {
                 return Err(approval_required("purging a backup requires --confirm"));
             }
+            let _cleanup_guard = lock_recovery_purge_coordination(&database)?;
             if active_recovery_backup_ids(&database)?.contains(&backup_id) {
                 return Err(blocked_by_state(
                     "backup is referenced by unfinished cleanup or unresolved rollback recovery; purge refused",
@@ -15635,10 +15968,14 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                         "html" => wcleaner_exporters::InventoryExportFormat::Html,
                         _ => wcleaner_exporters::InventoryExportFormat::Xls,
                     };
-                    let contents = wcleaner_exporters::export_trace_list(&logs, export_format);
-                    wcleaner_exporters::write_new_report(&output, &contents).with_context(
-                        || format!("failed to create new trace report {}", output.display()),
-                    )?;
+                    wcleaner_exporters::write_trace_list_report(
+                        &output,
+                        logs.iter(),
+                        export_format,
+                    )
+                    .with_context(|| {
+                        format!("failed to create new trace report {}", output.display())
+                    })?;
                     let format_label = format;
                     println!(
                         "{}",
@@ -16180,8 +16517,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
         } => {
             let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
                 .map_err(|error| target_invalid(error.to_string()))?;
-            let history = store.operation_history(limit)?;
-            let mut output = export_history(&history, include_targets);
+            let mut output = if include_targets {
+                export_history(&store.operation_history(limit)?, true)
+            } else {
+                export_history_summaries(&store.operation_history_summaries(limit)?)
+            };
             let vault = resolve_backup_vault(vault)?;
             attach_backup_links(&mut output, &vault)?;
             attach_journal_evidence(&store, &mut output, include_targets)?;
@@ -16222,8 +16562,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
         } => {
             let store = wcleaner_storage::ReadOnlyStore::open_existing(&database)
                 .map_err(|error| target_invalid(error.to_string()))?;
-            let history = store.operation_history(limit)?;
-            let mut export = export_history(&history, include_targets);
+            let mut export = if include_targets {
+                export_history(&store.operation_history(limit)?, true)
+            } else {
+                export_history_summaries(&store.operation_history_summaries(limit)?)
+            };
             let vault = resolve_backup_vault(vault)?;
             attach_backup_links(&mut export, &vault)?;
             attach_journal_evidence(&store, &mut export, include_targets)?;
@@ -16343,6 +16686,17 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             let plan = store
                 .operation_plan(&operation_id)?
                 .ok_or_else(|| target_invalid(format!("operation is missing: {operation_id}")))?;
+            if plan.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    wcleaner_core::CleanupTarget::SecureErasure { .. }
+                        | wcleaner_core::CleanupTarget::FreeSpaceWipe { .. }
+                )
+            }) {
+                return Err(target_invalid(
+                    "irreversible erasure cannot be resumed automatically; review the target and start a new explicit operation with fresh confirmation",
+                ));
+            }
             wcleaner_engine::validate_restart_resume_ready(&store, &operation_id)
                 .map_err(engine_execution_error)?;
             let user_sid = wcleaner_windows::current_user_sid()
@@ -17314,6 +17668,7 @@ mod tests {
             unfinished_items: 0,
             item_state_counts: std::collections::BTreeMap::new(),
             items: Vec::new(),
+            items_truncated: false,
             journal_evidence: Vec::new(),
         }];
         attach_backup_links(&mut export, &vault).unwrap();
@@ -17582,6 +17937,7 @@ mod tests {
             registry_backup_ids: vec![],
             item_state_counts: std::collections::BTreeMap::new(),
             items: vec![],
+            items_truncated: false,
             journal_evidence: Vec::new(),
         }];
         let xls = history_table_export(&operations, false);
@@ -17925,6 +18281,36 @@ mod tests {
         assert_eq!(
             quote_windows_command_argument(r"C:\Path With Spaces\trailing\"),
             r#""C:\Path With Spaces\trailing\\""#
+        );
+    }
+
+    #[test]
+    fn update_package_kind_comes_from_signed_url_extension() {
+        assert_eq!(
+            UpdatePackageKind::from_url("https://updates.example.com/pkg.MSI?token=1").unwrap(),
+            UpdatePackageKind::Msi
+        );
+        assert_eq!(
+            UpdatePackageKind::from_url("https://updates.example.com/pkg.exe#fragment").unwrap(),
+            UpdatePackageKind::Exe
+        );
+        assert!(UpdatePackageKind::from_url("https://updates.example.com/pkg.bin").is_err());
+        assert!(UpdatePackageKind::from_url("https://updates.example.com/package").is_err());
+        assert!(
+            update_package_kind_from_path(std::path::Path::new("wcleaner-update-1.bin")).is_err()
+        );
+    }
+
+    #[test]
+    fn update_file_hash_is_streamed_without_loading_the_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("package.exe");
+        std::fs::write(&path, b"abc").unwrap();
+        let (size, digest) = sha256_file_hex(&path).unwrap();
+        assert_eq!(size, 3);
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 

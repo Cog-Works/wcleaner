@@ -401,7 +401,7 @@ pub fn capture_monitored_installer(
         root_process_id,
         include_descendants: request.include_descendants,
     });
-    let conversion = captured_change_records_with_options(
+    let mut conversion = captured_change_records_with_options(
         &recording.trace.events,
         &scope,
         &CaptureRecordConversionOptions {
@@ -412,12 +412,7 @@ pub fn capture_monitored_installer(
             ..recording.record_conversion_options()
         },
     );
-    let mut records = conversion.records.clone();
-    let hashed_file_records = attach_post_capture_file_hashes(&mut records);
-    let conversion = crate::types::CaptureRecordConversion {
-        records,
-        ..conversion
-    };
+    let hashed_file_records = attach_post_capture_file_hashes(&mut conversion.records);
     let bundle = MonitoredInstallerCaptureBundle {
         schema_version: MONITORED_INSTALLER_CAPTURE_BUNDLE_SCHEMA_VERSION,
         completeness: recording.completeness,

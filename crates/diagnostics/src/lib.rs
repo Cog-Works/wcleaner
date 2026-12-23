@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use std::{
     io::{self, IsTerminal as _, Write},
     path::Path,
@@ -6,7 +8,7 @@ use std::{
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use wcleaner_storage::{OperationHistoryRecord, ReadOnlyStore};
@@ -206,18 +208,45 @@ pub fn local_system_identity() -> DiagnosticSystem {
 
 pub fn prepare_export(input: DiagnosticInput) -> Result<PreparedDiagnosticExport, DiagnosticError> {
     validate_input(&input)?;
-    let mut redactor = Redactor::new(&input);
-    let export = DiagnosticExport {
+    let mut redactor = Redactor::new(&input)?;
+    let machine_name = if input
+        .system
+        .machine_name
+        .as_ref()
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        record_count(&mut redactor.counts, "machine-name", 1);
+        Some("<machine-name>".to_string())
+    } else {
+        None
+    };
+    let mut export = DiagnosticExport {
         schema_version: DIAGNOSTIC_SCHEMA_VERSION,
         export_id: input.export_id.clone(),
         generated_epoch_seconds: input.generated_epoch_seconds,
-        application: input.application.clone(),
-        system: input.system.clone(),
-        sections: input.sections.clone(),
+        application: DiagnosticApplication {
+            name: redactor.redact(&input.application.name),
+            version: redactor.redact(&input.application.version),
+            commit: input
+                .application
+                .commit
+                .as_deref()
+                .map(|commit| redactor.redact(commit)),
+        },
+        system: DiagnosticSystem {
+            os_product: redactor.redact(&input.system.os_product),
+            os_version: redactor.redact(&input.system.os_version),
+            os_build: input.system.os_build,
+            architecture: redactor.redact(&input.system.architecture),
+            machine_name,
+        },
+        sections: input
+            .sections
+            .iter()
+            .map(|section| redactor.redact_section(section))
+            .collect(),
         redaction_counts: BTreeMap::new(),
     };
-    let redacted = redactor.redact_value(serde_json::to_value(export)?);
-    let mut export: DiagnosticExport = serde_json::from_value(redacted)?;
     export.redaction_counts = redactor.counts.clone();
     let canonical_json = serde_json::to_vec_pretty(&export)?;
     let review_text = format!(
@@ -516,6 +545,7 @@ fn item_payload_detail(payload_json: &str) -> Option<String> {
 
 fn bounded_detail_text(value: &str) -> String {
     let mut normalized = String::new();
+    let mut normalized_len = 0usize;
     let mut pending_space = false;
     for character in value.chars() {
         if character.is_control() || character.is_whitespace() {
@@ -523,11 +553,13 @@ fn bounded_detail_text(value: &str) -> String {
         } else {
             if pending_space {
                 normalized.push(' ');
+                normalized_len += 1;
                 pending_space = false;
             }
             normalized.push(character);
+            normalized_len += 1;
         }
-        if normalized.chars().count() >= 180 {
+        if normalized_len >= 180 {
             normalized.push_str("...");
             break;
         }
@@ -577,156 +609,302 @@ fn digest_bytes(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+struct RegexRule {
+    regex: Regex,
+    kind: &'static str,
+    replace: fn(&regex::Captures<'_>) -> String,
+}
+
+fn fixed_redaction_rules() -> &'static [RegexRule] {
+    static RULES: LazyLock<Vec<RegexRule>> = LazyLock::new(|| {
+        let rule = |pattern: &str,
+                    kind: &'static str,
+                    replace: fn(&regex::Captures<'_>) -> String| RegexRule {
+            regex: Regex::new(pattern).expect("fixed diagnostic redaction pattern is valid"),
+            kind,
+            replace,
+        };
+        vec![
+            rule(
+                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                "private-key",
+                |_| "<redacted-private-key>".into(),
+            ),
+            rule(
+                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
+                "private-key",
+                |_| "<redacted-private-key>".into(),
+            ),
+            rule(
+                r"(?i)\b(authorization)(\s*[:=]\s*)digest\s+[^\r\n]+",
+                "credential",
+                |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
+            ),
+            rule(
+                r"(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|digest)\s+)?([^\s;,&]+)",
+                "credential",
+                |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
+            ),
+            rule(
+                r"(?i)\b([a-z0-9_-]*(?:password|passphrase|tokens?|secrets?|credentials?|api[-_ ]?key|private[-_ ]?key)[a-z0-9_-]*)(\s*[:=]\s*)([^\s;,&]+)",
+                "credential",
+                |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
+            ),
+            rule(
+                r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b",
+                "credential",
+                |_| "<redacted-token>".into(),
+            ),
+            rule(
+                r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+                "email-address",
+                |_| "<email-address>".into(),
+            ),
+            rule(r"\bS-\d+-\d+(?:-\d+)+\b", "security-identifier", |_| {
+                "<security-identifier>".into()
+            }),
+            rule(
+                r#"\b[A-Za-z]:\\\\(?:[^\\/\r\n\t"{},]+\\\\)*[^\\/\r\n\t"{},]*"#,
+                "local-path",
+                |_| "<local-path>".into(),
+            ),
+            rule(r"\\\\[^\s\\]+(?:\\[^\s]+)*", "network-path", |_| {
+                "<network-path>".into()
+            }),
+            rule(
+                r"\b[A-Za-z]:[\\/](?:[^\\/\r\n\t]+[\\/])*[^\\/\r\n\t]*",
+                "local-path",
+                |_| "<local-path>".into(),
+            ),
+        ]
+    });
+    &RULES
+}
+
+#[derive(Clone, Copy)]
+struct LiteralBoundary {
+    before: bool,
+    after: bool,
+}
+
+struct LiteralRule {
+    regex: Regex,
+    kind: &'static str,
+    replacement: &'static str,
+    boundary: LiteralBoundary,
+}
+
+impl LiteralRule {
+    fn compile(
+        literal: &str,
+        kind: &'static str,
+        replacement: &'static str,
+        boundary: LiteralBoundary,
+    ) -> Result<Option<Self>, DiagnosticError> {
+        if literal.trim().is_empty() {
+            return Ok(None);
+        }
+        let pattern = format!("(?i){}", regex::escape(literal));
+        let regex = Regex::new(&pattern).map_err(|_| {
+            DiagnosticError::InvalidInput(
+                "diagnostic redaction pattern could not be compiled".into(),
+            )
+        })?;
+        Ok(Some(Self {
+            regex,
+            kind,
+            replacement,
+            boundary,
+        }))
+    }
+}
+
+fn identifier_boundary(literal: &str) -> LiteralBoundary {
+    let short = literal.trim().chars().count() < 3;
+    LiteralBoundary {
+        before: short,
+        after: short,
+    }
+}
+
+const PATH_LITERAL_BOUNDARY: LiteralBoundary = LiteralBoundary {
+    before: true,
+    after: true,
+};
+
+fn is_identifier_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+fn literal_boundary_matches(
+    text: &str,
+    start: usize,
+    end: usize,
+    boundary: LiteralBoundary,
+) -> bool {
+    if boundary.before
+        && text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_identifier_char)
+    {
+        return false;
+    }
+    if boundary.after && text[end..].chars().next().is_some_and(is_identifier_char) {
+        return false;
+    }
+    true
+}
+
+fn record_count(counts: &mut BTreeMap<String, usize>, kind: &str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    if let Some(existing) = counts.get_mut(kind) {
+        *existing += count;
+    } else {
+        counts.insert(kind.to_string(), count);
+    }
+}
+
+fn apply_regex_rule(
+    counts: &mut BTreeMap<String, usize>,
+    text: &str,
+    rule: &RegexRule,
+) -> Option<String> {
+    let mut count = 0usize;
+    let replace = rule.replace;
+    let replaced = rule
+        .regex
+        .replace_all(text, |captures: &regex::Captures<'_>| {
+            count += 1;
+            replace(captures)
+        });
+    if count == 0 {
+        return None;
+    }
+    record_count(counts, rule.kind, count);
+    Some(replaced.into_owned())
+}
+
+fn apply_literal_rule(
+    counts: &mut BTreeMap<String, usize>,
+    text: &str,
+    rule: &LiteralRule,
+) -> Option<String> {
+    let mut output: Option<String> = None;
+    let mut last_end = 0usize;
+    let mut count = 0usize;
+    for matched in rule.regex.find_iter(text) {
+        if !literal_boundary_matches(text, matched.start(), matched.end(), rule.boundary) {
+            continue;
+        }
+        let out = output.get_or_insert_with(String::new);
+        out.push_str(&text[last_end..matched.start()]);
+        out.push_str(rule.replacement);
+        last_end = matched.end();
+        count += 1;
+    }
+    let mut out = output?;
+    out.push_str(&text[last_end..]);
+    record_count(counts, rule.kind, count);
+    Some(out)
+}
+
 struct Redactor {
-    literals: Vec<(String, &'static str, &'static str)>,
+    literals: Vec<LiteralRule>,
     counts: BTreeMap<String, usize>,
 }
 
 impl Redactor {
-    fn new(input: &DiagnosticInput) -> Self {
+    fn new(input: &DiagnosticInput) -> Result<Self, DiagnosticError> {
         let mut literals = Vec::new();
-        if let Some(machine_name) = &input.system.machine_name {
-            literals.push((machine_name.clone(), "machine-name", "<machine-name>"));
+        if let Some(machine_name) = input.system.machine_name.as_deref()
+            && let Some(rule) = LiteralRule::compile(
+                machine_name,
+                "machine-name",
+                "<machine-name>",
+                identifier_boundary(machine_name),
+            )?
+        {
+            literals.push(rule);
         }
         for user_name in &input.user_names {
-            literals.push((user_name.clone(), "user-name", "<user-name>"));
-            literals.push((
-                format!("C:\\Users\\{user_name}"),
+            if user_name.trim().is_empty() {
+                continue;
+            }
+            if let Some(rule) = LiteralRule::compile(
+                user_name,
+                "user-name",
+                "<user-name>",
+                identifier_boundary(user_name),
+            )? {
+                literals.push(rule);
+            }
+            let profile = format!("C:\\Users\\{user_name}");
+            if let Some(rule) = LiteralRule::compile(
+                &profile,
                 "user-profile-path",
                 "<user-profile>",
-            ));
+                PATH_LITERAL_BOUNDARY,
+            )? {
+                literals.push(rule);
+            }
         }
-        literals.retain(|(literal, _, _)| literal.trim().len() >= 3);
-        Self {
+        Ok(Self {
             literals,
             counts: BTreeMap::new(),
-        }
+        })
     }
 
-    fn redact_value(&mut self, value: Value) -> Value {
-        match value {
-            Value::String(text) => Value::String(self.redact_string(&text)),
-            Value::Array(values) => Value::Array(
-                values
-                    .into_iter()
-                    .map(|value| self.redact_value(value))
-                    .collect(),
-            ),
-            Value::Object(values) => {
-                let mut redacted = Map::new();
-                for (key, value) in values {
-                    redacted.insert(self.redact_string(&key), self.redact_value(value));
-                }
-                Value::Object(redacted)
+    fn redact(&mut self, input: &str) -> String {
+        let mut text = Cow::Borrowed(input);
+        for rule in fixed_redaction_rules() {
+            if let Some(next) = apply_regex_rule(&mut self.counts, &text, rule) {
+                text = Cow::Owned(next);
             }
-            value => value,
         }
+        for rule in &self.literals {
+            if let Some(next) = apply_literal_rule(&mut self.counts, &text, rule) {
+                text = Cow::Owned(next);
+            }
+        }
+        text.into_owned()
     }
 
-    fn redact_string(&mut self, text: &str) -> String {
-        let mut text = text.to_string();
-        text = self.replace_regex(
-            &text,
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-            "private-key",
-            |_| "<redacted-private-key>".into(),
-        );
-        text = self.replace_regex(
-            &text,
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
-            "private-key",
-            |_| "<redacted-private-key>".into(),
-        );
-        text = self.replace_regex(
-            &text,
-            r"(?i)\b(authorization)(\s*[:=]\s*)digest\s+[^\r\n]+",
-            "credential",
-            |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
-        );
-        text = self.replace_regex(
-            &text,
-            r"(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|digest)\s+)?([^\s;,&]+)",
-            "credential",
-            |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
-        );
-        text = self.replace_regex(
-            &text,
-            r"(?i)\b([a-z0-9_-]*(?:password|passphrase|tokens?|secrets?|credentials?|api[-_ ]?key|private[-_ ]?key)[a-z0-9_-]*)(\s*[:=]\s*)([^\s;,&]+)",
-            "credential",
-            |captures| format!("{}{}<redacted-secret>", &captures[1], &captures[2]),
-        );
-        text = self.replace_regex(
-            &text,
-            r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b",
-            "credential",
-            |_| "<redacted-token>".into(),
-        );
-        text = self.replace_regex(
-            &text,
-            r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
-            "email-address",
-            |_| "<email-address>".into(),
-        );
-        text = self.replace_regex(
-            &text,
-            r"\bS-\d+-\d+(?:-\d+)+\b",
-            "security-identifier",
-            |_| "<security-identifier>".into(),
-        );
-        text = self.replace_regex(
-            &text,
-            r#"\b[A-Za-z]:\\\\(?:[^\\/\r\n\t"{},]+\\\\)*[^\\/\r\n\t"{},]*"#,
-            "local-path",
-            |_| "<local-path>".into(),
-        );
-        text = self.replace_regex(&text, r"\\\\[^\s\\]+(?:\\[^\s]+)*", "network-path", |_| {
-            "<network-path>".into()
-        });
-        text = self.replace_regex(
-            &text,
-            r"\b[A-Za-z]:[\\/](?:[^\\/\r\n\t]+[\\/])*[^\\/\r\n\t]*",
-            "local-path",
-            |_| "<local-path>".into(),
-        );
-        for (literal, kind, replacement) in self.literals.clone() {
-            text = self.replace_literal(&text, &literal, kind, replacement);
+    fn redact_section(&mut self, section: &DiagnosticSection) -> DiagnosticSection {
+        DiagnosticSection {
+            section_id: section.section_id.clone(),
+            title: self.redact(&section.title),
+            entries: section
+                .entries
+                .iter()
+                .map(|entry| match entry {
+                    DiagnosticEntry::Text { label, value } => DiagnosticEntry::Text {
+                        label: label.clone(),
+                        value: self.redact(value),
+                    },
+                    DiagnosticEntry::Operation {
+                        operation_id,
+                        status,
+                        summary,
+                    } => DiagnosticEntry::Operation {
+                        operation_id: operation_id.clone(),
+                        status: status.clone(),
+                        summary: self.redact(summary),
+                    },
+                    DiagnosticEntry::Error {
+                        operation_id,
+                        code,
+                        message,
+                    } => DiagnosticEntry::Error {
+                        operation_id: operation_id.clone(),
+                        code: code.clone(),
+                        message: self.redact(message),
+                    },
+                })
+                .collect(),
         }
-        text
-    }
-
-    fn replace_literal(
-        &mut self,
-        text: &str,
-        literal: &str,
-        kind: &str,
-        replacement: &str,
-    ) -> String {
-        let pattern = format!("(?i){}", regex::escape(literal));
-        let Ok(regex) = Regex::new(&pattern) else {
-            return text.to_string();
-        };
-        let count = regex.find_iter(text).count();
-        if count != 0 {
-            *self.counts.entry(kind.into()).or_default() += count;
-        }
-        regex.replace_all(text, replacement).into_owned()
-    }
-
-    fn replace_regex(
-        &mut self,
-        text: &str,
-        pattern: &str,
-        kind: &str,
-        replacement: impl Fn(&regex::Captures<'_>) -> String,
-    ) -> String {
-        let Ok(regex) = Regex::new(pattern) else {
-            return text.to_string();
-        };
-        let count = regex.find_iter(text).count();
-        if count != 0 {
-            *self.counts.entry(kind.into()).or_default() += count;
-        }
-        regex.replace_all(text, replacement).into_owned()
     }
 }
 
@@ -1185,5 +1363,181 @@ mod tests {
             Err(DiagnosticError::ApprovalMismatch)
         ));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn short_host_and_user_names_are_redacted_without_corrupting_schema() {
+        let mut fixture = input();
+        fixture.system.machine_name = Some("on".into());
+        fixture.user_names = vec!["q".into()];
+        fixture.sections = vec![DiagnosticSection {
+            section_id: "errors".into(),
+            title: "Recent errors".into(),
+            entries: vec![
+                DiagnosticEntry::Text {
+                    label: "note".into(),
+                    value: "operation on host for user q; about x64".into(),
+                },
+                DiagnosticEntry::Error {
+                    operation_id: Some("op-short".into()),
+                    code: "io-error".into(),
+                    message: "user q failed on ON\nsecond line token=secret123".into(),
+                },
+            ],
+        }];
+        let prepared = prepare_export(fixture).unwrap();
+        let value: Value = serde_json::from_slice(prepared.canonical_json()).unwrap();
+        assert_eq!(
+            value["schema_version"],
+            serde_json::json!(DIAGNOSTIC_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            value["system"]["machine_name"],
+            serde_json::json!("<machine-name>")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][0]["kind"],
+            serde_json::json!("text")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][1]["kind"],
+            serde_json::json!("error")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][1]["code"],
+            serde_json::json!("io-error")
+        );
+        let review = &prepared.review_text;
+        assert!(review.contains("operation <machine-name> host for user <user-name>; about x64"));
+        assert!(review.contains("user <user-name> failed <machine-name> <machine-name>"));
+        assert!(review.contains("second line"));
+        for secret in ["secret123", "host for user q", "failed on ON"] {
+            assert!(!review.contains(secret), "leaked {secret}");
+        }
+        assert_eq!(
+            prepared.export.redaction_counts.get("machine-name"),
+            Some(&4)
+        );
+        assert_eq!(prepared.export.redaction_counts.get("user-name"), Some(&2));
+    }
+
+    #[test]
+    fn schema_words_as_identifiers_do_not_redact_keys_or_enum_tags() {
+        let mut fixture = input();
+        fixture.system.machine_name = Some("kind".into());
+        fixture.user_names = vec![
+            "text".into(),
+            "value".into(),
+            "sections".into(),
+            "title".into(),
+            "schema_version".into(),
+        ];
+        fixture.sections = vec![DiagnosticSection {
+            section_id: "schema_version".into(),
+            title: "title value".into(),
+            entries: vec![
+                DiagnosticEntry::Text {
+                    label: "value".into(),
+                    value: "kind text sections schema_version".into(),
+                },
+                DiagnosticEntry::Error {
+                    operation_id: Some("op-2".into()),
+                    code: "value".into(),
+                    message: "title schema_version".into(),
+                },
+            ],
+        }];
+        let prepared = prepare_export(fixture).unwrap();
+        let value: Value = serde_json::from_slice(prepared.canonical_json()).unwrap();
+        assert_eq!(
+            value["schema_version"],
+            serde_json::json!(DIAGNOSTIC_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            value["sections"][0]["section_id"],
+            serde_json::json!("schema_version")
+        );
+        assert_eq!(
+            value["sections"][0]["title"],
+            serde_json::json!("<user-name> <user-name>")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][0]["kind"],
+            serde_json::json!("text")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][0]["label"],
+            serde_json::json!("value")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][0]["value"],
+            serde_json::json!("<machine-name> <user-name> <user-name> <user-name>")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][1]["kind"],
+            serde_json::json!("error")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][1]["code"],
+            serde_json::json!("value")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][1]["operation_id"],
+            serde_json::json!("op-2")
+        );
+        assert_eq!(
+            value["sections"][0]["entries"][1]["message"],
+            serde_json::json!("<user-name> <user-name>")
+        );
+        assert!(
+            prepared
+                .review_text
+                .ends_with(std::str::from_utf8(prepared.canonical_json()).unwrap())
+        );
+    }
+
+    #[test]
+    fn redaction_counts_are_recorded_once_per_match() {
+        let mut fixture = input();
+        fixture.system.machine_name = Some("ab".into());
+        fixture.user_names = vec!["al".into()];
+        fixture.sections = vec![DiagnosticSection {
+            section_id: "counts".into(),
+            title: "Counts".into(),
+            entries: vec![DiagnosticEntry::Error {
+                operation_id: None,
+                code: "io-error".into(),
+                message:
+                    "al@example.com and AL@EXAMPLE.COM on ab/AB user al and AL token=one token=two\nC:\\Users\\Al\\file.txt"
+                        .into(),
+            }],
+        }];
+        let prepared = prepare_export(fixture).unwrap();
+        assert!(serde_json::from_slice::<Value>(prepared.canonical_json()).is_ok());
+        assert_eq!(
+            prepared.export.redaction_counts.get("email-address"),
+            Some(&2)
+        );
+        assert_eq!(prepared.export.redaction_counts.get("credential"), Some(&2));
+        assert_eq!(
+            prepared.export.redaction_counts.get("machine-name"),
+            Some(&3)
+        );
+        assert_eq!(prepared.export.redaction_counts.get("user-name"), Some(&2));
+        assert!(
+            prepared
+                .review_text
+                .contains("user <user-name> and <user-name>")
+        );
+        for leaked in [
+            "al@example.com",
+            "AL@EXAMPLE.COM",
+            "token=one",
+            "token=two",
+            "file.txt",
+            "ab/AB",
+        ] {
+            assert!(!prepared.review_text.contains(leaked), "leaked {leaked}");
+        }
     }
 }

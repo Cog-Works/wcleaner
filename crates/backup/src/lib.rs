@@ -5,7 +5,7 @@ pub mod reviewed;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use walkdir::WalkDir;
@@ -1003,6 +1003,65 @@ fn file_copy_root(vault: &Path, backup_id: &str) -> std::path::PathBuf {
     vault.join("file-copies").join(backup_id)
 }
 
+// File-copy manifests historically store `stable_hex_digest` (FNV-1a) in
+// `sha256`; keep streaming that same digest so existing manifests stay valid.
+fn update_stable_digest(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= u64::from(*byte);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn stable_digest_hex(hash: u64) -> String {
+    format!("{hash:016x}")
+}
+
+fn stable_hash_file(path: &Path) -> Result<String, BackupError> {
+    let mut file = fs::File::open(path)?;
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        update_stable_digest(&mut hash, &buffer[..read]);
+    }
+    Ok(stable_digest_hex(hash))
+}
+
+fn copy_file_with_hash(source: &Path, destination: &Path) -> Result<(String, u64), BackupError> {
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        update_stable_digest(&mut hash, &buffer[..read]);
+        output.write_all(&buffer[..read])?;
+        total = total.saturating_add(read as u64);
+    }
+    output.sync_all()?;
+    Ok((stable_digest_hex(hash), total))
+}
+
+fn write_file_durable(path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 pub fn backup_file_copy(
     source: &Path,
     vault: &Path,
@@ -1022,19 +1081,10 @@ pub fn backup_file_copy(
     let item_key = operation_item_key(item_key_seed)?;
     let backup_id = stable_hex_digest(format!("copy:{operation_id}:{item_key}").as_bytes());
     let root = file_copy_root(vault, &backup_id);
-    let bytes = fs::read(source)?;
-    let sha256 = stable_hex_digest(&bytes);
-    let record = FileCopyBackup {
-        backup_id: backup_id.clone(),
-        source_path: source.display().to_string(),
-        file_name: file_name.clone(),
-        sha256,
-        bytes: bytes.len() as u64,
-        created_epoch_seconds: now_epoch_seconds,
-    };
     let manifest_path = root.join("copy-manifest.json");
+    // Verify an existing copy before touching the source payload again.
     if manifest_path.exists() {
-        return load_file_copy_backup(vault, &backup_id).map(|(existing, _)| existing);
+        return load_file_copy_manifest(vault, &backup_id);
     }
     if root.exists() {
         return Err(BackupError::InvalidVaultPath(format!(
@@ -1043,17 +1093,47 @@ pub fn backup_file_copy(
         )));
     }
     let staging = create_unique_staging_dir(vault, "copy-staging", &backup_id)?;
-    fs::write(staging.join(&file_name), &bytes)?;
-    fs::write(
-        staging.join("copy-manifest.json"),
-        serde_json::to_string_pretty(&record).map_err(|_| BackupError::InvalidManifest)?,
-    )?;
-    if let Some(parent) = root.parent() {
-        fs::create_dir_all(parent)?;
+    let (sha256, bytes) = match copy_file_with_hash(source, &staging.join(&file_name)) {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+    let record = FileCopyBackup {
+        backup_id: backup_id.clone(),
+        source_path: source.display().to_string(),
+        file_name: file_name.clone(),
+        sha256,
+        bytes,
+        created_epoch_seconds: now_epoch_seconds,
+    };
+    let manifest_json =
+        serde_json::to_string_pretty(&record).map_err(|_| BackupError::InvalidManifest)?;
+    if let Err(error) = write_file_durable(
+        &staging.join("copy-manifest.json"),
+        manifest_json.as_bytes(),
+    ) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
     }
-    fs::rename(&staging, &root)?;
-    let verified = fs::read(root.join(&file_name))?;
-    if stable_hex_digest(&verified) != record.sha256 {
+    if let Some(parent) = root.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error.into());
+    }
+    if let Err(error) = fs::rename(&staging, &root) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error.into());
+    }
+    // Independently verify the published payload by streaming it again.
+    let verified_path = root.join(&record.file_name);
+    let metadata = fs::symlink_metadata(&verified_path)?;
+    if !metadata.file_type().is_file()
+        || metadata.len() != record.bytes
+        || stable_hash_file(&verified_path)? != record.sha256
+    {
         return Err(BackupError::InvalidManifest);
     }
     Ok(record)
@@ -1067,10 +1147,7 @@ fn valid_file_copy_file_name(file_name: &str) -> bool {
             .any(|character| character.is_control() || matches!(character, '/' | '\\'))
 }
 
-fn load_file_copy_backup(
-    vault: &Path,
-    backup_id: &str,
-) -> Result<(FileCopyBackup, Vec<u8>), BackupError> {
+fn load_file_copy_manifest(vault: &Path, backup_id: &str) -> Result<FileCopyBackup, BackupError> {
     validate_backup_id(backup_id)?;
     let root = file_copy_root(vault, backup_id);
     let manifest_path = root.join("copy-manifest.json");
@@ -1082,7 +1159,23 @@ fn load_file_copy_backup(
     if record.backup_id != backup_id || !valid_file_copy_file_name(&record.file_name) {
         return Err(BackupError::InvalidManifest);
     }
-    let stored = fs::read(root.join(&record.file_name))?;
+    let stored_path = root.join(&record.file_name);
+    let metadata = fs::symlink_metadata(&stored_path)?;
+    if !metadata.file_type().is_file() || metadata.len() != record.bytes {
+        return Err(BackupError::InvalidManifest);
+    }
+    if stable_hash_file(&stored_path)? != record.sha256 {
+        return Err(BackupError::InvalidManifest);
+    }
+    Ok(record)
+}
+
+fn load_file_copy_backup(
+    vault: &Path,
+    backup_id: &str,
+) -> Result<(FileCopyBackup, Vec<u8>), BackupError> {
+    let record = load_file_copy_manifest(vault, backup_id)?;
+    let stored = fs::read(file_copy_root(vault, backup_id).join(&record.file_name))?;
     if stable_hex_digest(&stored) != record.sha256 || stored.len() as u64 != record.bytes {
         return Err(BackupError::InvalidManifest);
     }
@@ -1093,13 +1186,272 @@ pub fn read_file_copy_backup(vault: &Path, backup_id: &str) -> Result<Vec<u8>, B
     load_file_copy_backup(vault, backup_id).map(|(_, stored)| stored)
 }
 
+fn create_unique_restore_stage(
+    destination: &Path,
+) -> Result<(std::path::PathBuf, fs::File), BackupError> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("restore");
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(
+            ".{file_name}.wcleaner-restore-{}-{attempt}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "unable to allocate a unique restore staging file",
+    )
+    .into())
+}
+
+/// Restore a copy-only backup to its recorded source path. An absent
+/// destination is restored through a durable same-directory staged file and
+/// rename. Existing identical bytes are accepted without rewriting; existing
+/// different bytes or a non-regular destination are refused so newer data is
+/// never overwritten implicitly.
+#[cfg(windows)]
+fn replace_file_atomically(staged: &Path, destination: &Path) -> Result<(), BackupError> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let source: Vec<u16> = staged
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both pointers are valid null-terminated UTF-16 buffers for the
+    // duration of the call. MoveFileExW with REPLACE_EXISTING atomically swaps
+    // the staged file into place and leaves the original on failure.
+    let result = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error().into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(staged: &Path, destination: &Path) -> Result<(), BackupError> {
+    fs::rename(staged, destination)?;
+    Ok(())
+}
+
+/// Move a staged restore into a destination that did not exist at the check.
+/// Failing when the destination appeared concurrently prevents overwriting
+/// newer data, unlike a replacing rename.
+#[cfg(windows)]
+fn persist_new_file_atomically(staged: &Path, destination: &Path) -> Result<(), BackupError> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let source: Vec<u16> = staged
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: both pointers are valid null-terminated UTF-16 buffers for the
+    // duration of the call. Without REPLACE_EXISTING, MoveFileExW fails if the
+    // destination already exists, so a concurrently created file survives.
+    let result = unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if result == 0 {
+        Err(std::io::Error::last_os_error().into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn persist_new_file_atomically(staged: &Path, destination: &Path) -> Result<(), BackupError> {
+    fs::hard_link(staged, destination)?;
+    let _ = fs::remove_file(staged);
+    Ok(())
+}
+
+/// Outcome of an explicit copy-only restore. `safety_backup_id` is present
+/// when an existing differing file was copied into the vault before replacement.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RestoredFileCopy {
+    pub destination: PathBuf,
+    pub safety_backup_id: Option<String>,
+}
+
+/// Explicitly replace an existing differing copy-only restore target after
+/// first capturing its current bytes in the vault. The replacement is staged
+/// beside the destination and atomically swapped. Callers must separately
+/// confirm that any application using the file is stopped.
+pub fn restore_file_copy_backup_replacing(
+    vault: &Path,
+    backup_id: &str,
+    safety_operation_id: &str,
+    now_epoch_seconds: u64,
+) -> Result<RestoredFileCopy, BackupError> {
+    let record = load_file_copy_manifest(vault, backup_id)?;
+    let destination = PathBuf::from(&record.source_path);
+    let safety_backup_id = match fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+                return Err(BackupError::RestoreTargetUnavailable(
+                    "replacement destination is not a regular non-redirected file".into(),
+                ));
+            }
+            if metadata.len() == record.bytes && stable_hash_file(&destination)? == record.sha256 {
+                return Ok(RestoredFileCopy {
+                    destination,
+                    safety_backup_id: None,
+                });
+            }
+            let safety_seed = wcleaner_core::CleanupTarget::File {
+                path: destination.display().to_string(),
+            };
+            let safety = backup_file_copy(
+                &destination,
+                vault,
+                safety_operation_id,
+                &safety_seed,
+                now_epoch_seconds,
+            )?;
+            Some(safety.backup_id)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if safety_backup_id.is_none() {
+        return Ok(RestoredFileCopy {
+            destination: restore_file_copy_backup(vault, backup_id)?,
+            safety_backup_id: None,
+        });
+    }
+
+    let stored_path = file_copy_root(vault, backup_id).join(&record.file_name);
+    let (stage_path, mut stage_file) = create_unique_restore_stage(&destination)?;
+    let copied = (|| -> Result<(), BackupError> {
+        let mut input = fs::File::open(&stored_path)?;
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            update_stable_digest(&mut hash, &buffer[..read]);
+            stage_file.write_all(&buffer[..read])?;
+            total = total.saturating_add(read as u64);
+        }
+        if stable_digest_hex(hash) != record.sha256 || total != record.bytes {
+            return Err(BackupError::InvalidManifest);
+        }
+        stage_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = copied {
+        let _ = fs::remove_file(&stage_path);
+        return Err(error);
+    }
+    drop(stage_file);
+    if let Err(error) = replace_file_atomically(&stage_path, &destination) {
+        let _ = fs::remove_file(&stage_path);
+        return Err(error);
+    }
+    Ok(RestoredFileCopy {
+        destination,
+        safety_backup_id,
+    })
+}
+
 pub fn restore_file_copy_backup(
     vault: &Path,
     backup_id: &str,
 ) -> Result<std::path::PathBuf, BackupError> {
-    let (record, stored) = load_file_copy_backup(vault, backup_id)?;
+    let record = load_file_copy_manifest(vault, backup_id)?;
     let destination = std::path::PathBuf::from(&record.source_path);
-    fs::write(&destination, &stored)?;
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            if metadata.is_file() && !is_reparse_point(&metadata) && metadata.len() == record.bytes
+            {
+                match stable_hash_file(&destination) {
+                    Ok(hash) if hash == record.sha256 => return Ok(destination),
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Err(BackupError::RestoreTargetUnavailable(format!(
+                            "current destination cannot be compared safely: {error}"
+                        )));
+                    }
+                }
+            }
+            return Err(BackupError::RestoreTargetExists(vec![
+                destination.display().to_string(),
+            ]));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(BackupError::RestoreTargetUnavailable(format!(
+                "current destination state is unavailable: {error}"
+            )));
+        }
+    }
+    let stored_path = file_copy_root(vault, backup_id).join(&record.file_name);
+    let (stage_path, mut stage_file) = create_unique_restore_stage(&destination)?;
+    let copied = (|| -> Result<(), BackupError> {
+        let mut input = fs::File::open(&stored_path)?;
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            update_stable_digest(&mut hash, &buffer[..read]);
+            stage_file.write_all(&buffer[..read])?;
+            total = total.saturating_add(read as u64);
+        }
+        if stable_digest_hex(hash) != record.sha256 || total != record.bytes {
+            return Err(BackupError::InvalidManifest);
+        }
+        stage_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = copied {
+        let _ = fs::remove_file(&stage_path);
+        return Err(error);
+    }
+    drop(stage_file);
+    if let Err(error) = persist_new_file_atomically(&stage_path, &destination) {
+        let _ = fs::remove_file(&stage_path);
+        return Err(error);
+    }
     Ok(destination)
 }
 
@@ -1134,8 +1486,8 @@ pub fn list_file_copy_backups(
             continue;
         }
         let backup_id = entry.file_name().to_string_lossy().into_owned();
-        match load_file_copy_backup(vault, &backup_id) {
-            Ok((record, _)) => backups.push(record),
+        match load_file_copy_manifest(vault, &backup_id) {
+            Ok(record) => backups.push(record),
             Err(_) => corrupt.push(backup_id),
         }
     }
@@ -1173,8 +1525,10 @@ fn list_file_backups_impl(vault: &Path, verify: bool) -> Result<BackupCatalog, B
         }
         let backup_id = entry.file_name().to_string_lossy().into_owned();
         let loaded = if verify {
-            BackupManifest::load(vault, &backup_id)
-                .and_then(|manifest| verify_backup(vault, &backup_id).map(|_| manifest))
+            BackupManifest::load(vault, &backup_id).and_then(|manifest| {
+                verify_backup_entries(&backup_root(vault, &backup_id), &manifest.entries)?;
+                Ok(manifest)
+            })
         } else {
             BackupManifest::load(vault, &backup_id)
         };
@@ -1821,9 +2175,18 @@ mod tests {
             read_file_copy_backup(&vault, &record.backup_id).unwrap(),
             b"{\"addons\":[]}"
         );
+        // Existing newer bytes are never overwritten implicitly.
         std::fs::write(&source, b"corrupted").unwrap();
+        let error = restore_file_copy_backup(&vault, &record.backup_id).unwrap_err();
+        assert!(matches!(error, BackupError::RestoreTargetExists(_)));
+        assert_eq!(std::fs::read(&source).unwrap(), b"corrupted");
+        // Absent destination restores atomically.
+        std::fs::remove_file(&source).unwrap();
         let restored = restore_file_copy_backup(&vault, &record.backup_id).unwrap();
         assert_eq!(std::fs::read(&restored).unwrap(), b"{\"addons\":[]}");
+        // Identical existing bytes are accepted without rewriting.
+        let restored_again = restore_file_copy_backup(&vault, &record.backup_id).unwrap();
+        assert_eq!(restored_again, restored);
         // idempotent: second backup returns same id
         let again = backup_file_copy(&source, &vault, "op-1", &target, 200).unwrap();
         assert_eq!(again.backup_id, record.backup_id);
@@ -1834,6 +2197,58 @@ mod tests {
             .join(&record.file_name);
         std::fs::write(&stored, b"tampered").unwrap();
         assert!(restore_file_copy_backup(&vault, &record.backup_id).is_err());
+    }
+
+    #[test]
+    fn file_copy_backup_streams_large_payloads_and_restores_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("vault");
+        let source = temp.path().join("large.bin");
+        let payload = (0..(2 * 1024 * 1024))
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        std::fs::write(&source, &payload).unwrap();
+        let target = wcleaner_core::CleanupTarget::File {
+            path: source.display().to_string(),
+        };
+        let record = backup_file_copy(&source, &vault, "op-large", &target, 100).unwrap();
+        assert_eq!(record.bytes, payload.len() as u64);
+        assert_eq!(
+            read_file_copy_backup(&vault, &record.backup_id).unwrap(),
+            payload
+        );
+        let (listed, corrupt) = list_file_copy_backups(&vault).unwrap();
+        assert_eq!(listed, vec![record.clone()]);
+        assert!(corrupt.is_empty());
+
+        // Conflict keeps existing bytes and leaves no staged file behind.
+        std::fs::write(&source, b"newer-data").unwrap();
+        assert!(matches!(
+            restore_file_copy_backup(&vault, &record.backup_id),
+            Err(BackupError::RestoreTargetExists(_))
+        ));
+        assert_eq!(std::fs::read(&source).unwrap(), b"newer-data");
+        let staged_leftovers = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".wcleaner-restore-")
+            })
+            .count();
+        assert_eq!(staged_leftovers, 0);
+
+        // Tampered stored payload is reported as corrupt during listing.
+        let stored = vault
+            .join("file-copies")
+            .join(&record.backup_id)
+            .join(&record.file_name);
+        std::fs::write(&stored, b"tampered").unwrap();
+        let (listed, corrupt) = list_file_copy_backups(&vault).unwrap();
+        assert!(listed.is_empty());
+        assert_eq!(corrupt, vec![record.backup_id.clone()]);
     }
 
     use super::*;

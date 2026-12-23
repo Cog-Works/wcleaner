@@ -131,6 +131,9 @@ impl JunkInventory {
 struct DesktopData {
     revision: u64,
 
+    /// Changes only when the primary inventory rows or their metadata change.
+    inventory_revision: u64,
+
     entries: Rc<Vec<InstallEntry>>,
 
     entries_metadata: Rc<BTreeMap<String, wcleaner_core::inventory_view::InventoryEntryMetadata>>,
@@ -163,6 +166,8 @@ struct DesktopData {
 
     operation_history: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
 
+    operation_history_error: Option<String>,
+
     trace_logs: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
 
     trace_logs_error: Option<String>,
@@ -178,6 +183,8 @@ impl DesktopData {
     fn empty() -> Self {
         Self {
             revision: 0,
+
+            inventory_revision: 0,
 
             entries: Rc::new(Vec::new()),
 
@@ -211,6 +218,8 @@ impl DesktopData {
 
             operation_history: Rc::new(Vec::new()),
 
+            operation_history_error: None,
+
             trace_logs: Rc::new(Vec::new()),
 
             trace_logs_error: None,
@@ -219,13 +228,16 @@ impl DesktopData {
 }
 
 #[derive(Default)]
-struct DesktopDataLoad {
+struct DesktopPrimaryLoad {
     entries: Vec<InstallEntry>,
 
     entries_metadata: BTreeMap<String, wcleaner_core::inventory_view::InventoryEntryMetadata>,
 
     inventory_error: Option<String>,
+}
 
+#[derive(Default)]
+struct DesktopSecondaryLoad {
     tools: Vec<wcleaner_windows::WindowsToolStatus>,
 
     tools_error: Option<String>,
@@ -248,6 +260,8 @@ struct DesktopDataLoad {
 
     operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
 
+    operation_history_error: Option<String>,
+
     trace_logs: Vec<wcleaner_trace_library::TraceLogSummary>,
 
     trace_logs_error: Option<String>,
@@ -255,9 +269,13 @@ struct DesktopDataLoad {
     privacy_rows: Vec<BrowserPrivacyRow>,
 }
 
-enum DesktopLoadOutcome {
-    Loaded(Box<DesktopDataLoad>),
+enum DesktopPrimaryOutcome {
+    Loaded(Box<DesktopPrimaryLoad>),
+    Cancelled,
+}
 
+enum DesktopSecondaryOutcome {
+    Loaded(Box<DesktopSecondaryLoad>),
     Cancelled,
 }
 
@@ -345,14 +363,14 @@ fn inventory_entries_metadata(
         if cancel.load(Ordering::Acquire) {
             return None;
         }
-        let details = wcleaner_windows::program_details_metadata(entry);
+        let details = wcleaner_windows::program_inventory_metadata(entry);
         metadata.insert(
             entry.stable_id.clone(),
             wcleaner_core::inventory_view::InventoryEntryMetadata {
                 display_icon: details.display_icon,
                 install_date: details.install_date,
-                website: details.url_info_about,
-                update_link: details.url_update_info,
+                website: details.website,
+                update_link: details.update_link,
                 help_link: details.help_link,
             },
         );
@@ -360,47 +378,61 @@ fn inventory_entries_metadata(
     Some(metadata)
 }
 
-fn load_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
+fn load_primary_desktop_data(cancel: Arc<AtomicBool>) -> DesktopPrimaryOutcome {
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopPrimaryOutcome::Cancelled;
     }
 
     // Fixture programs must not trigger secondary discovery (browser profiles,
     // startup items, junk, Store apps, window titles or operation history).
     fixture::inventory(
         fixture::current(),
-        || load_live_desktop_data(cancel),
-        |rows| DesktopLoadOutcome::Loaded(Box::new(fixture_inventory(rows))),
+        || load_live_primary(&cancel),
+        |rows| DesktopPrimaryOutcome::Loaded(Box::new(fixture_inventory(rows))),
     )
-    .unwrap_or(DesktopLoadOutcome::Cancelled)
+    .unwrap_or(DesktopPrimaryOutcome::Cancelled)
 }
 
-fn load_live_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
+fn load_live_primary(cancel: &AtomicBool) -> DesktopPrimaryOutcome {
     let (entries, inventory_error) = inventory_entries();
-    let Some(entries_metadata) = inventory_entries_metadata(&entries, &cancel) else {
-        return DesktopLoadOutcome::Cancelled;
+    let Some(entries_metadata) = inventory_entries_metadata(&entries, cancel) else {
+        return DesktopPrimaryOutcome::Cancelled;
     };
-
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopPrimaryOutcome::Cancelled;
+    }
+    DesktopPrimaryOutcome::Loaded(Box::new(DesktopPrimaryLoad {
+        entries,
+        entries_metadata,
+        inventory_error,
+    }))
+}
+
+fn load_live_secondary(
+    cancel: Arc<AtomicBool>,
+    entries: Vec<InstallEntry>,
+) -> DesktopSecondaryOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let hunter_windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
+    drop(entries);
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let (tools, tools_error) = wcleaner_windows::windows_tools_status_or_builtin();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let autoruns = wcleaner_windows::enumerate_startup_entries();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let (services, scheduled_tasks) = if std::env::args().any(|arg| arg == "--smoke-test") {
@@ -410,148 +442,141 @@ fn load_live_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome {
     };
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let browser_inventory = wcleaner_windows::browser_inventory_for_current_user();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let backup_rows = load_backup_rows();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let junk_inventory = load_junk_inventory(cancel.clone());
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let windows_apps = wcleaner_windows::discover_store_apps().unwrap_or_default();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
-    let operation_history = load_operation_history();
+    let (operation_history, operation_history_error) = load_operation_history();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let (trace_logs, trace_logs_error) = load_trace_log_summaries();
 
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
 
     let privacy_rows = load_browser_privacy_rows(cancel.clone());
     if cancel.load(Ordering::Acquire) {
-        return DesktopLoadOutcome::Cancelled;
+        return DesktopSecondaryOutcome::Cancelled;
     }
-    DesktopLoadOutcome::Loaded(Box::new(DesktopDataLoad {
+    DesktopSecondaryOutcome::Loaded(Box::new(DesktopSecondaryLoad {
         tools,
-
         tools_error,
-
         autoruns,
-
         services,
-
         scheduled_tasks,
-
         browser_inventory,
-
         backup_rows,
-
         junk_inventory,
-
-        windows_apps,
-
-        operation_history,
-
-        trace_logs,
-
-        trace_logs_error,
-
         hunter_windows,
-
-        entries,
-
-        entries_metadata,
-
-        inventory_error,
-
+        windows_apps,
+        operation_history,
+        operation_history_error,
+        trace_logs,
+        trace_logs_error,
         privacy_rows,
     }))
 }
 
 impl DesktopData {
-    fn loaded(
-        loaded: Box<DesktopDataLoad>,
-        revision: u64,
-        previous_entries: &[InstallEntry],
-        previous_entries_metadata: &BTreeMap<
-            String,
-            wcleaner_core::inventory_view::InventoryEntryMetadata,
-        >,
-    ) -> Self {
+    fn apply_primary(current: &Self, loaded: DesktopPrimaryLoad, revision: u64) -> Self {
         // A discovery failure is not an empty inventory. Keep the last good
         // program rows and metadata untouched while other modules still refresh.
         let (entries, entries_metadata, inventory_merge) = if loaded.inventory_error.is_some() {
             (
-                previous_entries.to_vec(),
-                previous_entries_metadata.clone(),
+                Rc::clone(&current.entries),
+                Rc::clone(&current.entries_metadata),
                 wcleaner_core::inventory_view::InventoryMergeSummary::default(),
             )
         } else {
             let merge = wcleaner_core::inventory_view::merge_inventory_entries(
-                previous_entries,
+                &current.entries,
                 loaded.entries,
             );
-            (merge.entries, loaded.entries_metadata, merge.summary)
+            (
+                Rc::new(merge.entries),
+                Rc::new(loaded.entries_metadata),
+                merge.summary,
+            )
+        };
+        let inventory_revision = if loaded.inventory_error.is_none() {
+            current.inventory_revision.wrapping_add(1)
+        } else {
+            current.inventory_revision
         };
         Self {
             revision,
-
-            entries: Rc::new(entries),
-
-            entries_metadata: Rc::new(entries_metadata),
-
+            inventory_revision,
+            entries,
+            entries_metadata,
             inventory_error: loaded.inventory_error,
-
             inventory_merge,
+            tools: Rc::clone(&current.tools),
+            tools_error: current.tools_error.clone(),
+            autoruns: Rc::clone(&current.autoruns),
+            services: Rc::clone(&current.services),
+            scheduled_tasks: Rc::clone(&current.scheduled_tasks),
+            browser_inventory: Rc::clone(&current.browser_inventory),
+            backup_rows: Rc::clone(&current.backup_rows),
+            junk_inventory: Rc::clone(&current.junk_inventory),
+            hunter_windows: Rc::clone(&current.hunter_windows),
+            windows_apps: Rc::clone(&current.windows_apps),
+            privacy_rows: Rc::clone(&current.privacy_rows),
+            operation_history: Rc::clone(&current.operation_history),
+            operation_history_error: current.operation_history_error.clone(),
+            trace_logs: Rc::clone(&current.trace_logs),
+            trace_logs_error: current.trace_logs_error.clone(),
+        }
+    }
 
+    fn apply_secondary(current: &Self, loaded: DesktopSecondaryLoad, revision: u64) -> Self {
+        Self {
+            revision,
+            inventory_revision: current.inventory_revision,
+            entries: Rc::clone(&current.entries),
+            entries_metadata: Rc::clone(&current.entries_metadata),
+            inventory_error: current.inventory_error.clone(),
+            inventory_merge: current.inventory_merge,
             tools: Rc::new(loaded.tools),
-
             tools_error: loaded.tools_error,
-
             autoruns: Rc::new(loaded.autoruns),
-
             services: Rc::new(loaded.services),
-
             scheduled_tasks: Rc::new(loaded.scheduled_tasks),
-
             browser_inventory: Rc::new(loaded.browser_inventory),
-
             backup_rows: Rc::new(loaded.backup_rows),
-
             junk_inventory: Rc::new(loaded.junk_inventory),
-
             hunter_windows: Rc::new(loaded.hunter_windows),
-
             windows_apps: Rc::new(loaded.windows_apps),
-
             privacy_rows: Rc::new(loaded.privacy_rows),
-
             operation_history: Rc::new(loaded.operation_history),
-
+            operation_history_error: loaded.operation_history_error,
             trace_logs: Rc::new(loaded.trace_logs),
-
             trace_logs_error: loaded.trace_logs_error,
         }
     }
@@ -632,7 +657,7 @@ fn start_desktop_inventory_load_with_operation_status(
 
     let worker_cancel = cancel.clone();
 
-    match pool.spawn(move || load_desktop_data(worker_cancel)) {
+    match pool.spawn(move || load_primary_desktop_data(worker_cancel)) {
         Ok(job) => {
             let data_result = desktop_data;
 
@@ -646,11 +671,12 @@ fn start_desktop_inventory_load_with_operation_status(
 
             let view_state_result = inventory_view.clone();
 
+            let completion_pool: BackgroundPool = pool.clone();
+
+            let completion_tasks: TaskSpawner = tasks.clone();
+
             tasks.spawn(async move {
                 let outcome = job.await;
-                let combine_status = |refresh_status: String| {
-                    combine_operation_refresh_status(operation_status.as_deref(), refresh_status)
-                };
 
                 let is_current = completion_state
                     .borrow()
@@ -661,22 +687,19 @@ fn start_desktop_inventory_load_with_operation_status(
                     return;
                 }
 
-                completion_state.borrow_mut().take();
-
-                running_result.set(false);
-
                 if completion_cancel.load(Ordering::Acquire) {
+                    completion_state.borrow_mut().take();
+                    running_result.set(false);
                     let language = fixture::live(wcleaner_core::settings::load_settings).language;
-                    status_result.set(combine_status(wcleaner_core::resources::tr(
-                        &language,
-                        "status.inventory-cancelled",
-                    )));
-
+                    status_result.set(combine_operation_refresh_status(
+                        operation_status.as_deref(),
+                        wcleaner_core::resources::tr(&language, "status.inventory-cancelled"),
+                    ));
                     return;
                 }
 
                 match outcome {
-                    Ok(DesktopLoadOutcome::Loaded(loaded)) => {
+                    Ok(DesktopPrimaryOutcome::Loaded(loaded)) => {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
@@ -689,65 +712,169 @@ fn start_desktop_inventory_load_with_operation_status(
                             if changed && fixture::current().is_none() {
                                 view_save_error = view_state_result
                                     .with_untracked(|state| {
-                                        wcleaner_core::inventory_view::save_inventory_view_state(
-                                            state,
-                                        )
+                                        programs::queue_inventory_view_state_save(state.clone())
                                     })
                                     .err();
                             }
                         }
-                        let (previous_entries, previous_entries_metadata, was_initial, revision) =
-                            data_result.with_untracked(|data| {
-                                (
-                                    data.entries.clone(),
-                                    data.entries_metadata.clone(),
-                                    data.revision == 0,
-                                    data.revision + 1,
-                                )
-                            });
+                        let (was_initial, revision) = data_result.with_untracked(|data| {
+                            (data.revision == 0, data.revision + 1)
+                        });
                         let discovery_error = loaded.inventory_error.clone();
-                        data_result.set(DesktopData::loaded(
-                            loaded,
-                            revision,
-                            &previous_entries,
-                            &previous_entries_metadata,
-                        ));
+                        let next = data_result.with_untracked(|current| {
+                            DesktopData::apply_primary(current, *loaded, revision)
+                        });
+                        let secondary_entries = (fixture::current().is_none())
+                            .then(|| (*next.entries).clone());
+                        data_result.set(next);
 
                         if let Some(error) = discovery_error {
-                            status_result.set(combine_status(format!(
-                                "Inventory discovery failed: {error}; no program rows were changed"
-                            )));
+                            status_result.set(combine_operation_refresh_status(
+                                operation_status.as_deref(),
+                                format!(
+                                    "Inventory discovery failed: {error}; no program rows were changed"
+                                ),
+                            ));
                         } else if let Some(error) = view_save_error {
-                            status_result.set(combine_status(format!(
-                                "Inventory loaded, but new-install view state was not saved: {error}"
-                            )));
+                            status_result.set(combine_operation_refresh_status(
+                                operation_status.as_deref(),
+                                format!(
+                                    "Inventory loaded, but new-install view state was not saved: {error}"
+                                ),
+                            ));
                         } else if was_initial {
-                            status_result.set(combine_status(String::new()));
+                            status_result.set(combine_operation_refresh_status(
+                                operation_status.as_deref(),
+                                String::new(),
+                            ));
                         } else {
-                            let summary =
-                                data_result.with_untracked(|data| data.inventory_merge);
-                            status_result.set(combine_status(format!(
-                                "Inventory refreshed incrementally: +{} added, ~{} changed, -{} removed, {} unchanged",
-                                summary.added, summary.changed, summary.removed, summary.unchanged
-                            )));
+                            let summary = data_result.with_untracked(|data| data.inventory_merge);
+                            status_result.set(combine_operation_refresh_status(
+                                operation_status.as_deref(),
+                                format!(
+                                    "Inventory refreshed incrementally: +{} added, ~{} changed, -{} removed, {} unchanged",
+                                    summary.added, summary.changed, summary.removed, summary.unchanged
+                                ),
+                            ));
+                        }
+
+                        let Some(secondary_entries) = secondary_entries else {
+                            completion_state.borrow_mut().take();
+                            running_result.set(false);
+                            return;
+                        };
+                        let worker_cancel = completion_cancel.clone();
+                        match completion_pool
+                            .spawn(move || load_live_secondary(worker_cancel, secondary_entries))
+                        {
+                            Ok(secondary_job) => {
+                                completion_tasks.spawn(async move {
+                                    let outcome = secondary_job.await;
+                                    let is_current = completion_state
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|active| {
+                                            Arc::ptr_eq(active, &completion_cancel)
+                                        });
+                                    if !is_current {
+                                        return;
+                                    }
+                                    completion_state.borrow_mut().take();
+                                    running_result.set(false);
+                                    if completion_cancel.load(Ordering::Acquire) {
+                                        let language =
+                                            fixture::live(wcleaner_core::settings::load_settings)
+                                                .language;
+                                        status_result.set(combine_operation_refresh_status(
+                                            operation_status.as_deref(),
+                                            wcleaner_core::resources::tr(
+                                                &language,
+                                                "status.inventory-cancelled",
+                                            ),
+                                        ));
+                                        return;
+                                    }
+                                    match outcome {
+                                        Ok(DesktopSecondaryOutcome::Loaded(loaded)) => {
+                                            let revision = data_result
+                                                .with_untracked(|data| data.revision + 1);
+                                            let next = data_result.with_untracked(|current| {
+                                                DesktopData::apply_secondary(
+                                                    current, *loaded, revision,
+                                                )
+                                            });
+                                            data_result.set(next);
+                                        }
+                                        Ok(DesktopSecondaryOutcome::Cancelled) => {
+                                            let language =
+                                                fixture::live(wcleaner_core::settings::load_settings)
+                                                    .language;
+                                            status_result.set(combine_operation_refresh_status(
+                                                operation_status.as_deref(),
+                                                wcleaner_core::resources::tr(
+                                                    &language,
+                                                    "status.inventory-cancelled",
+                                                ),
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            let language =
+                                                fixture::live(wcleaner_core::settings::load_settings)
+                                                    .language;
+                                            status_result.set(combine_operation_refresh_status(
+                                                operation_status.as_deref(),
+                                                wcleaner_core::resources::trf(
+                                                    &language,
+                                                    "status.inventory-failed",
+                                                    &[&error.to_string()],
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                            Err(error) => {
+                                completion_state.borrow_mut().take();
+                                running_result.set(false);
+                                let language =
+                                    fixture::live(wcleaner_core::settings::load_settings).language;
+                                status_result.set(combine_operation_refresh_status(
+                                    operation_status.as_deref(),
+                                    wcleaner_core::resources::trf(
+                                        &language,
+                                        "status.inventory-queue-error",
+                                        &[&error.to_string()],
+                                    ),
+                                ));
+                            }
                         }
                     }
 
-                    Ok(DesktopLoadOutcome::Cancelled) => {
+                    Ok(DesktopPrimaryOutcome::Cancelled) => {
+                        completion_state.borrow_mut().take();
+                        running_result.set(false);
                         let language = fixture::live(wcleaner_core::settings::load_settings).language;
-                        status_result.set(combine_status(wcleaner_core::resources::tr(
-                            &language,
-                            "status.inventory-cancelled",
-                        )));
+                        status_result.set(combine_operation_refresh_status(
+                            operation_status.as_deref(),
+                            wcleaner_core::resources::tr(
+                                &language,
+                                "status.inventory-cancelled",
+                            ),
+                        ));
                     }
 
                     Err(error) => {
+                        completion_state.borrow_mut().take();
+                        running_result.set(false);
                         let language = fixture::live(wcleaner_core::settings::load_settings).language;
-                        status_result.set(combine_status(wcleaner_core::resources::trf(
-                            &language,
-                            "status.inventory-failed",
-                            &[&error.to_string()],
-                        )));
+                        status_result.set(combine_operation_refresh_status(
+                            operation_status.as_deref(),
+                            wcleaner_core::resources::trf(
+                                &language,
+                                "status.inventory-failed",
+                                &[&error.to_string()],
+                            ),
+                        ));
                     }
                 }
             });
@@ -858,7 +985,7 @@ impl TraceExportKind {
     }
 }
 
-fn desktop_history_database() -> std::path::PathBuf {
+pub(crate) fn desktop_history_database() -> std::path::PathBuf {
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         std::path::PathBuf::from(base)
             .join("WCleaner")
@@ -1272,25 +1399,19 @@ pub(crate) fn forced_scan_targets(
     wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report)
 }
 
-/// Read-only progress of the newest picker forced-removal operation:
-/// completed-or-failed items versus total, straight from the journal.
-/// Progress of one exact operation: completed, failed, or interrupted
-/// terminal rows versus total — keyed by the operation id the executing
-/// thread published, never by recency guessing.
-pub(crate) fn forced_removal_progress(operation_id: &str) -> Option<(usize, usize)> {
-    let store = wcleaner_storage::ReadOnlyStore::open_existing(desktop_history_database()).ok()?;
-    let history = store.operation_history(8).ok()?;
-    let record = history
-        .iter()
-        .find(|record| record.operation_id == operation_id)?;
-    let done = record
-        .items
-        .iter()
-        .filter(|item| {
-            item.state == "completed" || item.state == "failed" || item.state == "interrupted"
-        })
-        .count();
-    Some((done, record.items.len()))
+/// Open one read-only history snapshot for a background poll task.
+pub(crate) fn open_history_read_only() -> Result<wcleaner_storage::ReadOnlyStore, String> {
+    wcleaner_storage::ReadOnlyStore::open_existing(desktop_history_database())
+        .map_err(|error| error.to_string())
+}
+
+/// Progress of one exact operation: terminal rows versus total, keyed by the
+/// operation id the executing thread published. Never inferred from recency.
+pub(crate) fn forced_removal_progress_with_store(
+    store: &wcleaner_storage::ReadOnlyStore,
+    operation_id: &str,
+) -> Option<(usize, usize)> {
+    store.operation_progress(operation_id).ok().flatten()
 }
 
 /// Confirmed execution of a previously reviewed forced-removal target set:
@@ -3277,6 +3398,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inventory_view_state = cx.ui.signal(programs::initial_state(fixture::live(
                 wcleaner_core::inventory_view::load_inventory_view_state,
             )));
+            if fixture::current().is_none() {
+                let save_status = inventory_status.clone();
+                cx.tasks.spawn(async move {
+                    loop {
+                        zgx::timer::sleep(Duration::from_millis(500)).await;
+                        if let Some(error) = programs::take_inventory_view_state_save_error() {
+                            save_status
+                                .set(format!("Inventory view preference was not saved: {error}"));
+                        }
+                    }
+                });
+            }
             let focused_program = cx.ui.signal(None::<String>);
             let inspector_scroll = cx.ui.signal(0.0_f32);
             let search_handle = precision::ViewRef::default();
@@ -3356,7 +3489,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shortcut_handles.replace((pool.clone(), cx.tasks.clone()));
                     let pool_retained = pool.clone();
 
-                    cx.on_closed(move || drop(pool_retained));
+                    cx.on_closed(move || {
+                        programs::flush_inventory_view_state_save();
+                        drop(pool_retained);
+                    });
 
                     start_desktop_inventory_load(
                         &pool,
@@ -3893,7 +4029,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 tuple_update_config_status.get(),
                                             ),
                                         ),
-                                        inventory_view_for_key.get(),
+                                        inventory_view_for_key.with(programs::view_state_key),
                                         (theme_key.get(), pattern_key.get(), accent_key.get()),
                                         (
                                             content_trace_ui_key.detail_revision.get(),
@@ -3940,6 +4076,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             programs::inventory_list_filtered(
                                                 data.entries.clone(),
                                                 data.entries_metadata.clone(),
+                                                data.inventory_revision,
                                                 data.inventory_error.clone(),
                                                 data.inventory_merge,
                                                 &search,
@@ -3978,6 +4115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                         DesktopModule::OperationHistory => operation_history_list(
                                             data.operation_history.clone(),
+                                            data.operation_history_error.clone(),
                                             &search,
                                             &language,
                                             history_offset.clone(),
@@ -4325,8 +4463,8 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
     }
 }
 
-fn fixture_inventory(rows: usize) -> DesktopDataLoad {
-    DesktopDataLoad {
+fn fixture_inventory(rows: usize) -> DesktopPrimaryLoad {
+    DesktopPrimaryLoad {
         entries: (0..rows)
             .map(|index| InstallEntry {
                 stable_id: format!("fixture-{index}"),
@@ -4362,24 +4500,26 @@ fn fixture_inventory(rows: usize) -> DesktopDataLoad {
                 hidden: false,
             })
             .collect(),
-        ..DesktopDataLoad::default()
+        ..DesktopPrimaryLoad::default()
     }
 }
 
 #[test]
 fn fixture_rows_have_no_live_module_data_or_uninstall_targets() {
-    let data = fixture_inventory(10_000);
+    let data = DesktopData::apply_primary(&DesktopData::empty(), fixture_inventory(10_000), 1);
     assert_eq!(data.entries.len(), 10_000);
     assert!(data.entries.iter().all(|entry| entry.registry_key.is_none()
         && entry.uninstall_command.is_none()
         && entry.quiet_uninstall_command.is_none()));
     assert!(data.entries_metadata.is_empty());
+    assert!(data.inventory_error.is_none());
     assert!(data.hunter_windows.is_empty());
     assert!(data.autoruns.is_empty());
     assert!(data.windows_apps.is_empty());
     assert!(data.privacy_rows.is_empty());
     assert!(data.junk_inventory.rows.is_empty());
     assert!(data.operation_history.is_empty());
+    assert!(data.operation_history_error.is_none());
 }
 
 fn inventory_entries() -> (Vec<InstallEntry>, Option<String>) {
@@ -4662,7 +4802,7 @@ fn match_catalog_entry(entry: &InstallEntry) -> String {
             );
         }
     };
-    let matcher = wcleaner_catalog_matching::CatalogMatcher::from_cached(&cached);
+    let matcher = wcleaner_catalog_matching::CatalogMatcher::from_owned(cached);
     let query = wcleaner_catalog_matching::InstalledProgramQuery {
         product_id: None,
         display_name: entry.display_name.clone(),
@@ -4875,22 +5015,34 @@ fn spawn_tool_launch(
     });
 }
 
-fn load_operation_history() -> Vec<wcleaner_storage::OperationHistoryRecord> {
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return Vec::new();
-    };
+fn load_operation_history_from_path(
+    path: &std::path::Path,
+) -> (
+    Vec<wcleaner_storage::OperationHistoryRecord>,
+    Option<String>,
+) {
+    if !path.is_file() {
+        return (Vec::new(), None);
+    }
+    match wcleaner_storage::ReadOnlyStore::open_existing(path)
+        .and_then(|store| store.operation_history(200))
+    {
+        Ok(history) => (history, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    }
+}
 
+fn load_operation_history() -> (
+    Vec<wcleaner_storage::OperationHistoryRecord>,
+    Option<String>,
+) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return (Vec::new(), Some("LOCALAPPDATA is unavailable".into()));
+    };
     let path = std::path::PathBuf::from(base)
         .join("WCleaner")
         .join("history.db");
-
-    if !path.exists() {
-        return Vec::new();
-    }
-
-    wcleaner_storage::ReadOnlyStore::open_existing(path)
-        .and_then(|store| store.operation_history(200))
-        .unwrap_or_default()
+    load_operation_history_from_path(&path)
 }
 
 /// Localize a journaled operation/item state when it is a known terminal or
@@ -4911,4 +5063,151 @@ fn localized_state(language: &str, state: &str) -> String {
         Some(key) => tr(language, key),
         None => state.to_string(),
     }
+}
+
+#[cfg(test)]
+fn temporary_history_database(label: &str) -> std::path::PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "wcleaner-desktop-{label}-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    path
+}
+
+#[cfg(test)]
+fn remove_temporary_history_database(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[test]
+fn operation_history_distinguishes_missing_from_corrupt_and_valid() {
+    let missing = temporary_history_database("history-missing");
+    let (history, error) = load_operation_history_from_path(&missing);
+    assert!(history.is_empty());
+    assert!(error.is_none());
+
+    let corrupt = temporary_history_database("history-corrupt");
+    std::fs::write(&corrupt, b"not a sqlite database").unwrap();
+    let (history, error) = load_operation_history_from_path(&corrupt);
+    assert!(history.is_empty());
+    assert!(
+        error.is_some(),
+        "a corrupt journal must not be presented as an empty history"
+    );
+    remove_temporary_history_database(&corrupt);
+
+    let valid = temporary_history_database("history-valid");
+    let store = wcleaner_storage::Store::open(&valid).unwrap();
+    drop(store);
+    let (history, error) = load_operation_history_from_path(&valid);
+    assert!(history.is_empty());
+    assert!(error.is_none());
+    remove_temporary_history_database(&valid);
+}
+
+#[test]
+fn forced_removal_progress_finds_older_operation_with_one_snapshot() {
+    let path = temporary_history_database("progress");
+    let mut store = wcleaner_storage::Store::open(&path).unwrap();
+    let plan = |id: &str, created: u64| wcleaner_core::OperationPlan {
+        id: id.to_owned(),
+        module: wcleaner_core::Module::ForcedRemoval,
+        account_scope: wcleaner_core::AccountScope::CurrentUser,
+        scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+        targets: vec![wcleaner_core::CleanupTarget::File {
+            path: r"C:\Program Files\Fixture\file.dll".into(),
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: created,
+    };
+    let older = plan("op-older", 1);
+    store
+        .record_operation(&older, wcleaner_storage::OperationState::Running, 1)
+        .unwrap();
+    store
+        .record_item_checkpoint(
+            "op-older",
+            &older.targets[0],
+            wcleaner_storage::OperationItemState::Completed,
+            &serde_json::json!({ "done": true }),
+            2,
+        )
+        .unwrap();
+    for index in 0..12u64 {
+        let newer = plan(&format!("op-newer-{index}"), 10 + index);
+        store
+            .record_operation(
+                &newer,
+                wcleaner_storage::OperationState::Completed,
+                10 + index,
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    let readonly = wcleaner_storage::ReadOnlyStore::open_existing(&path).unwrap();
+    for _ in 0..20 {
+        assert_eq!(
+            forced_removal_progress_with_store(&readonly, "op-older"),
+            Some((1, 1)),
+            "progress must use the exact operation id even when newer operations exist"
+        );
+    }
+    assert_eq!(
+        forced_removal_progress_with_store(&readonly, "op-missing"),
+        None
+    );
+    drop(readonly);
+    remove_temporary_history_database(&path);
+}
+
+#[test]
+fn secondary_publish_preserves_primary_inventory_revision_and_rows() {
+    let data = DesktopData::apply_primary(&DesktopData::empty(), fixture_inventory(2), 1);
+    assert_eq!(data.inventory_revision, 1);
+    let secondary = DesktopSecondaryLoad {
+        trace_logs_error: Some("trace catalog unavailable".into()),
+        operation_history_error: Some("history corrupt".into()),
+        ..Default::default()
+    };
+    let next = DesktopData::apply_secondary(&data, secondary, 2);
+    assert_eq!(next.revision, 2);
+    assert_eq!(next.inventory_revision, 1);
+    assert!(Rc::ptr_eq(&next.entries, &data.entries));
+    assert!(Rc::ptr_eq(&next.entries_metadata, &data.entries_metadata));
+    assert_eq!(
+        next.trace_logs_error.as_deref(),
+        Some("trace catalog unavailable")
+    );
+    assert_eq!(
+        next.operation_history_error.as_deref(),
+        Some("history corrupt")
+    );
+}
+
+#[test]
+fn failed_inventory_discovery_preserves_previous_rows_and_revision() {
+    let data = DesktopData::apply_primary(&DesktopData::empty(), fixture_inventory(2), 1);
+    let failed = DesktopPrimaryLoad {
+        entries: Vec::new(),
+        entries_metadata: BTreeMap::new(),
+        inventory_error: Some("registry view unavailable".into()),
+    };
+    let next = DesktopData::apply_primary(&data, failed, 2);
+    assert_eq!(next.inventory_revision, 1);
+    assert_eq!(next.revision, 2);
+    assert!(Rc::ptr_eq(&next.entries, &data.entries));
+    assert!(Rc::ptr_eq(&next.entries_metadata, &data.entries_metadata));
+    assert_eq!(next.entries.len(), 2);
+    assert_eq!(
+        next.inventory_error.as_deref(),
+        Some("registry view unavailable")
+    );
 }

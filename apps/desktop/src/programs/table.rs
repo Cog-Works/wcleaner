@@ -450,11 +450,11 @@ impl Programs {
         detail: Option<&InventoryRow>,
         state: &InventoryViewState,
         offset: Signal<f32>,
+        items: Rc<Vec<InventoryVisualRow>>,
     ) -> View {
         let mode = state.view_mode;
         let specs = layout(&state.visible_columns);
         let header = self.header(projection, state, &specs);
-        let items = visual_inventory_rows(projection, mode);
         let count = items.len();
         let h = match mode {
             InventoryViewMode::Details => 83.,

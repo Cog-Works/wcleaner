@@ -97,11 +97,17 @@ pub struct CatalogMatcher {
 
 impl CatalogMatcher {
     pub fn from_cached(cached: &CachedCatalog) -> Self {
+        Self::from_owned(cached.clone())
+    }
+
+    /// Consume one validated cache snapshot without cloning every catalog
+    /// record (including its embedded trace payload).
+    pub fn from_owned(cached: CachedCatalog) -> Self {
         Self {
-            records: cached.records.clone(),
-            revoked_records: cached.revoked_records.clone(),
+            records: cached.records,
+            revoked_records: cached.revoked_records,
             freshness: cached.freshness,
-            cache_issues: cached.issues.clone(),
+            cache_issues: cached.issues,
         }
     }
 
@@ -130,24 +136,21 @@ impl CatalogMatcher {
     }
 
     pub fn match_program(&self, query: &InstalledProgramQuery) -> CatalogMatchReport {
-        let active = ranked_candidates(query, &self.records);
-        let exact = active
+        let normalized = NormalizedQuery::new(query);
+        let active_scored = score_records(&normalized, &self.records);
+        let active_nearest = nearest_index(&active_scored);
+        let active_order = ranked_order(&active_scored);
+        let exact_order = active_order
             .iter()
-            .filter(|candidate| {
-                candidate.identity_exact
-                    && candidate.mismatches.is_empty()
-                    && candidate.missing_dimensions.is_empty()
-            })
-            .cloned()
+            .copied()
+            .filter(|index| is_exact_candidate(&active_scored[*index]))
             .collect::<Vec<_>>();
-        let exact_revoked = ranked_candidates(query, &self.revoked_records)
-            .into_iter()
-            .filter(|candidate| {
-                candidate.identity_exact
-                    && candidate.mismatches.is_empty()
-                    && candidate.missing_dimensions.is_empty()
-            })
-            .collect::<Vec<_>>();
+        let revoked_scored = score_records(&normalized, &self.revoked_records);
+        let revoked_order = ranked_order(&revoked_scored);
+        let exact_revoked_index = revoked_order
+            .iter()
+            .copied()
+            .find(|index| is_exact_candidate(&revoked_scored[*index]));
         let mut explanations = Vec::new();
         if self.freshness == CatalogFreshness::Stale {
             explanations.push(
@@ -158,48 +161,56 @@ impl CatalogMatcher {
             explanations.push(format!("catalog cache issue: {issue}"));
         }
 
-        let (outcome, mut recommendation) = if exact.len() == 1 {
+        let (outcome, mut recommendation) = if exact_order.len() == 1 {
             explanations.push(
                 "product identity, version, locale, and architecture all match exactly".into(),
             );
             (
                 CatalogMatchOutcome::Exact {
-                    candidate: exact[0].clone(),
+                    candidate: active_scored[exact_order[0]].to_candidate(),
                 },
                 MatchRecommendation::UseCatalogTrace,
             )
-        } else if exact.len() > 1 {
+        } else if exact_order.len() > 1 {
             explanations
                 .push("multiple catalog records satisfy every supplied exact dimension".into());
             (
-                CatalogMatchOutcome::Ambiguous { candidates: exact },
+                CatalogMatchOutcome::Ambiguous {
+                    candidates: exact_order
+                        .iter()
+                        .map(|index| active_scored[*index].to_candidate())
+                        .collect(),
+                },
                 MatchRecommendation::ReviewCatalogCandidates,
             )
-        } else if let Some(candidate) = exact_revoked.first() {
+        } else if let Some(index) = exact_revoked_index {
             explanations.push(
                 "an exact catalog record was revoked and must not be replayed, even when other active records are similar"
                     .into(),
             );
             (
                 CatalogMatchOutcome::Revoked {
-                    candidate: candidate.clone(),
+                    candidate: revoked_scored[index].to_candidate(),
                 },
                 MatchRecommendation::DoNotReplayRevokedRecord,
             )
-        } else if !active.is_empty() {
-            let unverified = active
+        } else if !active_order.is_empty() {
+            let unverified_order = active_order
                 .iter()
-                .filter(|candidate| candidate.mismatches.is_empty())
-                .cloned()
+                .copied()
+                .filter(|index| active_scored[*index].mismatches.is_empty())
                 .collect::<Vec<_>>();
-            if !unverified.is_empty() {
+            if !unverified_order.is_empty() {
                 explanations.push(
                     "identity is fuzzy/incomplete or at least one version, locale, or architecture dimension is unverified or ambiguous"
                         .into(),
                 );
                 (
                     CatalogMatchOutcome::Ambiguous {
-                        candidates: unverified,
+                        candidates: unverified_order
+                            .iter()
+                            .map(|index| active_scored[*index].to_candidate())
+                            .collect(),
                     },
                     MatchRecommendation::ReviewCatalogCandidates,
                 )
@@ -209,33 +220,35 @@ impl CatalogMatcher {
                         .into(),
                 );
                 (
-                    CatalogMatchOutcome::Mismatched { candidates: active },
+                    CatalogMatchOutcome::Mismatched {
+                        candidates: active_order
+                            .iter()
+                            .map(|index| active_scored[*index].to_candidate())
+                            .collect(),
+                    },
                     MatchRecommendation::ReviewMismatchedRecords,
                 )
             }
+        } else if let Some(index) = revoked_order.first().copied() {
+            explanations.push(
+                "the best matching catalog record was revoked and must not be replayed".into(),
+            );
+            (
+                CatalogMatchOutcome::Revoked {
+                    candidate: revoked_scored[index].to_candidate(),
+                },
+                MatchRecommendation::DoNotReplayRevokedRecord,
+            )
         } else {
-            let revoked = ranked_candidates(query, &self.revoked_records);
-            if let Some(candidate) = revoked.first() {
-                explanations.push(
-                    "the best matching catalog record was revoked and must not be replayed".into(),
-                );
-                (
-                    CatalogMatchOutcome::Revoked {
-                        candidate: candidate.clone(),
-                    },
-                    MatchRecommendation::DoNotReplayRevokedRecord,
-                )
-            } else {
-                let nearest = nearest_candidate(query, &self.records);
-                explanations.push(
-                    "no catalog record matches the installed product; use local tracing or forced-removal review instead"
-                        .into(),
-                );
-                (
-                    CatalogMatchOutcome::NoMatch { nearest },
-                    MatchRecommendation::FallbackToLocalTraceOrForcedReview,
-                )
-            }
+            let nearest = active_nearest.map(|index| active_scored[index].to_candidate());
+            explanations.push(
+                "no catalog record matches the installed product; use local tracing or forced-removal review instead"
+                    .into(),
+            );
+            (
+                CatalogMatchOutcome::NoMatch { nearest },
+                MatchRecommendation::FallbackToLocalTraceOrForcedReview,
+            )
         };
 
         if self.freshness == CatalogFreshness::Stale
@@ -485,52 +498,116 @@ fn score_local_log_candidate(
     })
 }
 
-fn ranked_candidates(
-    query: &InstalledProgramQuery,
-    records: &[CatalogRecord],
-) -> Vec<CatalogCandidate> {
-    let mut candidates = records
-        .iter()
-        .map(|record| score_candidate(query, record))
-        .filter(|candidate| candidate.score >= 60)
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| left.record.record_id.cmp(&right.record.record_id))
-    });
-    candidates
+struct NormalizedQuery<'a> {
+    query: &'a InstalledProgramQuery,
+    display_name: String,
+    product_id: Option<&'a str>,
+    version: Option<&'a str>,
+    locale: Option<&'a str>,
 }
 
-fn nearest_candidate(
-    query: &InstalledProgramQuery,
-    records: &[CatalogRecord],
-) -> Option<CatalogCandidate> {
+impl<'a> NormalizedQuery<'a> {
+    fn new(query: &'a InstalledProgramQuery) -> Self {
+        Self {
+            query,
+            display_name: normalize_text(&query.display_name),
+            product_id: query
+                .product_id
+                .as_deref()
+                .filter(|value| !value.trim().is_empty()),
+            version: query
+                .version
+                .as_deref()
+                .filter(|value| !value.trim().is_empty()),
+            locale: query
+                .locale
+                .as_deref()
+                .filter(|value| !value.trim().is_empty()),
+        }
+    }
+}
+
+struct ScoredCandidate<'a> {
+    record: &'a CatalogRecord,
+    score: u32,
+    identity_exact: bool,
+    mismatches: Vec<MatchMismatch>,
+    missing_dimensions: Vec<MatchDimension>,
+}
+
+impl ScoredCandidate<'_> {
+    fn to_candidate(&self) -> CatalogCandidate {
+        CatalogCandidate {
+            record: self.record.clone(),
+            score: self.score,
+            identity_exact: self.identity_exact,
+            mismatches: self.mismatches.clone(),
+            missing_dimensions: self.missing_dimensions.clone(),
+        }
+    }
+}
+
+fn score_records<'a>(
+    query: &NormalizedQuery<'_>,
+    records: &'a [CatalogRecord],
+) -> Vec<ScoredCandidate<'a>> {
     records
         .iter()
         .map(|record| score_candidate(query, record))
-        .filter(|candidate| candidate.score > 0)
-        .max_by(|left, right| {
+        .collect()
+}
+
+fn is_exact_candidate(candidate: &ScoredCandidate<'_>) -> bool {
+    candidate.identity_exact
+        && candidate.mismatches.is_empty()
+        && candidate.missing_dimensions.is_empty()
+}
+
+fn ranked_order(scored: &[ScoredCandidate<'_>]) -> Vec<usize> {
+    let mut order = scored
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.score >= 60)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    order.sort_by(|left, right| {
+        let (left, right) = (*left, *right);
+        scored[right].score.cmp(&scored[left].score).then_with(|| {
+            scored[left]
+                .record
+                .record_id
+                .cmp(&scored[right].record.record_id)
+        })
+    });
+    order
+}
+
+fn nearest_index(scored: &[ScoredCandidate<'_>]) -> Option<usize> {
+    scored
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.score > 0)
+        .max_by(|(_, left), (_, right)| {
             left.score
                 .cmp(&right.score)
                 .then_with(|| right.record.record_id.cmp(&left.record.record_id))
         })
+        .map(|(index, _)| index)
 }
 
-fn score_candidate(query: &InstalledProgramQuery, record: &CatalogRecord) -> CatalogCandidate {
+fn score_candidate<'a>(
+    normalized: &NormalizedQuery<'_>,
+    record: &'a CatalogRecord,
+) -> ScoredCandidate<'a> {
+    let query = normalized.query;
     let mut score = 0;
     let mut mismatches = Vec::new();
     let mut missing_dimensions = Vec::new();
-    let query_name = normalize_text(&query.display_name);
+    let query_name = &normalized.display_name;
     let record_name = normalize_text(&record.display_name);
-    let display_exact = !query_name.is_empty() && query_name == record_name;
+    let display_exact = !query_name.is_empty() && query_name == &record_name;
 
-    if let Some(product_id) = query
-        .product_id
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
+    if let Some(product_id) = normalized.product_id {
         if product_id.eq_ignore_ascii_case(&record.product_id) {
             score += 100;
         } else {
@@ -545,11 +622,11 @@ fn score_candidate(query: &InstalledProgramQuery, record: &CatalogRecord) -> Cat
     } else {
         let containment = query_name.len() >= 4
             && record_name.len() >= 4
-            && (query_name.contains(&record_name) || record_name.contains(&query_name));
+            && (query_name.contains(&record_name) || record_name.contains(query_name));
         if containment {
             score += 60;
         } else {
-            score += token_overlap_score(&query_name, &record_name);
+            score += token_overlap_score(query_name, &record_name);
         }
         if query
             .product_id
@@ -563,11 +640,7 @@ fn score_candidate(query: &InstalledProgramQuery, record: &CatalogRecord) -> Cat
         }
     }
 
-    match query
-        .version
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
+    match normalized.version {
         Some(version) if version.eq_ignore_ascii_case(&record.version) => score += 30,
         Some(version) => mismatches.push(MatchMismatch::Version {
             installed: version.into(),
@@ -575,11 +648,7 @@ fn score_candidate(query: &InstalledProgramQuery, record: &CatalogRecord) -> Cat
         }),
         None => missing_dimensions.push(MatchDimension::Version),
     }
-    match query
-        .locale
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
+    match normalized.locale {
         Some(locale) if locale.eq_ignore_ascii_case(&record.locale) => score += 10,
         Some(locale) => mismatches.push(MatchMismatch::Locale {
             installed: locale.into(),
@@ -596,8 +665,8 @@ fn score_candidate(query: &InstalledProgramQuery, record: &CatalogRecord) -> Cat
         None => missing_dimensions.push(MatchDimension::Architecture),
     }
 
-    CatalogCandidate {
-        record: record.clone(),
+    ScoredCandidate {
+        record,
         score,
         identity_exact: display_exact,
         mismatches,
@@ -925,6 +994,69 @@ mod tests {
         });
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].record_id, "fixture-2");
+    }
+
+    #[test]
+    fn thousand_record_catalog_keeps_exact_and_tie_order_with_large_payloads() {
+        let mut records = (0..1000)
+            .map(|index| {
+                let mut candidate = record(&format!("catalog-{index:04}"), "1.0.0");
+                candidate.product_id = format!("{{OTHER-{index}}}");
+                candidate.display_name = format!("Other Product {index}");
+                candidate
+            })
+            .collect::<Vec<_>>();
+        let mut exact = record("catalog-exact", "1.0.0");
+        exact.normalized_trace.trace_id = "trace-exact-payload".into();
+        records.push(exact);
+        let unique_matcher = matcher(records, vec![], CatalogFreshness::Fresh);
+        let report = unique_matcher.match_program(&query(Some("1.0.0")));
+        let CatalogMatchOutcome::Exact { candidate } = report.outcome else {
+            panic!("expected exact match among one thousand records");
+        };
+        assert_eq!(candidate.record.record_id, "catalog-exact");
+        assert_eq!(
+            candidate.record.normalized_trace.trace_id,
+            "trace-exact-payload"
+        );
+
+        let tie_matcher = matcher(
+            vec![record("fixture-z", "1.0.0"), record("fixture-a", "1.0.0")],
+            vec![],
+            CatalogFreshness::Fresh,
+        );
+        let CatalogMatchOutcome::Ambiguous { candidates } =
+            tie_matcher.match_program(&query(Some("1.0.0"))).outcome
+        else {
+            panic!("expected ambiguous exact candidates");
+        };
+        let ids = candidates
+            .iter()
+            .map(|candidate| candidate.record.record_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["fixture-a", "fixture-z"]);
+    }
+
+    #[test]
+    fn no_match_nearest_tie_keeps_smaller_record_id() {
+        let mut first = record("fixture-a", "1.0.0");
+        first.product_id = "{OTHER}".into();
+        first.display_name = "Unrelated One".into();
+        let mut second = record("fixture-z", "1.0.0");
+        second.product_id = "{OTHER}".into();
+        second.display_name = "Unrelated Two".into();
+        let matcher = matcher(vec![first, second], vec![], CatalogFreshness::Fresh);
+        let mut unknown = query(Some("1.0.0"));
+        unknown.product_id = Some("{MISSING}".into());
+        unknown.display_name = "Different Product".into();
+        let report = matcher.match_program(&unknown);
+        let CatalogMatchOutcome::NoMatch { nearest } = report.outcome else {
+            panic!("expected fallback no-match outcome");
+        };
+        assert_eq!(
+            nearest.expect("nearest candidate").record.record_id,
+            "fixture-a"
+        );
     }
 
     #[test]
