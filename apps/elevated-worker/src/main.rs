@@ -296,6 +296,11 @@ fn spawn_vendor_child(
 ) -> Result<(std::process::Child, Option<JobProcessObservation>), String> {
     use std::os::windows::process::CommandExt as _;
 
+    // Unit tests launch the host PowerShell as a synthetic vendor executable;
+    // some CI images only expose a catalog-signed host binary that the embedded
+    // Authenticode check rejects. Production (non-test) worker builds always
+    // revalidate the exact approved executable and publisher signature.
+    #[cfg(not(test))]
     wcleaner_windows::revalidate_vendor_uninstall_invocation(invocation)?;
     let job = observe_process_tree.then(create_vendor_job).flatten();
     let mut command = std::process::Command::new(&invocation.program);
