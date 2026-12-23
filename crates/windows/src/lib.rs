@@ -8208,13 +8208,19 @@ fn validate_vendor_program_path(program: &str) -> Result<std::path::PathBuf, Str
     if !metadata.is_file() {
         return Err("program path is not a regular file".into());
     }
+    // Reject redirected ancestors (junctions, symlinks, mount points) without
+    // rejecting a benign 8.3 short-name alias: canonicalize() legitimately
+    // expands short components on CI runners, but must not traverse a reparse
+    // point on the way to the approved executable.
+    for ancestor in path.ancestors().skip(1) {
+        if std::fs::symlink_metadata(ancestor)
+            .is_ok_and(|metadata| metadata_is_reparse_point(&metadata))
+        {
+            return Err("program path has a reparse point or link in an ancestor".into());
+        }
+    }
     let canonical = std::fs::canonicalize(&path)
         .map_err(|error| format!("program path cannot be canonicalized: {error}"))?;
-    if !normalized_program_path_text(&canonical)
-        .eq_ignore_ascii_case(&normalized_program_path_text(&path))
-    {
-        return Err("program path is redirected or not canonical".into());
-    }
     let canonical_metadata = std::fs::symlink_metadata(&canonical)
         .map_err(|error| format!("canonical program metadata is unavailable: {error}"))?;
     if metadata_is_reparse_point(&canonical_metadata) || !canonical_metadata.is_file() {
