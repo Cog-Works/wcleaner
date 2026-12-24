@@ -176,7 +176,7 @@ impl Choice {
             line = line.child(
                 text(action.detail.clone())
                     .text_size(scaled_font(12.))
-                    .text_color(rgb(c.muted))
+                    .text_color(rgb(c.secondary))
                     .min_w(0.)
                     .truncate(),
             );
@@ -227,7 +227,7 @@ fn group_title(label: &str) -> View {
     text(label.to_owned())
         .text_size(scaled_font(12.))
         .font_weight(500)
-        .text_color(rgb(colors().muted))
+        .text_color(rgb(colors().secondary))
         .line_height(scaled_font(26.))
         .shrink_0()
 }
@@ -435,6 +435,16 @@ fn grid(choice: &Choice, columns: Vec<Vec<Action>>) -> View {
     grid
 }
 
+/// `hour` is on this PC's clock.
+fn greeting(language: &str, hour: u64, name: Option<&str>) -> String {
+    let hello = match hour {
+        5..=11 => phrase(language, "Good morning", "Guten Morgen"),
+        12..=17 => phrase(language, "Good afternoon", "Guten Tag"),
+        _ => phrase(language, "Good evening", "Guten Abend"),
+    };
+    name.map_or_else(|| hello.to_owned(), |name| format!("{hello}, {name}"))
+}
+
 /// Only what somebody has to know before they start: an interrupted update, or
 /// that everything runs as administrator. Usually there is nothing to say.
 fn notices(shell: &Shell) -> View {
@@ -468,6 +478,8 @@ pub(super) fn home(shell: &Shell) -> View {
     let shell = shell.clone();
     component(move |cx| {
         let lang = shell.language.clone();
+        let (hello, person) = (lang.clone(), shell.person.clone());
+        let hour = crate::precision_modules::hour();
         let query = shell.home_query.clone();
         let choice = Choice::new(cx, "home");
         let keys = choice.clone();
@@ -542,17 +554,31 @@ pub(super) fn home(shell: &Shell) -> View {
                     .pt_percent(4.5)
                     .pb(space::LARGE)
                     .child(
-                        heading(
-                            phrase(
-                                &lang,
-                                "What do you want to clean up?",
-                                "Was möchten Sie aufräumen?",
+                        column()
+                            .max_w_percent(100.)
+                            .items_center()
+                            .gap(space::TIGHT)
+                            .child(
+                                text_signal(move || {
+                                    greeting(&hello, hour, person.get().as_deref())
+                                })
+                                .text_size(scaled_font(15.))
+                                .font_weight(500)
+                                .text_color(rgb(colors().secondary)),
+                            )
+                            .child(
+                                heading(
+                                    phrase(
+                                        &lang,
+                                        "What do you want to clean up?",
+                                        "Was möchten Sie aufräumen?",
+                                    ),
+                                    40.,
+                                )
+                                .heading(1)
+                                .text_align(TextAlign::Center)
+                                .text_wrap(true),
                             ),
-                            40.,
-                        )
-                        .heading(1)
-                        .text_align(TextAlign::Center)
-                        .text_wrap(true),
                     )
                     .child(card)
                     .child(notices(&shell)),
@@ -675,6 +701,14 @@ mod tests {
         assert!(matches("Fixture Program 00012", "program 12"));
         assert!(!matches("Fixture Program 00012", "program 13"));
         assert!(matches("Anything", "  "));
+    }
+
+    #[test]
+    fn home_greets_by_the_clock_and_by_name_once_it_is_known() {
+        assert_eq!(greeting("en", 4, None), "Good evening");
+        assert_eq!(greeting("en", 5, Some("Ada")), "Good morning, Ada");
+        assert_eq!(greeting("en", 12, Some("Ada")), "Good afternoon, Ada");
+        assert_eq!(greeting("de", 18, Some("Ada")), "Guten Abend, Ada");
     }
 
     #[test]

@@ -4,7 +4,9 @@ The Windows standalone preview workflow builds an offline x64 payload using
 the pinned official Inno Setup 6.7.3 compiler and native `modern dark` style.
 Inno forces dark except for its documented high-contrast/accessibility override.
 The checked-in Sweep icon brands Setup, Installed Apps and the Start Menu
-shortcut. No Store package or Store release changes are involved.
+shortcut. The last page has a "Launch WCleaner" checkbox, which starts the
+desktop as the user who opened Setup and not as administrator. A silent install
+starts nothing. No Store package or Store release changes are involved.
 
 The compiler installer is pinned to the SHA-256 from the immutable upstream
 release. Unmodified Inno Setup vendor notices remain; see the
@@ -27,7 +29,8 @@ shows a link to GitHub Releases for manual signed Setup upgrades when available.
 No signed public Inno installer is published as part of this work.
 
 On a disposable Windows 10/11 x64 VM: verify high-contrast behavior separately;
-verify clean install, x64 worker and desktop/CLI payloads, Start Menu, Installed
+verify that the launch checkbox starts an unelevated desktop; verify
+clean install, x64 worker and desktop/CLI payloads, Start Menu, Installed
 Apps and uninstaller icon, same-AppId upgrade/silent install/uninstall, downgrade
 refusal, manual MSI migration (interactive and silent), preserved user data,
 and no helper process restarts or forced reboots. No live cleanup is required.

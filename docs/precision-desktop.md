@@ -9,9 +9,14 @@ download or dependency on a design editor.
 - The window follows the Sunrise design: a halftone sunrise behind one
   floating panel per tool, tabs in the title bar and a floating action bar.
   The backdrop is drawn in Rust (`precision/backdrop.rs`), follows the accent
-  color, takes no input and is left out in high contrast.
+  color, takes no input and is left out in high contrast. The sun climbs
+  behind Home's glass panel and goes down again behind a tool; a window that is
+  too low for that keeps it where it is.
 - The app opens on **Home**: a search field over the tools, which also finds
   installed programs and junk files. Opening a result only navigates.
+  Home greets people by the first name on their Windows account. The name is
+  read once per start, on a background thread, and is only shown: never saved,
+  logged or sent (`wcleaner_windows::signed_in_first_name`).
   **Settings → Start page** can open a tool instead. A start page saved by an
   earlier version is kept.
 - The tabs are Home, Cleanup, Uninstall, System and Safety. The other tools of
@@ -53,7 +58,9 @@ download or dependency on a design editor.
 - Motion lives in `motion.rs`. The highlight of tabs and lists slides
   (`glide`), a page comes in from the side its tab is on, Home and the tools
   dissolve into each other, buttons give a little when pressed, switches
-  travel and a new check mark pops. Input never waits for any of it. Reduce
+  travel and a new check mark pops. An icon plays a small movement of its own
+  once when the pointer reaches its button (`motion/lively.rs`), such as the
+  lid of the trash can; every icon in a `press` or `touch` button does. Input never waits for any of it. Reduce
   motion, the system preference and high contrast make every change instant.
 - There is no status banner on Home or above a page. How the last operation
   ended is one line in the action bar, with a dismiss button; it goes away with

@@ -132,7 +132,15 @@ impl Colors {
         if !glass || self.contrast() {
             return rgb(self.panel);
         }
-        rgba((self.panel << 8) | if self.is_light() { 0xb8 } else { 0xc4 })
+        rgba((self.panel << 8) | 0xb8)
+    }
+    /// The rim of a floating panel. Glass catches the light at its edge.
+    pub fn rim(self, glass: bool) -> Color {
+        if glass && !self.contrast() && !self.is_light() {
+            rgba(0xffffff26)
+        } else {
+            rgb(self.border)
+        }
     }
     /// A fill on such a panel. On glass it lightens or darkens what is there,
     /// where an opaque color would cover the glass again. Menus and dialogs
@@ -305,32 +313,85 @@ pub(super) fn colors() -> Colors {
     APPEARANCE.get().0
 }
 
+/// The icon, the elements of it to draw, and the color.
+type Artwork = (&'static str, u16, u32);
+
 thread_local! {
     // SvgData carries a unique source identity; reusing the same parsed
     // source lets ZGX's raster cache share pixels across every mount.
-    static ICON_CACHE: RefCell<HashMap<(&'static str, u32), Arc<SvgData>>> =
+    static ICON_CACHE: RefCell<HashMap<Artwork, Arc<SvgData>>> =
         RefCell::new(HashMap::new());
 }
 
+/// An icon in a button moves when the pointer reaches the button, see
+/// `motion/lively.rs`.
 pub(super) fn icon(name: &str, color: u32, size: f32) -> View {
     let geometry = icons::geometry(name);
-    let data = ICON_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(existing) = cache.get(&(geometry, color)) {
-            return Arc::clone(existing);
-        }
-        let xml = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#{color:06x}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{geometry}</svg>"##
-        );
-        let data = Arc::new(SvgData::new(xml.into_bytes()).expect("built-in Lucide icon"));
-        cache.insert((geometry, color), Arc::clone(&data));
-        data
-    });
-    svg("", data)
+    let face = div()
         .size(size, size)
         .shrink_0()
         .pointer_events(false)
-        .accessible_hidden()
+        .accessible_hidden();
+    let layer = |elements: u16| {
+        svg("", artwork(geometry, elements, color))
+            .absolute()
+            .top(0.)
+            .left(0.)
+            .size(size, size)
+            .pointer_events(false)
+            .accessible_hidden()
+    };
+    let Some((phase, mount)) = crate::motion::lively::playing() else {
+        return face.relative().child(layer(u16::MAX));
+    };
+    let mut face = face.relative().on_mount(mount);
+    let parts = crate::motion::lively::parts(name);
+    let moving = parts
+        .iter()
+        .flat_map(|part| part.elements)
+        .fold(0_u16, |mask, element| mask | 1 << element);
+    if elements(geometry).count() > moving.count_ones() as usize {
+        face = face.child(layer(!moving));
+    }
+    for part in parts {
+        let mask = part.elements.iter().fold(0, |mask, at| mask | 1 << at);
+        let (phase, at) = (phase.clone(), part.at);
+        face = face.child(layer(mask).reactive_style(move || {
+            let t = phase.get();
+            if t > 0. {
+                at(t, size / 24.)
+            } else {
+                Styles::new()
+            }
+        }));
+    }
+    face
+}
+
+/// The elements of a Lucide icon, in the order they are drawn.
+fn elements(geometry: &'static str) -> impl Iterator<Item = &'static str> {
+    geometry.split_inclusive("/>")
+}
+
+/// `chosen` has a bit for every element to draw.
+fn artwork(geometry: &'static str, chosen: u16, color: u32) -> Arc<SvgData> {
+    ICON_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(existing) = cache.get(&(geometry, chosen, color)) {
+            return Arc::clone(existing);
+        }
+        let drawn: String = elements(geometry)
+            .enumerate()
+            .filter(|(at, _)| chosen & 1 << (*at).min(15) != 0)
+            .map(|(_, element)| element)
+            .collect();
+        let xml = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#{color:06x}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{drawn}</svg>"##
+        );
+        let data = Arc::new(SvgData::new(xml.into_bytes()).expect("built-in Lucide icon"));
+        cache.insert((geometry, chosen, color), Arc::clone(&data));
+        data
+    })
 }
 
 /// Titles follow the same live interface-font preference as body text.
@@ -512,6 +573,49 @@ mod tests {
     }
 
     #[test]
+    fn icons_keep_every_element_when_a_part_of_them_moves() {
+        for name in [
+            "trash-2",
+            "globe",
+            "puzzle",
+            "blocks",
+            "crosshair",
+            "layout-grid",
+            "zap",
+            "wrench",
+            "scan-line",
+            "archive-restore",
+            "history",
+            "settings",
+            "house",
+            "refresh-cw",
+            "circle-question-mark",
+            "download",
+            "sparkles",
+            "file-cog",
+        ] {
+            let drawn = elements(icons::geometry(name)).collect::<Vec<_>>();
+            assert!(drawn.len() <= 12, "{name}");
+            assert!(
+                drawn
+                    .iter()
+                    .all(|e| e.trim_start().starts_with('<') && e.ends_with("/>"))
+            );
+            let mut moving: Vec<usize> = Vec::new();
+            for part in crate::motion::lively::parts(name) {
+                if part.elements.len() < 12 {
+                    assert!(part.elements.iter().all(|at| *at < drawn.len()), "{name}");
+                }
+                moving.extend(part.elements);
+            }
+            let count = moving.len();
+            moving.sort_unstable();
+            moving.dedup();
+            assert_eq!(moving.len(), count, "{name} draws an element twice");
+        }
+    }
+
+    #[test]
     fn every_preset_keeps_readable_actions_rows_and_semantic_states() {
         for theme in [Theme::Dark, Theme::Light, Theme::HighContrast] {
             let base = palette(theme, AccentColor::Orange);
@@ -580,6 +684,7 @@ mod tests {
                 assert!(contrast_ratio(c.primary, seen) >= 7., "{seen:06x}");
                 assert!(contrast_ratio(c.secondary, seen) >= 4.5, "{seen:06x}");
                 assert!(contrast_ratio(c.muted, seen) >= 3., "{seen:06x}");
+                assert!(contrast_ratio(c.accent, seen) >= 3., "{seen:06x}");
             }
         }
         let c = palette(Theme::HighContrast, AccentColor::Orange);

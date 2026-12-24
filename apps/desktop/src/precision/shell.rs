@@ -44,6 +44,8 @@ pub(crate) struct Shell {
     pub focused_program: Signal<Option<String>>,
     pub synthetic: bool,
     pub elevated: Option<bool>,
+    /// The first name on the Windows account, once it is known.
+    pub person: Signal<Option<String>>,
 }
 
 impl Shell {
@@ -94,6 +96,7 @@ impl Shell {
             focused_program: ui.signal(None),
             synthetic,
             elevated: Some(false),
+            person: ui.signal(None),
         }
     }
 }
@@ -265,7 +268,8 @@ pub(crate) fn place(module: &DesktopModule) -> Option<usize> {
 /// The dark or light plate shared by the tabs, the panel and the action bar.
 pub(super) fn plate(radius: f32) -> View {
     let c = colors();
-    let plate = row().border(1.).border_color(rgb(c.border)).rounded(radius);
+    let glass = super::pattern().glass;
+    let plate = row().border(1.).border_color(c.rim(glass)).rounded(radius);
     if c.contrast() {
         return plate.bg(rgb(c.panel));
     }
@@ -275,7 +279,7 @@ pub(super) fn plate(radius: f32) -> View {
         blur_radius: 18.,
         spread: 0.,
     });
-    if super::pattern().glass {
+    if glass {
         plate
             .relative()
             .child(frost(radius).bg(c.plate(true)).backdrop_blur(FROST))
@@ -924,17 +928,6 @@ pub(crate) fn precision_shell(
         let viewport = Viewport(cx.state((0_f32, 0_f32)));
         let scale = cx.state(1_f32);
         let paint = shell.clone();
-        let sky_size = Viewport(viewport.0.clone());
-        let sky_scale = scale.clone();
-        let sky = switch(
-            move || (paint.theme.get(), paint.accent.get()),
-            move |(theme, accent), _| {
-                configure(theme, Pattern::default(), accent);
-                backdrop::sunrise(&sky_size, sky_scale.clone())
-            },
-        );
-
-        let paint = shell.clone();
         let glass = shell.clone();
         let panel = column()
             .id("precision-panel")
@@ -955,7 +948,7 @@ pub(crate) fn precision_shell(
                     } else {
                         rgb(c.panel)
                     })
-                    .border_color(rgb(c.border))
+                    .border_color(c.rim(pattern.glass))
                     .shadow(BoxShadow {
                         color: rgba(match () {
                             () if c.contrast() => 0,
@@ -989,9 +982,23 @@ pub(crate) fn precision_shell(
                 there.set(home);
             }
         }));
-        let reveal = crate::motion::Reveal::new(cx, at_home);
+        let reveal = crate::motion::Reveal::new(cx, at_home.clone());
+        // The sun comes up behind Home, and goes down again behind a tool.
+        let sun = crate::motion::Reveal::slow(cx, at_home).fraction;
+        let paint = shell.clone();
+        let sky_size = Viewport(viewport.0.clone());
+        let sky_scale = scale.clone();
+        let sky = switch(
+            move || (paint.theme.get(), paint.accent.get()),
+            move |(theme, accent), _| {
+                configure(theme, Pattern::default(), accent);
+                backdrop::sunrise(&sky_size, sky_scale.clone(), sun.clone())
+            },
+        );
+
         let route = shell.clone();
         let covered = reveal.fraction.clone();
+        let leaving = shell.clone();
         let workspace = column()
             .id("precision-workspace")
             .w_full()
@@ -1011,8 +1018,13 @@ pub(crate) fn precision_shell(
             // The tool behind Home keeps its scroll position and search box,
             // but nothing in it can be seen or reached.
             .reactive_style(
-                move || // One leaves before the other arrives, so their text never mixes.
-                Styles::new().opacity((1. - 2. * covered.get()).max(0.)),
+                // One leaves before the other arrives, so their text never mixes.
+                // A tool that was left has nothing to show anymore.
+                move || {
+                    let away = leaving.route() == DesktopModule::Home;
+                    let shown = (1. - 2. * covered.get()).max(0.);
+                    Styles::new().opacity(if away { 0. } else { shown })
+                },
             );
         let workspace = crate::motion::gated_input(
             workspace,
@@ -1028,6 +1040,7 @@ pub(crate) fn precision_shell(
                 Some((theme, pattern, accent)) => {
                     configure(theme, pattern, accent);
                     let (route, fraction) = (start.clone(), reveal.fraction.clone());
+                    let here = start.clone();
                     crate::motion::gated_input(
                         div()
                             .absolute()
@@ -1037,8 +1050,9 @@ pub(crate) fn precision_shell(
                             .h_full()
                             .reactive_style(move || {
                                 let t = fraction.get();
+                                let arriving = here.route() == DesktopModule::Home;
                                 Styles::new()
-                                    .opacity((2. * t - 1.).max(0.))
+                                    .opacity(if arriving { t } else { (2. * t - 1.).max(0.) })
                                     .scale(0.985 + 0.015 * t)
                             })
                             .child(launcher::home(&start)),

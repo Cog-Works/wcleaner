@@ -44,6 +44,10 @@ Source: "{#Payload}\wcleaner-elevated-worker.exe"; DestDir: "{app}"; Flags: igno
 [Icons]
 Name: "{commonprograms}\WCleaner"; Filename: "{app}\wcleaner-desktop.exe"; WorkingDir: "{app}"
 
+[Run]
+; Setup is elevated and WCleaner must not be, so it starts as the user who opened setup.
+Filename: "{app}\wcleaner-desktop.exe"; Description: "{cm:LaunchProgram,WCleaner}"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent runasoriginaluser
+
 [Code]
 const
   MsiUpgradeCode = '{A7E3C9F1-4B2D-4E5A-9C6F-1D8B3A5E7F20}';

@@ -88,7 +88,7 @@ fn real_frame_requests_stop_on_reduction_completion_and_unmount() {
         );
         move |cx| {
             let motion = Motion::bind(cx, route, theme, open.clone(), setting, cx.state(false));
-            let _help = Reveal::bind(cx, motion.driver.clone(), open);
+            let _help = Reveal::bind(cx, motion.driver.clone(), open, 240.);
             let phase = motion.route.clone();
             cx.retain(cx.runtime().effect(move || value.set(phase.get())));
             provide(
@@ -831,7 +831,56 @@ fn home_dissolves_but_gives_up_its_input_at_once() {
     rig.ui.dispatch(InputEvent::Text("x".into()));
     rig.settle();
     assert_eq!(query.get(), "");
-    rig.at(1200);
+    rig.at(1300);
     assert!(tree.find("home-search").is_none());
+    // The sun behind it takes a little longer to set.
+    rig.at(1400);
     assert!(!rig.frames.wants_frame());
+}
+
+#[test]
+fn an_icon_moves_once_when_the_pointer_reaches_its_button() {
+    use zgx::input::InputEvent;
+    let mut rig = Rig::new();
+    let shell = Shell::sample(&rig.ui, crate::DesktopModule::Home, false);
+    let quiet = rig.ui.signal(false);
+    let setting = quiet.clone();
+    let phase = Rc::new(RefCell::new(None));
+    let out = phase.clone();
+    let _tree = rig.mount(component(move |cx| {
+        let motion = Motion::new(cx, &shell, setting, cx.state(false));
+        let (playing, mount) = lively::playing().unwrap();
+        *out.borrow_mut() = Some(playing);
+        provide(
+            motion,
+            row().child(press(button().size(80., 40.)).child(div().size(16., 16.).on_mount(mount))),
+        )
+    }));
+    let phase = phase.borrow().clone().unwrap();
+    let point = |rig: &mut Rig, x: f32| {
+        rig.ui.dispatch(InputEvent::PointerMove { x, y: 20. });
+        rig.settle();
+    };
+    rig.at(16);
+    point(&mut rig, 40.);
+    rig.at(216);
+    assert!((0.1..0.9).contains(&phase.get()), "{}", phase.get());
+    // It finishes on its own, and doesn't start again while the pointer stays.
+    rig.at(916);
+    assert_eq!(phase.get(), 0.);
+    point(&mut rig, 44.);
+    rig.at(1016);
+    assert_eq!(phase.get(), 0.);
+    point(&mut rig, 300.);
+    point(&mut rig, 40.);
+    rig.at(1116);
+    assert!(phase.get() > 0.);
+    // Reduced motion ends it at once and keeps it still.
+    quiet.set(true);
+    rig.settle();
+    assert_eq!(phase.get(), 0.);
+    point(&mut rig, 300.);
+    point(&mut rig, 40.);
+    rig.at(1216);
+    assert_eq!(phase.get(), 0.);
 }

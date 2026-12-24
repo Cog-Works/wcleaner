@@ -753,6 +753,15 @@ fn journal_date(date: &str, language: &str) -> String {
 
 // UTC rather than the machine's current offset: historical DST is not known
 // here. Split into Gregorian 400-year cycles, starting from 1 March 0000.
+/// The hour on this PC's clock, from 0 to 23.
+pub(crate) fn hour() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    let shift = wcleaner_windows::local_offset_seconds(now).unwrap_or(0);
+    now.saturating_add_signed(shift) / 3600 % 24
+}
+
 /// The time on this PC's clock. Falls back to UTC, which says so.
 fn local(seconds: u64) -> String {
     match wcleaner_windows::local_offset_seconds(seconds) {

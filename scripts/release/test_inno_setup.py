@@ -18,12 +18,22 @@ class InnoPreviewContract(unittest.TestCase):
                          ["wcleaner-desktop.exe", "wcleaner-cli.exe", "wcleaner-elevated-worker.exe"])
 
     def test_no_automated_migration_cleanup_or_legacy_publication(self):
-        for section in ("Run", "UninstallRun", "InstallDelete", "UninstallDelete"):
+        for section in ("UninstallRun", "InstallDelete", "UninstallDelete"):
             self.assertNotIn(f"\n[{section}]\n", SCRIPT)
         self.assertIn("MsiEnumRelatedProducts(MsiUpgradeCode", SCRIPT)
         self.assertIn("ComparePackedVersion(PriorPacked, CurrentPacked) > 0", SCRIPT)
         self.assertIn("if (-not $AllowUnsigned)", RUNNER)
         self.assertIn("unsigned preview; never publish", RUNNER)
+
+    def test_only_offers_to_start_the_desktop_without_admin_rights(self):
+        section = re.search(r"^\[Run\]\n(.*?)(?=^\[)", SCRIPT, re.MULTILINE | re.DOTALL).group(1)
+        entries = [line for line in section.splitlines() if line and not line.startswith(";")]
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0].startswith('Filename: "{app}\\wcleaner-desktop.exe"; Description: '))
+        self.assertNotIn("Parameters:", entries[0])
+        # A checkbox on the last page, never in a silent install, and never elevated.
+        self.assertEqual(entries[0].rsplit("Flags: ", 1)[1],
+                         "postinstall nowait skipifsilent runasoriginaluser")
 
 
 if __name__ == "__main__":

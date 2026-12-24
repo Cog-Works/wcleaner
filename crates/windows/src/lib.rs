@@ -30,6 +30,7 @@ mod background_powershell;
 mod elevation;
 mod icons;
 mod leftovers;
+mod person;
 mod recycle_bin;
 mod restore_point;
 mod store_app_inventory;
@@ -46,6 +47,7 @@ pub use leftovers::{
     UninstalledLeftovers, delete_empty_registry_parents, leftovers_after_uninstall,
     uninstalled_search_locations,
 };
+pub use person::signed_in_first_name;
 pub use recycle_bin::WindowsRecycleBinIo;
 pub use restore_point::*;
 pub use store_app_inventory::*;

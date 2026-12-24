@@ -4,7 +4,7 @@
 //! the glow around one large circle.
 use super::{Colors, Viewport, colors};
 use std::sync::Arc;
-use zgx::{compose::prelude::*, image::ImageData};
+use zgx::{compose::prelude::*, image::ImageData, reactive::Signal};
 
 /// Distance between dots, in points.
 const DOT: f32 = 4.;
@@ -17,6 +17,23 @@ const HEIGHT: f32 = 256.;
 /// The design is drawn for this width; wider windows get a larger sun.
 const WIDTH: f32 = 2560.;
 const LEVELS: usize = 64;
+/// Where the top of the sun is on Home, in points from the top of the window:
+/// behind the lower half of the search panel, which is made of glass.
+const RISEN: f32 = 372.;
+/// No window is so tall that the sun has to climb further.
+const CLIMB: f32 = 1024.;
+
+/// The size of the sun in a window of this width.
+fn size_for(width: f32) -> f32 {
+    (width / WIDTH).max(1.)
+}
+
+/// How far the sun climbs when Home opens.
+fn climb(width: f32, height: f32) -> f32 {
+    // Home starts lower in a wider window, see `launcher::home`.
+    let top = RISEN * crate::scaled_font(1.) + 0.045 * width;
+    (height - HEIGHT * size_for(width) - top).clamp(0., CLIMB)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Inks {
@@ -131,17 +148,17 @@ fn glow(x: f32, y: f32, size: f32, ink: &Inks) -> (f32, [f32; 3]) {
 }
 
 /// `width` and `height` are whole physical pixels of an opaque picture whose
-/// bottom edge meets the bottom of the window.
-fn draw(width: usize, height: usize, scale: f32, ink: &Inks) -> Vec<u8> {
+/// bottom edge is `below` points under the bottom of the window.
+fn draw(width: usize, height: usize, below: f32, scale: f32, ink: &Inks) -> Vec<u8> {
     let side = (DOT * scale).round().max(2.) as usize;
     let tiles = screens(side);
-    let size = (width as f32 / scale / WIDTH).max(1.);
+    let size = size_for(width as f32 / scale);
     let faint = &tiles[LEVELS / 10];
     let grid = channels(0x8a90a8);
     let mut pixels = vec![255; width * height * 4];
     let half = side as f32 / 2.;
     for top in (0..height).step_by(side) {
-        let y = (top as f32 + half - height as f32) / scale + HEIGHT * size;
+        let y = (top as f32 + half - height as f32) / scale + HEIGHT * size + below;
         for left in (0..width).step_by(side) {
             let x = (left as f32 + half - width as f32 / 2.) / scale;
             let (tone, color) = glow(x, y, size, ink);
@@ -163,20 +180,22 @@ fn draw(width: usize, height: usize, scale: f32, ink: &Inks) -> Vec<u8> {
     pixels
 }
 
-fn picture(width: f32, height: f32, scale: f32, c: Colors) -> Option<Arc<ImageData>> {
+fn picture(width: f32, height: f32, below: f32, scale: f32, c: Colors) -> Option<Arc<ImageData>> {
+    let height = height + below;
     let (w, h) = ((width * scale).round(), (height * scale).round());
     // Twice an 8K display. A bogus measurement must not allocate gigabytes.
     if !(1. ..=16_384.).contains(&w) || !(1. ..=16_384.).contains(&h) {
         return None;
     }
-    let pixels = draw(w as usize, h as usize, scale, &inks(c));
+    let pixels = draw(w as usize, h as usize, below, scale, &inks(c));
     ImageData::new(w as u32, h as u32, pixels)
         .ok()
         .map(Arc::new)
 }
 
 /// Decoration only: no input, no name, and nothing at all in high contrast.
-pub(super) fn sunrise(viewport: &Viewport, scale: zgx::reactive::Signal<f32>) -> View {
+/// `risen` is 1 on Home and 0 behind a tool.
+pub(super) fn sunrise(viewport: &Viewport, scale: Signal<f32>, risen: Signal<f32>) -> View {
     let size = viewport.0.clone();
     let c = colors();
     let layer = div()
@@ -202,22 +221,25 @@ pub(super) fn sunrise(viewport: &Viewport, scale: zgx::reactive::Signal<f32>) ->
         move |(across, down, scale), _| {
             let scale = f32::from_bits(scale).clamp(0.5, 8.);
             let (w, h) = (across as f32 * STEP, down as f32 * STEP);
-            let Some(data) = picture(w, h, scale, c) else {
+            // Enough of the sun's face to climb without baring the window.
+            let below = (climb(w, h) / STEP).ceil() * STEP;
+            let Some(data) = picture(w, h, below, scale, c) else {
                 return div().hidden();
             };
-            let size = size.clone();
+            let (size, risen) = (size.clone(), risen.clone());
             // Center the sun and keep it at the bottom while the window moves
             // between two picture sizes. Whole pixels keep the dots crisp.
             image("", data)
                 .absolute()
                 .left(0.)
                 .top(0.)
-                .size(w, h)
+                .size(w, h + below)
                 .object_fit(ObjectFit::Fill)
                 .reactive_style(move || {
                     let (width, height) = size.get();
                     let snap = |v: f32| (v * scale).round() / scale;
-                    Styles::new().translate(snap((width - w) / 2.), snap(height - h))
+                    let up = (climb(width, height) * risen.get()).min(below);
+                    Styles::new().translate(snap((width - w) / 2.), snap(height - h - up))
                 })
         },
     ))
@@ -244,7 +266,7 @@ mod tests {
     fn the_horizon_is_bright_and_the_top_of_the_window_stays_quiet() {
         let ink = inks(palette(Theme::Dark, AccentColor::Orange));
         let (width, height) = (1536, 1024);
-        let pixels = draw(width, height, 1., &ink);
+        let pixels = draw(width, height, 0., 1., &ink);
         assert_eq!(pixels.len(), width * height * 4);
         assert!(pixels.chunks(4).all(|p| p[3] == 255));
         let red = |rows: std::ops::Range<usize>| {
@@ -260,11 +282,22 @@ mod tests {
     }
 
     #[test]
+    fn the_sun_climbs_behind_home_where_there_is_room() {
+        let horizon = |w, h| h - HEIGHT * size_for(w) - climb(w, h);
+        for (w, h) in [(1440., 900.), (1920., 1080.), (2560., 1440.)] {
+            assert!(climb(w, h) > 100., "{w}x{h}");
+            assert!((400.0..500.).contains(&horizon(w, h)), "{w}x{h}");
+        }
+        assert_eq!(climb(760., 560.), 0., "it never goes down for Home");
+        assert_eq!(climb(1440., f32::MAX), CLIMB);
+    }
+
+    #[test]
     fn unusable_measurements_draw_nothing() {
         let c = palette(Theme::Light, AccentColor::Teal);
-        assert!(picture(0., 900., 1., c).is_none());
-        assert!(picture(f32::NAN, 900., 1., c).is_none());
-        assert!(picture(1e9, 900., 1., c).is_none());
-        assert!(picture(256., 256., 1.25, c).is_some());
+        assert!(picture(0., 900., 0., 1., c).is_none());
+        assert!(picture(f32::NAN, 900., 0., 1., c).is_none());
+        assert!(picture(1e9, 900., 0., 1., c).is_none());
+        assert!(picture(256., 256., 0., 1.25, c).is_some());
     }
 }

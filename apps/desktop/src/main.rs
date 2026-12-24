@@ -3390,6 +3390,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
+            // Home greets people by the first name on their Windows account. It is
+            // only shown, never kept, and Home doesn't wait for it.
+            let person = cx.ui.signal(None);
+            if !synthetic {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || sender.send(wcleaner_windows::signed_in_first_name()));
+                let known = person.clone();
+                cx.tasks.spawn(async move {
+                    // A domain controller can take its time; so does this.
+                    loop {
+                        match receiver.try_recv() {
+                            Ok(name) => {
+                                known.set(name);
+                                break;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        }
+                        zgx::timer::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                });
+            }
             // Precision's high-contrast canvas is black, so it needs the dark
             // glyph theme as well. Keep the selected font when following the OS.
             let initial_theme = resolve_live_theme(
@@ -3970,6 +3992,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 focused_program: focused_program.clone(),
                 synthetic,
                 elevated: fixture::live(wcleaner_windows::current_process_is_elevated),
+                person: person.clone(),
             };
             let action_ui = actions::ActionUi {
                 shell: shell.clone(),

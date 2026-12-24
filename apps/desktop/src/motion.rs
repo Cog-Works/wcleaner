@@ -2,6 +2,7 @@
 //! panel geometry, never the route selector or virtualized inventory.
 //! Accept, cancel, focus and hit targets don't wait for a transition.
 mod instrument;
+pub(crate) mod lively;
 pub(crate) use instrument::{ReceiptTile, kind_color, platter, receipt_platter, reticle};
 
 use crate::precision::Shell;
@@ -118,10 +119,21 @@ pub(crate) struct Reveal {
 impl Reveal {
     pub fn new(cx: &mut Context, open: Signal<bool>) -> Self {
         let driver = cx.try_service::<Motion>().and_then(|m| m.driver.clone());
-        Self::bind(cx, driver, open)
+        Self::bind(cx, driver, open, 240.)
     }
 
-    fn bind(cx: &mut Context, driver: Option<Driver>, open: Signal<bool>) -> Self {
+    /// The same, but not in a hurry.
+    pub fn slow(cx: &mut Context, open: Signal<bool>) -> Self {
+        let driver = cx.try_service::<Motion>().and_then(|m| m.driver.clone());
+        Self::bind(cx, driver, open, 760.)
+    }
+
+    fn bind(
+        cx: &mut Context,
+        driver: Option<Driver>,
+        open: Signal<bool>,
+        duration_ms: f32,
+    ) -> Self {
         let initial = open.with_untracked(|v| *v);
         let fraction = cx.state(if initial { 1.0_f32 } else { 0. });
         let present = cx.state(initial);
@@ -139,7 +151,7 @@ impl Reveal {
                 return;
             };
             let start = zgx::clock::now();
-            let duration = (240. * (to - from).abs()).max(64.);
+            let duration = (duration_ms * (to - from).abs()).max(64.);
             if opening {
                 shown.set(true);
             }
@@ -278,6 +290,7 @@ impl Motion {
                 driver,
                 runtime: cx.runtime(),
                 slides: RefCell::default(),
+                buttons: RefCell::default(),
             })));
             cx.retain(LiveGuard);
         }
@@ -533,6 +546,8 @@ struct Live {
     driver: Driver,
     runtime: zgx::reactive::Runtime,
     slides: RefCell<HashMap<String, Rc<Slide>>>,
+    /// Counts how often the pointer came to each button on screen.
+    buttons: RefCell<HashMap<zgx::scene::NodeId, Signal<u32>>>,
 }
 
 thread_local! {
@@ -797,6 +812,7 @@ fn pressable(view: View, live: &Rc<Live>) -> (View, Signal<[f32; 4]>) {
     slide.go(&live.driver, 0, [0.; 4], 0.);
     let (at, output) = (slide.at.clone(), slide.at.clone());
     let hovered = Cell::new(false);
+    let (view, arrived) = lively::button(view, live);
     let live = live.clone();
     let view = view
         .on_event(move |cx| {
@@ -810,6 +826,9 @@ fn pressable(view: View, live: &Rc<Live>) -> (View, Signal<[f32; 4]>) {
                 InputEvent::PointerLeave | InputEvent::PointerCancel => (false, false, 200.),
                 _ => return,
             };
+            if over && !hovered.replace(over) {
+                arrived();
+            }
             hovered.set(over);
             let goal = [f32::from(u8::from(over)), f32::from(u8::from(down)), 0., 0.];
             slide.go(&live.driver, 0, goal, duration);
