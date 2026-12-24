@@ -503,6 +503,8 @@ impl<T> VendorRestorePointExecutor for T where T: VendorUninstallExecutor + Rest
 pub enum RestorePointFallbackPolicy {
     RequireVerifiedNew,
     AllowUnavailableExplicitly,
+    /// The person chose to go without a restore point. None is requested.
+    NotRequested,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -739,6 +741,39 @@ pub fn execute_vendor_uninstall_with_restore_preflight_pausable(
     // a refusal below transitions the operation to failed without mutating any
     // install entry.
     store.record_operation(plan, OperationState::Running, now_epoch_seconds)?;
+    if options.restore_point_fallback == RestorePointFallbackPolicy::NotRequested {
+        // Journaled like an accepted fallback, so a paused batch can resume.
+        let restore_point = serde_json::json!({
+            "status": "not_requested",
+            "protection_created": false,
+            "explicit_fallback": true,
+        });
+        store.record_operation_evidence(
+            &plan.id,
+            "restore_point_preflight",
+            &serde_json::json!({
+                "stage": "restore_point_preflight",
+                "detail": "no restore point was requested",
+                "protection_created": false,
+                "boundary_failure": false,
+                "explicit_fallback": true,
+                "mutation_started": false,
+                "report": restore_point,
+            }),
+            now_epoch_seconds + 1,
+        )?;
+        return run_vendor_stage_after_preflight(
+            store,
+            plan,
+            approval,
+            executor,
+            should_cancel,
+            should_pause,
+            now_epoch_seconds,
+            options.mode,
+            restore_point,
+        );
+    }
     let response = match executor.create_restore_point() {
         Ok(response) => response,
         Err(error) => {
@@ -810,6 +845,31 @@ pub fn execute_vendor_uninstall_with_restore_preflight_pausable(
         )?;
         return Err(EngineError::RestorePointUnavailable(preflight.detail));
     }
+    run_vendor_stage_after_preflight(
+        store,
+        plan,
+        approval,
+        executor,
+        should_cancel,
+        should_pause,
+        now_epoch_seconds,
+        options.mode,
+        restore_point,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_vendor_stage_after_preflight(
+    store: &mut Store,
+    plan: &OperationPlan,
+    approval: &Approval,
+    executor: &mut dyn VendorRestorePointExecutor,
+    should_cancel: &mut dyn FnMut() -> bool,
+    should_pause: &mut dyn FnMut() -> bool,
+    now_epoch_seconds: u64,
+    mode: VendorUninstallMode,
+    restore_point: serde_json::Value,
+) -> Result<VendorUninstallWithRestorePointReport, EngineError> {
     let vendor = execute_vendor_uninstall_stage_with_mode_pausable(
         store,
         plan,
@@ -819,7 +879,7 @@ pub fn execute_vendor_uninstall_with_restore_preflight_pausable(
         should_pause,
         now_epoch_seconds,
         VendorStageOptions {
-            mode: options.mode,
+            mode,
             record_operation: false,
             lock_cleanup: false,
         },

@@ -3051,7 +3051,22 @@ fn main() -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("backup vault override initialized twice"))?;
         return serve_authenticated_ipc(std::path::Path::new(&args[2]));
     }
-    anyhow::bail!("usage: wcleaner-elevated-worker --ipc SECRET_FILE [--vault VAULT_PATH]");
+    if args.len() >= 3 && args[1] == "--standby" {
+        let vault = match &args[3..] {
+            [] => None,
+            [flag, vault] if flag == "--vault" => Some(std::path::PathBuf::from(vault)),
+            _ => anyhow::bail!("unexpected standby arguments"),
+        };
+        if let Some(vault) = &vault {
+            wcleaner_backup::validate_backup_vault_path(vault)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        return wcleaner_windows::serve_standby(&args[2], vault.as_deref())
+            .map_err(|error| anyhow::anyhow!(error));
+    }
+    anyhow::bail!(
+        "usage: wcleaner-elevated-worker --ipc SECRET_FILE | --standby PIPE [--vault VAULT_PATH]"
+    );
 }
 
 /// Row-level Firefox history cleanup inside places.sqlite, with the approved

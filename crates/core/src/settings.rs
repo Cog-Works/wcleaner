@@ -146,6 +146,11 @@ pub struct UiSettings {
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub frosted_glass: bool,
 
+    /// Make a Windows restore point before each uninstall. The person chooses
+    /// this in the uninstall review. It never replaces the approval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_point_before_uninstall: bool,
+
     #[serde(default)]
     pub disk_surface: DiskSurface,
 
@@ -248,6 +253,7 @@ impl Default for UiSettings {
             accent_color: AccentColor::default(),
             reduce_motion: false,
             frosted_glass: true,
+            restore_point_before_uninstall: false,
             disk_surface: DiskSurface::default(),
             font_scale: 1.0,
             font_family: UiFontFamily::System,

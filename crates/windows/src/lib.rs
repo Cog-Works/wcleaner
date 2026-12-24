@@ -35,6 +35,7 @@ mod person;
 mod recycle_bin;
 mod restore_point;
 mod setup;
+mod standby;
 mod store_app_inventory;
 mod store_app_operations;
 pub use elevation::{
@@ -53,6 +54,7 @@ pub use person::signed_in_first_name;
 pub use recycle_bin::WindowsRecycleBinIo;
 pub use restore_point::*;
 pub use setup::*;
+pub use standby::{ask_for_admin_once, launch_worker_from_standby, serve_standby};
 pub use store_app_inventory::*;
 pub use store_app_operations::*;
 
@@ -8145,7 +8147,18 @@ pub struct ElevatedWorkerLaunch {
     process_handle: windows_sys::Win32::Foundation::HANDLE,
 }
 
+// SAFETY: the value owns a process handle. Windows lets any thread of this
+// process query and close it, and it is closed exactly once, on drop.
+unsafe impl Send for ElevatedWorkerLaunch {}
+
 impl ElevatedWorkerLaunch {
+    pub(crate) fn from_handle(process: std::os::windows::io::OwnedHandle) -> Self {
+        use std::os::windows::io::IntoRawHandle;
+        Self {
+            process_handle: process.into_raw_handle().cast(),
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         use windows_sys::Win32::Foundation::STILL_ACTIVE;
         use windows_sys::Win32::System::Threading::GetExitCodeProcess;
@@ -8214,6 +8227,20 @@ pub fn launch_bundled_elevated_worker(
     secret_path: &std::path::Path,
     needs_admin: bool,
 ) -> Result<ElevatedWorkerLaunch, ElevatedLaunchError> {
+    if needs_admin && standby::asks_once() {
+        return launch_worker_from_standby(secret_path, true);
+    }
+    shell_launch_worker(
+        &format!("--ipc \"{}\"", secret_path.to_string_lossy()),
+        needs_admin,
+    )
+}
+
+/// `arguments` is one of the helper's own modes. The backup folder is added.
+fn shell_launch_worker(
+    arguments: &str,
+    needs_admin: bool,
+) -> Result<ElevatedWorkerLaunch, ElevatedLaunchError> {
     use windows_sys::Win32::Foundation::ERROR_CANCELLED;
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -8234,11 +8261,7 @@ pub fn launch_bundled_elevated_worker(
         }
         None => String::new(),
     };
-    let parameters = format!(
-        "--ipc \"{}\"{}",
-        secret_path.to_string_lossy(),
-        vault_parameter
-    );
+    let parameters = format!("{arguments}{vault_parameter}");
     let parameters_wide = registry_wide(&parameters);
     let directory_wide = registry_wide(
         &worker

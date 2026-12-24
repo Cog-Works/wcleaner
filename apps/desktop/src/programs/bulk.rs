@@ -55,6 +55,8 @@ struct Review {
     id: u64,
     scope: Scope,
     items: Vec<Item>,
+    /// Make a Windows restore point before the first program.
+    restore_point: bool,
     approved: Option<Instant>,
 }
 
@@ -303,6 +305,20 @@ impl BulkUi {
         }
     }
 
+    /// The approval covers this choice too, so a change takes it back.
+    fn set_restore_point(&self, wanted: bool) -> bool {
+        {
+            let mut stage = self.stage.borrow_mut();
+            let Stage::Review(review) = &mut *stage else {
+                return false;
+            };
+            review.restore_point = wanted;
+            review.approved = None;
+        }
+        self.redraw();
+        true
+    }
+
     fn approve(&self) -> bool {
         {
             let mut stage = self.stage.borrow_mut();
@@ -382,10 +398,11 @@ fn journal(operation: &str) -> Vec<(String, Outcome)> {
         .unwrap_or_default()
 }
 
-/// One plan, one approval, one restore point, through the same engine as the
+/// One plan, one approval, one restore point if wanted, through the same engine as the
 /// command line. Blocks; never call it on the UI thread.
 fn execute(
     targets: &[Target],
+    restore_point: bool,
     stop: &AtomicBool,
     progress: &Mutex<Option<Vec<(String, Outcome)>>>,
 ) -> Result<Finished, String> {
@@ -453,7 +470,7 @@ fn execute(
             } else {
                 wcleaner_engine::VendorUninstallMode::PreferQuiet
             },
-            restore_point_fallback: wcleaner_engine::RestorePointFallbackPolicy::RequireVerifiedNew,
+            restore_point_fallback: crate::restore_point_policy(restore_point),
         },
     )
     .map_err(|error| crate::vendor_engine_error(&error))?;
@@ -536,6 +553,7 @@ pub(crate) fn open(
                 check: Check::Waiting,
             })
             .collect(),
+        restore_point: wcleaner_core::settings::load_settings().restore_point_before_uninstall,
         approved: None,
     });
     ui.offset.set(0.);
@@ -628,7 +646,9 @@ fn start(exec: &Rc<DesktopExec>, query: &Signal<String>, language: &str) {
     exec.bulk.redraw();
     let progress = Arc::new(Mutex::new(None));
     let shared = progress.clone();
-    let job = exec.pool.spawn(move || execute(&targets, &stop, &shared));
+    let job = exec
+        .pool
+        .spawn(move || execute(&targets, review.restore_point, &stop, &shared));
     let ui = exec.bulk.clone();
     exec.tasks.spawn(async move {
         while ui.running() {
@@ -696,8 +716,8 @@ fn plain_note(message: &str, language: &str) -> String {
     if message.starts_with("restore point ") {
         return phrase(
             language,
-            "Windows couldn't make a restore point, so nothing was uninstalled. Turn on System Protection for this drive in Windows, then try again.",
-            "Windows konnte keinen Wiederherstellungspunkt erstellen, daher wurde nichts deinstalliert. Aktivieren Sie in Windows den Computerschutz für dieses Laufwerk und versuchen Sie es erneut.",
+            "Windows couldn't make a restore point, so nothing was uninstalled. Turn on System Protection for this drive in Windows, or uninstall without a restore point.",
+            "Windows konnte keinen Wiederherstellungspunkt erstellen, daher wurde nichts deinstalliert. Aktivieren Sie in Windows den Computerschutz für dieses Laufwerk oder deinstallieren Sie ohne Wiederherstellungspunkt.",
         )
         .to_owned();
     }
@@ -908,17 +928,7 @@ impl Programs {
                 let mut side = column()
                     .w_full()
                     .gap(space::PANEL)
-                    .child(promise(
-                        "archive-restore",
-                        self.t(
-                            "One restore point first",
-                            "Zuerst ein Wiederherstellungspunkt",
-                        ),
-                        self.t(
-                            "It covers the whole list. If Windows can't make it, nothing starts.",
-                            "Er gilt für die ganze Liste. Kann Windows ihn nicht erstellen, startet nichts.",
-                        ),
-                    ))
+                    .child(self.restore_point_choice(exec, review.restore_point))
                     .child(promise(
                         "scan-search",
                         self.t("Leftovers after", "Danach die Reste"),
@@ -1117,6 +1127,69 @@ impl Programs {
                         .child(self.side_pane(side, "bulk-summary")),
                 ),
         )
+    }
+
+    fn restore_point_choice(&self, exec: &Rc<DesktopExec>, wanted: bool) -> View {
+        let c = colors();
+        let label = self.t(
+            "Create a Windows restore point first",
+            "Zuerst einen Wiederherstellungspunkt erstellen",
+        );
+        let mut mark = row()
+            .size(19., 19.)
+            .shrink_0()
+            .rounded(5.)
+            .items_center()
+            .justify_center()
+            .border(1.)
+            .border_color(rgb(if wanted { c.accent } else { c.muted }))
+            .bg(rgb(if wanted { c.accent } else { c.surface }));
+        if wanted {
+            mark = mark.child(icon("check", c.on_accent(), 14.));
+        }
+        let ui = exec.bulk.clone();
+        let status = exec.status.clone();
+        button()
+            .id("bulk-restore-point")
+            .w_full()
+            .p(0.)
+            .border(0.)
+            .bg(rgba(0))
+            .items_start()
+            .hover(|s| s.bg(rgba(0)))
+            .role(Role::CheckBox)
+            .checked_when(move || wanted)
+            .accessible_label(label)
+            .child(
+                row()
+                    .w_full()
+                    .gap(space::GROUP)
+                    .items_start()
+                    .child(mark)
+                    .child(titled(
+                        label,
+                        if wanted {
+                            self.t(
+                                "It covers the whole list. If Windows can't make it, nothing starts.",
+                                "Er gilt für die ganze Liste. Kann Windows ihn nicht erstellen, startet nichts.",
+                            )
+                        } else {
+                            self.t(
+                                "Off. It takes a little longer, and helps if Windows itself has problems afterwards.",
+                                "Aus. Dauert etwas länger und hilft, falls Windows danach selbst Probleme hat.",
+                            )
+                        },
+                    )),
+            )
+            .on_click(move || {
+                if ui.set_restore_point(!wanted) && crate::fixture::current().is_none() {
+                    let mut settings = wcleaner_core::settings::load_settings();
+                    settings.restore_point_before_uninstall = !wanted;
+                    if let Err(error) = wcleaner_core::settings::save_settings(&settings) {
+                        status.set(error);
+                    }
+                }
+            })
     }
 
     fn icon_row(&self, entry: &InstallEntry) -> InventoryRow {
@@ -1389,21 +1462,25 @@ fn promise(glyph: &str, title: &str, detail: &str) -> View {
         .gap(space::GROUP)
         .items_start()
         .child(icon(glyph, c.accent, 18.))
+        .child(titled(title, detail))
+}
+
+fn titled(title: &str, detail: &str) -> View {
+    let c = colors();
+    column()
+        .grow()
+        .flex_basis(0.)
+        .min_w(0.)
+        .items_start()
+        .gap(space::TIGHT)
         .child(
-            column()
-                .grow()
-                .flex_basis(0.)
-                .min_w(0.)
-                .gap(space::TIGHT)
-                .child(
-                    text(title.to_owned())
-                        .text_size(scaled_font(13.))
-                        .font_weight(600)
-                        .text_color(rgb(c.primary))
-                        .text_wrap(true),
-                )
-                .child(note(detail, c.secondary)),
+            text(title.to_owned())
+                .text_size(scaled_font(13.))
+                .font_weight(600)
+                .text_color(rgb(c.primary))
+                .text_wrap(true),
         )
+        .child(note(detail, c.secondary))
 }
 
 /// The action bar for Programs: a summary and its buttons.
@@ -1775,6 +1852,7 @@ mod tests {
                 query: String::new(),
             },
             items,
+            restore_point: false,
             approved: None,
         });
         ui
@@ -1819,6 +1897,20 @@ mod tests {
         assert_eq!(ids.collect::<Vec<_>>(), ["one", "two"]);
         assert_eq!(job[0].unsigned.as_deref(), Some("ab"));
         assert_eq!(job[1].unsigned, None);
+    }
+
+    #[test]
+    fn a_restore_point_is_a_choice_and_changing_it_takes_the_approval_back() {
+        use wcleaner_engine::RestorePointFallbackPolicy::{NotRequested, RequireVerifiedNew};
+        assert!(!wcleaner_core::settings::UiSettings::default().restore_point_before_uninstall);
+        assert_eq!(crate::restore_point_policy(false), NotRequested);
+        assert_eq!(crate::restore_point_policy(true), RequireVerifiedNew);
+        let runtime = zgx::reactive::Runtime::new();
+        let ui = ui(&runtime, vec![item("one", ready())]);
+        assert!(ui.approve());
+        assert!(ui.set_restore_point(true));
+        let review = review(&ui);
+        assert!(review.restore_point && review.approved.is_none());
     }
 
     #[test]

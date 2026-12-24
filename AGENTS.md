@@ -18,7 +18,7 @@ These instructions apply to the entire repository.
 
 ## Protect the machine
 
-- Discovery and preview are read-only. Keep the UI unelevated. Use an authenticated, short-lived helper for specific approved operations only. Never expose arbitrary elevated command execution.
+- Discovery and preview are read-only. Keep the UI unelevated. Use an authenticated, short-lived helper for specific approved operations only. The desktop may keep one standby helper with admin rights while its window is open; it can only start that short-lived helper. Never expose arbitrary elevated command execution.
 - Show target identity, ownership evidence, account scope, and proposed changes. Invalidate approval when scope changes. Revalidate targets before mutation; skip ambiguous, shared, protected, or redirected items rather than guessing.
 - For recoverable cleanup, verify backups and journal actions before changing anything. Stop if required recovery is unavailable. Make retries and restart recovery safe to repeat. Do not imply that restoring leftovers reverses a vendor uninstall.
 - Junk files are the exception to backups: approved ones are deleted for good, only while size and time still match the review, and the review says so.

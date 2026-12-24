@@ -1,6 +1,6 @@
 # Restore point preflight guide
 
-Standard uninstall execution attempts to create a Windows System Restore point before mutation. This is a safety net, not a guarantee that an uninstall can be completely reversed.
+In the app, tick **Create a Windows restore point first** in the uninstall review. It is off until you turn it on, and WCleaner remembers your choice. The command line always tries to create one. A restore point is a safety net, not a guarantee that an uninstall can be completely reversed.
 
 ## How preflight behaves
 

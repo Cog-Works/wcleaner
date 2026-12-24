@@ -91,9 +91,10 @@ snapshot of the displayed projection.
    and the exact unsigned files in it. Removing a program, searching, leaving
    the page or a new inventory takes it back.
 3. **Uninstall.** A separate button, available one second after approving so
-   that a double click can't do both. Held keys are ignored. WCleaner creates
-   one verified restore point for the whole list first. If Windows can't make
-   it, nothing starts.
+   that a double click can't do both. Held keys are ignored. If the
+   review's restore point box is ticked, WCleaner creates one verified restore
+   point for the whole list first, and nothing starts if Windows can't make it.
+   The box is off by default, remembered, and part of the approval.
 4. Programs are uninstalled one at a time through the same journaled operation
    as the CLI. One that fails is reported and the next one still runs.
    **Stop after this app** can't take back an uninstaller that has started.
