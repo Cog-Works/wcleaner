@@ -35,6 +35,12 @@ class InnoPreviewContract(unittest.TestCase):
         self.assertEqual(entries[0].rsplit("Flags: ", 1)[1],
                          "postinstall nowait skipifsilent runasoriginaluser")
 
+    def test_the_setup_window_embeds_the_installer_built_just_before(self):
+        steps = ['"/DDrop=$innerDrop"', "$env:WCLEANER_INNER_SETUP = $inner",
+                 "--profile setup --locked", "check_inno_setup.py --window $output $inner"]
+        places = [RUNNER.index(step) for step in steps]
+        self.assertEqual(places, sorted(places))
+
 
 if __name__ == "__main__":
     unittest.main()

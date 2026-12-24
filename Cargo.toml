@@ -15,6 +15,7 @@ members = [
     "apps/cli",
     "apps/desktop",
     "apps/elevated-worker",
+    "apps/setup",
     "crates/core",
     "crates/cleanup",
     "crates/fixtures",
@@ -25,6 +26,7 @@ members = [
     "crates/parity-audit",
     "crates/scanner",
     "crates/storage",
+    "crates/sunrise",
     "crates/trace-library",
     "crates/tracing",
     "crates/windows",
@@ -57,6 +59,7 @@ wcleaner-exporters = { path = "crates/exporters" }
 wcleaner-fixtures = { path = "crates/fixtures" }
 wcleaner-scanner = { path = "crates/scanner" }
 wcleaner-storage = { path = "crates/storage" }
+wcleaner-sunrise = { path = "crates/sunrise" }
 wcleaner-trace-library = { path = "crates/trace-library" }
 wcleaner-tracing = { path = "crates/tracing" }
 wcleaner-windows = { path = "crates/windows" }
@@ -100,3 +103,9 @@ accesskit_consumer = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a0
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+# The setup window is downloaded together with the installer it embeds.
+[profile.setup]
+inherits = "dist"
+opt-level = "s"
+strip = true

@@ -4,6 +4,11 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    compile("wcleaner.rc");
+}
+
+/// `script` is relative to the installer folder, or absolute.
+pub fn compile(script: &str) {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -16,7 +21,7 @@ fn main() {
         let mut rc =
             find_msvc_tools::find(&target, "rc.exe").unwrap_or_else(|| Command::new("rc.exe"));
         let object = out.join("wcleaner.res");
-        rc.args(["/nologo", "/fo"]).arg(&object).arg("wcleaner.rc");
+        rc.args(["/nologo", "/fo"]).arg(&object).arg(script);
         (rc, object)
     } else {
         let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -32,8 +37,7 @@ fn main() {
                 .args(["--preprocessor-arg=-E", "--preprocessor-arg=-xc"]);
         }
         let object = out.join("wcleaner.o");
-        rc.args(["-i", "wcleaner.rc", "-O", "coff", "-o"])
-            .arg(&object);
+        rc.args(["-i", script, "-O", "coff", "-o"]).arg(&object);
         (rc, object)
     };
 

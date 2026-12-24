@@ -33,6 +33,7 @@ mod leftovers;
 mod person;
 mod recycle_bin;
 mod restore_point;
+mod setup;
 mod store_app_inventory;
 mod store_app_operations;
 pub use elevation::{
@@ -50,6 +51,7 @@ pub use leftovers::{
 pub use person::signed_in_first_name;
 pub use recycle_bin::WindowsRecycleBinIo;
 pub use restore_point::*;
+pub use setup::*;
 pub use store_app_inventory::*;
 pub use store_app_operations::*;
 
