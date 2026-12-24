@@ -148,7 +148,8 @@
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
     <symbol id="i-registry" viewBox="0 0 24 24"><path d="M10 2v2"/><path d="M14 2v2"/><rect width="16" height="16" x="4" y="4" rx="2"/><path d="M8 12h8"/><path d="M8 16h5"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
-    <symbol id="i-tag" viewBox="0 0 24 24"><path d="M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></symbol>
@@ -293,36 +294,61 @@
     </section>
 
     <section class="section wrap" id="changelog" aria-labelledby="changelog-title">
-      <h2 class="title" id="changelog-title">Built in the open. <span>Every commit, test and release is public.</span></h2>
-      <div class="chart">
-        <div class="chart-head">
-          <div><h3>Commits and automated tests</h3><p>Running totals, December 13 to 24, 2026</p></div>
-          <div class="legend">
-            <div class="tests"><i></i>Automated tests<b>1,186</b></div>
-            <div><i></i>Commits<b>843</b></div>
-          </div>
+      <h2 class="title" id="changelog-title">Built in the open. <span>35 updates and counting.</span></h2>
+      <div class="updates">
+        <!-- site.js draws the chart from this list, oldest first. Without JavaScript, the list is shown. -->
+        <ol class="update-list" id="update-list">
+          <li><time datetime="2026-12-14T21:48:00Z">Dec 14, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/67">Office and Windows history</a><p>Clear recent-file lists that Office and Windows keep.</p></li>
+          <li><time datetime="2026-12-14T21:51:00Z">Dec 14, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/68">Browser history, one profile at a time</a><p>Clean one browser profile and leave the others alone.</p></li>
+          <li><time datetime="2026-12-15T00:35:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/72">Windows Apps</a><p>See your own Store apps apart from the ones added for every account.</p></li>
+          <li><time datetime="2026-12-15T02:49:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/74">Reset or remove Store apps</a><p>Choose whether a change affects only you or everyone on the PC.</p></li>
+          <li><time datetime="2026-12-15T04:10:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/76">Review leftovers before cleanup</a><p>Check files and registry keys in separate lists and pick what goes.</p></li>
+          <li><time datetime="2026-12-15T04:11:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/75">Windows Tools</a><p>Open built-in Windows tools, with their side effects explained first.</p></li>
+          <li><time datetime="2026-12-15T04:46:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/78">Cleanup that survives a restart</a><p>Every item is backed up first, and an interrupted cleanup can continue.</p></li>
+          <li><time datetime="2026-12-15T08:28:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/80">Verified restore points</a><p>A restore point is checked before an uninstaller runs.</p></li>
+          <li><time datetime="2026-12-15T08:50:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/81">Full registry backups</a><p>Back up whole registry hives and rehearse the recovery.</p></li>
+          <li><time datetime="2026-12-15T09:03:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/82">Safer file quarantine</a><p>A file is compared with its backup before it is removed.</p></li>
+          <li><time datetime="2026-12-15T19:02:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/88">Backup Manager</a><p>Restore everything from an operation, or only the parts you choose.</p></li>
+          <li><time datetime="2026-12-15T20:37:00Z">Dec 15, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/89">Find what broken uninstalls left</a><p>Look for remains of programs that Windows no longer lists.</p></li>
+          <li><time datetime="2026-12-16T00:55:00Z">Dec 16, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/91">Hunter Mode picker</a><p>Point at a window, shortcut or tray icon to find its program.</p></li>
+          <li><time datetime="2026-12-16T02:52:00Z">Dec 16, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/94">Suggestions from past traces</a><p>Your own recorded installs help identify leftovers.</p></li>
+          <li><time datetime="2026-12-16T08:20:00Z">Dec 16, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/98">A steadier picker</a><p>Closing an app from the picker no longer holds up the window.</p></li>
+          <li><time datetime="2026-12-16T09:58:00Z">Dec 16, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/99">Installation tracing</a><p>Follow an installer and record the files and keys it changes.</p></li>
+          <li><time datetime="2026-12-16T11:27:00Z">Dec 16, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/102">Trace library</a><p>Keep recorded installs and work with them in the desktop app.</p></li>
+          <li><time datetime="2026-12-16T12:33:00Z">Dec 16, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/103">Uninstall from a trace</a><p>Review exactly which recorded changes to reverse.</p></li>
+          <li><time datetime="2026-12-16T17:05:00Z">Dec 16, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/109">Export your app list</a><p>Save inventories and traces without overwriting existing files.</p></li>
+          <li><time datetime="2026-12-16T19:51:00Z">Dec 16, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/116">Free-space wipe review</a><p>See the drive and its type before a wipe that cannot be undone.</p></li>
+          <li><time datetime="2026-12-16T23:32:00Z">Dec 16, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/118">Make it yours</a><p>Choose the interface font, and import or export your settings.</p></li>
+          <li><time datetime="2026-12-17T00:34:00Z">Dec 17, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/119">Updates in Settings</a><p>Check for signed updates and confirm before anything installs.</p></li>
+          <li><time datetime="2026-12-17T03:38:00Z">Dec 17, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/114">The Precision redesign</a><p>A new window, sidebar, program table and review dialogs.</p></li>
+          <li><time datetime="2026-12-17T13:01:00Z">Dec 17, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/121">Sweep and native motion</a><p>The storage chart, calmer animation and reduced-motion support.</p></li>
+          <li><time datetime="2026-12-18T07:59:00Z">Dec 18, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.5">Version 1.2.5</a><p>The first public preview for Windows x64.</p></li>
+          <li><time datetime="2026-12-18T16:15:00Z">Dec 18, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/138">Faster scans and lists</a><p>Less repeated work, with slow jobs moved off the window.</p></li>
+          <li><time datetime="2026-12-18T16:43:00Z">Dec 18, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.6">Version 1.2.6</a><p>Scans run in the background so the window stays responsive.</p></li>
+          <li><time datetime="2026-12-19T06:36:00Z">Dec 19, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/139">Fixes from hands-on testing</a><p>An uninstall counts as done only once the program is confirmed gone.</p></li>
+          <li><time datetime="2026-12-19T07:01:00Z">Dec 19, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.7">Version 1.2.7</a><p>Safer cleanup and uninstall, with a clearer light theme.</p></li>
+          <li><time datetime="2026-12-24T04:42:00Z">Dec 24, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/140">Stricter cleanup checks</a><p>Protected and shared items inside a folder stay out of automatic cleanup.</p></li>
+          <li><time datetime="2026-12-24T07:04:19Z">Dec 24, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/143">Complete updates only</a><p>An interrupted download never leaves a partial update behind.</p></li>
+          <li><time datetime="2026-12-24T07:04:33Z">Dec 24, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/144">Firefox history cleaning</a><p>Works on ordinary Firefox profiles, and refuses while Firefox is open.</p></li>
+          <li><time datetime="2026-12-24T07:04:45Z">Dec 24, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/145">Clear reasons when a scan stops short</a><p>If a folder is too large to scan fully, WCleaner says why nothing is removed.</p></li>
+          <li><time datetime="2026-12-24T07:04:52Z">Dec 24, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/146">Unsigned uninstaller warning</a><p>See a warning first, then decide whether to continue.</p></li>
+          <li><time datetime="2026-12-24T09:16:00Z">Dec 24, 2026</time> <a href="https://github.com/Cog-Works/wcleaner/pull/147">Restart before leftovers</a><p>When an uninstall needs a restart, the leftover review waits for it.</p></li>
+        </ol>
+        <div class="scrubber" id="scrubber" role="slider" tabindex="0" aria-label="Update" aria-valuemin="1" hidden>
+          <canvas aria-hidden="true"></canvas>
+          <p class="cursor-label"><b></b> <span></span></p>
         </div>
-        <!-- site.js draws the chart from this table and from the releases below it. -->
-        <div class="plot" id="plot" hidden></div>
-        <template id="tag-icon"><svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg></template>
-        <div id="totals"><table class="data">
-          <caption class="sr-only">Commits and automated tests on the main branch at the end of each day</caption>
-          <thead><tr><th scope="col">Day</th><th scope="col">Automated tests</th><th scope="col">Commits</th></tr></thead>
-          <tbody>
-            <tr><th scope="row"><time datetime="2026-12-13">Dec 13</time></th><td>248</td><td>185</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-14">Dec 14</time></th><td>514</td><td>522</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-15">Dec 15</time></th><td>732</td><td>647</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-16">Dec 16</time></th><td>901</td><td>779</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-17">Dec 17</time></th><td>1,019</td><td>828</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-18">Dec 18</time></th><td>1,030</td><td>836</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-19">Dec 19</time></th><td>1,039</td><td>837</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-20">Dec 20</time></th><td>1,039</td><td>837</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-21">Dec 21</time></th><td>1,039</td><td>837</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-22">Dec 22</time></th><td>1,039</td><td>837</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-23">Dec 23</time></th><td>1,039</td><td>837</td></tr>
-            <tr><th scope="row"><time datetime="2026-12-24">Dec 24</time></th><td>1,186</td><td>843</td></tr>
-          </tbody>
-        </table></div>
+        <article class="update" id="update" hidden>
+          <div>
+            <time></time>
+            <h3><a></a></h3>
+            <p></p>
+          </div>
+          <div class="steps">
+            <button class="button square outline" type="button" aria-label="Older update"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg></button>
+            <button class="button square outline" type="button" aria-label="Newer update"><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+          </div>
+        </article>
       </div>
       <div class="releases">
         <article>
@@ -333,19 +359,19 @@
         </article>
         <article>
           <span class="badge">Version 1.2.7</span>
-          <h3><a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.7" data-release="2026-12-19" data-version="1.2.7">Safer cleanup and uninstall</a></h3>
+          <h3><a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.7">Safer cleanup and uninstall</a></h3>
           <p>An uninstall is reported as complete only after the app is confirmed gone. The light theme has stronger contrast.</p>
           <time datetime="2026-12-19">December 19, 2026</time>
         </article>
         <article>
           <span class="badge">Version 1.2.6</span>
-          <h3><a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.6" data-release="2026-12-18" data-version="1.2.6">Faster scans and lists</a></h3>
+          <h3><a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.6">Faster scans and lists</a></h3>
           <p>Scans run in the background so the window stays responsive.</p>
           <time datetime="2026-12-18">December 18, 2026</time>
         </article>
         <article>
           <span class="badge">Version 1.2.5</span>
-          <h3><a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.5" data-release="2026-12-18" data-version="1.2.5">First public preview</a></h3>
+          <h3><a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.5">First public preview</a></h3>
           <p>The first Windows x64 build anyone can download, with a standalone setup file.</p>
           <time datetime="2026-12-18">December 18, 2026</time>
         </article>
