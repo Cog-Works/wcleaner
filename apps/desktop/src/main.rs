@@ -1362,10 +1362,11 @@ pub(crate) fn execute_journaled_process_termination(
 /// automatic cleanup candidates exactly as the CLI forced-scan workflow
 /// does, and executes them through the same shared engine path with a
 /// typed plan recorded in the operation journal. Never a shell-out.
+/// The second value says why files were left out when the scan was incomplete.
 pub(crate) fn forced_scan_targets(
     entry: &InstallEntry,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> Vec<wcleaner_core::CleanupTarget> {
+) -> (Vec<wcleaner_core::CleanupTarget>, Option<String>) {
     let file_roots = wcleaner_windows::file_scan_roots_for_install(entry);
     let registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
     let intensity = wcleaner_core::ScanIntensity::Safe;
@@ -1394,7 +1395,10 @@ pub(crate) fn forced_scan_targets(
             },
         )
     };
-    wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report)
+    (
+        wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report),
+        wcleaner_scanner::file_cleanup_withheld_reason(&file_report),
+    )
 }
 
 /// Open one read-only history snapshot for a background poll task.
@@ -1422,7 +1426,7 @@ pub(crate) fn execute_journaled_forced_removal(
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     operation_id_slot: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 ) -> Result<String, String> {
-    let targets = forced_scan_targets(entry, None);
+    let (targets, files_withheld) = forced_scan_targets(entry, None);
     let actual_fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&targets);
     if actual_fingerprint != reviewed_fingerprint {
         return Err(format!(
@@ -1430,7 +1434,8 @@ pub(crate) fn execute_journaled_forced_removal(
         ));
     }
     if targets.is_empty() {
-        return Err("no automatic cleanup candidates — nothing safe to remove".into());
+        return Err(files_withheld
+            .unwrap_or_else(|| "no automatic cleanup candidates — nothing safe to remove".into()));
     }
     let user_sid = wcleaner_windows::current_user_sid()
         .ok_or_else(|| "current user SID unavailable".to_string())?;

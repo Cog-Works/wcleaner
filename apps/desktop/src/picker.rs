@@ -796,7 +796,7 @@ fn perform_action(
             // scan completes uncancelled.
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             *scan_cancel.borrow_mut() = Some(cancel.clone());
-            let outcome: SharedOutcome<(usize, String, Vec<String>)> =
+            let outcome: SharedOutcome<(usize, String, Vec<String>, Option<String>)> =
                 std::sync::Arc::new(std::sync::Mutex::new(None));
             let outcome_worker = outcome.clone();
             let id_worker = id.clone();
@@ -807,7 +807,8 @@ fn perform_action(
                         .iter()
                         .find(|entry| entry.stable_id == id_worker)
                         .map(|entry| {
-                            let targets = crate::forced_scan_targets(entry, Some(cancel.clone()));
+                            let (targets, files_withheld) =
+                                crate::forced_scan_targets(entry, Some(cancel.clone()));
                             if cancel.load(std::sync::atomic::Ordering::Acquire) {
                                 return Err("cancelled".to_string());
                             }
@@ -820,7 +821,7 @@ fn perform_action(
                                 .take(4)
                                 .map(wcleaner_core::cleanup_target_identity)
                                 .collect::<Vec<_>>();
-                            Ok((targets.len(), fingerprint, sample))
+                            Ok((targets.len(), fingerprint, sample, files_withheld))
                         })
                         .unwrap_or_else(|| Err("install entry vanished".to_string())),
                 };
@@ -842,11 +843,24 @@ fn perform_action(
                     let result = outcome_poll.lock().unwrap().clone();
                     if let Some(result) = result {
                         match result {
-                            Ok((count, fingerprint, sample)) => {
-                                let detail = format!(
+                            Ok((0, _, _, files_withheld)) => {
+                                // Nothing to confirm: say why instead of arming
+                                // a removal of zero targets.
+                                let text = files_withheld.unwrap_or_else(|| {
+                                    "Forced scan found nothing that is safe to remove automatically"
+                                        .into()
+                                });
+                                log_action("forced_scan_empty", &text);
+                                state_poll.set(PickerState::ActionOutcome { text });
+                            }
+                            Ok((count, fingerprint, sample, files_withheld)) => {
+                                let mut detail = format!(
                                     "{count} approved targets fingerprint {fingerprint}; first targets: {}",
                                     sample.join(" | ")
                                 );
+                                if let Some(reason) = files_withheld {
+                                    detail = format!("{reason} {detail}");
+                                }
                                 log_action("forced_targets", &detail);
                                 log_action(
                                     "forced_scan_readonly",
