@@ -296,7 +296,8 @@ fn spawn_vendor_child(
 ) -> Result<(std::process::Child, Option<JobProcessObservation>), String> {
     use std::os::windows::process::CommandExt as _;
 
-    wcleaner_windows::revalidate_vendor_uninstall_invocation(invocation)?;
+    // Held until this returns: nobody can swap the program before it starts.
+    let _pinned = wcleaner_windows::revalidate_vendor_uninstall_invocation(invocation)?;
     let job = observe_process_tree.then(create_vendor_job).flatten();
     let mut command = std::process::Command::new(&invocation.program);
     command
@@ -2984,23 +2985,99 @@ fn handle_ipc_connection(stream: TcpStream, expected_secret: &str) -> anyhow::Re
     }
 }
 
-fn serve_authenticated_ipc(secret_path: &std::path::Path) -> anyhow::Result<()> {
-    let secret_contents =
-        std::fs::read_to_string(secret_path).context("failed to read IPC secret")?;
-    let expected_secret = secret_contents
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if expected_secret.len() < 32 {
-        anyhow::bail!("IPC secret is absent or too short");
+/// The file that carries the session secret here and the port back.
+///
+/// It lies in a folder of the user, and this process may have admin rights. So
+/// the file is opened once, never through a link, and must hold a secret and
+/// nothing else before it is written to or deleted.
+struct SecretFile {
+    file: std::fs::File,
+    secret: String,
+}
+
+impl SecretFile {
+    fn open(path: &std::path::Path) -> anyhow::Result<Self> {
+        use std::io::Read as _;
+        use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
+        use windows::Win32::{
+            Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE},
+            Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+                GetFileInformationByHandle,
+            },
+        };
+
+        let mut file = std::fs::OpenOptions::new()
+            .access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .context("failed to open IPC secret")?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` owns a live handle and `info` is writable for the call.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+            .context("failed to identify IPC secret")?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0)
+            != 0
+            || info.nNumberOfLinks != 1
+        {
+            anyhow::bail!("IPC secret must be a regular file with one name");
+        }
+        let mut contents = String::new();
+        (&mut file)
+            .take(256)
+            .read_to_string(&mut contents)
+            .context("failed to read IPC secret")?;
+        let secret = contents.trim_end_matches(['\r', '\n']);
+        if !(32..=128).contains(&secret.len())
+            || !secret
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            anyhow::bail!("IPC secret is absent, too short, or not a secret");
+        }
+        let secret = secret.to_string();
+        Ok(Self { file, secret })
     }
 
+    fn publish_port(&mut self, port: u16) -> std::io::Result<()> {
+        use std::io::{Seek as _, Write as _};
+        self.file.rewind()?;
+        self.file
+            .write_all(format!("{}\n{port}\n", self.secret).as_bytes())
+    }
+}
+
+impl Drop for SecretFile {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+            },
+        };
+        let delete = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `file` owns a live handle with DELETE access, and `delete` is
+        // the structure that FileDispositionInfo names, for the whole call.
+        let _ = unsafe {
+            SetFileInformationByHandle(
+                HANDLE(self.file.as_raw_handle()),
+                FileDispositionInfo,
+                (&raw const delete).cast(),
+                std::mem::size_of_val(&delete) as u32,
+            )
+        };
+    }
+}
+
+fn serve_authenticated_ipc(secret_path: &std::path::Path) -> anyhow::Result<()> {
+    let mut secret_file = SecretFile::open(secret_path)?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .context("failed to bind loopback IPC listener")?;
     let port = listener.local_addr()?.port();
-    std::fs::write(secret_path, format!("{expected_secret}\n{port}\n"))
+    secret_file
+        .publish_port(port)
         .context("failed to publish IPC port")?;
 
     listener
@@ -3012,24 +3089,20 @@ fn serve_authenticated_ipc(secret_path: &std::path::Path) -> anyhow::Result<()> 
             Ok(accepted) => break accepted,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() >= accept_deadline {
-                    let _ = std::fs::remove_file(secret_path);
                     anyhow::bail!("timed out waiting for IPC client");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(error) => {
-                let _ = std::fs::remove_file(secret_path);
-                return Err(error).context("failed to accept loopback IPC client");
-            }
+            Err(error) => return Err(error).context("failed to accept loopback IPC client"),
         }
     };
     if !peer.ip().is_loopback() {
-        let _ = std::fs::remove_file(secret_path);
         anyhow::bail!("IPC client was not loopback");
     }
-    let result = handle_ipc_connection(stream, &expected_secret);
-    let _ = std::fs::remove_file(secret_path);
-    result
+    // The client has read it. The secret need not stay on disk any longer.
+    let expected_secret = secret_file.secret.clone();
+    drop(secret_file);
+    handle_ipc_connection(stream, &expected_secret)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -3767,6 +3840,36 @@ mod tests {
             include_descendants: true,
             post_install_capture_seconds: 0,
         }
+    }
+
+    #[test]
+    fn secret_file_accepts_only_a_secret_and_never_touches_anything_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.secret");
+        let secret = "a".repeat(64);
+
+        for other in [
+            "short",
+            "[settings]\nimportant = true, and long enough to pass\n",
+        ] {
+            std::fs::write(&path, other).unwrap();
+            assert!(SecretFile::open(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+        }
+        std::fs::write(&path, format!("{secret}\n")).unwrap();
+        let second = temp.path().join("second name");
+        std::fs::hard_link(&path, &second).unwrap();
+        assert!(SecretFile::open(&path).is_err());
+        std::fs::remove_file(&second).unwrap();
+
+        let mut file = SecretFile::open(&path).unwrap();
+        file.publish_port(4321).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{secret}\n4321\n")
+        );
+        drop(file);
+        assert!(!path.exists());
     }
 
     #[test]

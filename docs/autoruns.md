@@ -21,6 +21,8 @@ Live evidence on Windows Server 2022 Standard x64:
 Safety and recovery boundaries:
 
 - Registry startup rollback uses selective registry-value backup restoration. Startup-folder rollback restores the quarantined exact file. Service reversal uses journaled binary/start-type evidence; task reversal uses journaled task XML/state evidence. There is not yet a single high-level one-click Autoruns undo command that replays those records automatically.
+- A service is registered with its program path in quotes, so Windows cannot start another program such as `C:\Program.exe` instead.
+- Task names and folders with `*`, `?`, `[` or `]` are refused, because the Windows task commands read them as patterns that could match another task.
 - Service deletion while a service is stopping is honestly reported as `marked_for_deletion` rather than fully deleted.
 - Machine-wide startup-folder addition is not supported; the per-user startup folder is required.
 - Standard-user interactive UAC denial/prompt behavior, reboot persistence, multi-user isolation, and resettable-VM negative-control repetition remain platform qualification evidence rather than locally repeated destructive tests.

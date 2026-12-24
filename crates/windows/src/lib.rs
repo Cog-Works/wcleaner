@@ -6879,6 +6879,40 @@ fn win_verify_trust_close(
     let _ = win_verify_trust_call(data, action);
 }
 
+/// Asks again about a signature that verified, this time with the revocation
+/// lists that Windows already keeps on this computer. Nothing is downloaded,
+/// so only a definite answer counts: a missing list proves nothing.
+fn revoked_code(
+    data: &windows_sys::Win32::Security::WinTrust::WINTRUST_DATA,
+    action: &mut windows_sys::core::GUID,
+) -> Option<i32> {
+    use windows_sys::Win32::Security::WinTrust::{
+        WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+        WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_VERIFY,
+    };
+    let mut data = *data;
+    data.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+    data.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | WTD_CACHE_ONLY_URL_RETRIEVAL;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    data.hWVTStateData = std::ptr::null_mut();
+    let code = win_verify_trust_call(&mut data, action);
+    win_verify_trust_close(&mut data, action);
+    (signature_status(code as u32) == "Revoked").then_some(code)
+}
+
+fn signature_status(code: u32) -> &'static str {
+    match code {
+        0 => "Valid",
+        0x800B_0100 => "NotSigned",
+        0x8009_6010 => "HashMismatch",
+        0x800B_0111 => "Distrusted",
+        // CRYPT_E_REVOKED and CERT_E_REVOKED.
+        0x8009_2010 | 0x800B_010C => "Revoked",
+        0x800B_0004 => "NotTrusted",
+        _ => "Invalid",
+    }
+}
+
 fn win_verify_trust_thumbprint(state: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
     use windows_sys::Win32::Security::Cryptography::{
         CERT_SHA1_HASH_PROP_ID, CertGetCertificateContextProperty,
@@ -7042,9 +7076,12 @@ fn win_verify_catalog_signature(
                         dwProvFlags: WTD_REVOCATION_CHECK_NONE,
                         ..Default::default()
                     };
-                    let code = win_verify_trust_call(&mut trust_data, action);
+                    let mut code = win_verify_trust_call(&mut trust_data, action);
                     let thumbprint = win_verify_trust_thumbprint(trust_data.hWVTStateData);
                     win_verify_trust_close(&mut trust_data, action);
+                    if code == 0 {
+                        code = revoked_code(&trust_data, action).unwrap_or(code);
+                    }
                     outcome = Some((code, thumbprint));
                 }
                 // SAFETY: `catalog_context` was returned by
@@ -7098,9 +7135,14 @@ pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSign
         dwProvFlags: WTD_REVOCATION_CHECK_NONE,
         ..Default::default()
     };
-    let embedded_code = win_verify_trust_call(&mut data, &mut action) as u32;
+    let mut embedded_code = win_verify_trust_call(&mut data, &mut action) as u32;
     let mut signer_thumbprint = win_verify_trust_thumbprint(data.hWVTStateData);
     win_verify_trust_close(&mut data, &mut action);
+    if embedded_code == 0
+        && let Some(code) = revoked_code(&data, &mut action)
+    {
+        embedded_code = code as u32;
+    }
 
     // Windows system binaries (and some legacy vendor launchers) are catalog
     // signed rather than carrying an embedded signature. WinVerifyTrust only
@@ -7119,18 +7161,9 @@ pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSign
         embedded_code
     };
     let valid = verify_code == 0;
-    let status = match verify_code {
-        0 => "Valid",
-        0x800B_0100 => "NotSigned",
-        0x8009_6010 => "HashMismatch",
-        0x800B_0111 => "Distrusted",
-        0x8009_2010 => "Revoked",
-        0x800B_0004 => "NotTrusted",
-        _ => "Invalid",
-    };
     Ok(AuthenticodeSignature {
         valid,
-        status: status.to_string(),
+        status: signature_status(verify_code).to_string(),
         signer_thumbprint,
     })
 }
@@ -8647,6 +8680,20 @@ fn sha256_open_file_hex(file: &mut std::fs::File) -> Result<String, String> {
 /// [`validate_vendor_executable_trust`] or
 /// [`revalidate_vendor_uninstall_invocation`].
 pub fn bind_vendor_executable(program: &str) -> Result<VendorExecutableBinding, String> {
+    open_vendor_executable(program).map(|(binding, _)| binding)
+}
+
+/// A checked program that nobody can change, replace or move while this is
+/// held. Keep it until Windows has started the program.
+#[derive(Debug)]
+#[must_use = "the program can be swapped as soon as this is dropped"]
+pub struct PinnedVendorProgram {
+    _file: std::fs::File,
+}
+
+fn open_vendor_executable(
+    program: &str,
+) -> Result<(VendorExecutableBinding, PinnedVendorProgram), String> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -8678,7 +8725,7 @@ pub fn bind_vendor_executable(program: &str) -> Result<VendorExecutableBinding, 
     } else {
         signature.status
     };
-    Ok(VendorExecutableBinding {
+    let binding = VendorExecutableBinding {
         canonical_path: canonical_text,
         sha256: hash_after,
         signature_status,
@@ -8687,7 +8734,8 @@ pub fn bind_vendor_executable(program: &str) -> Result<VendorExecutableBinding, 
         file_index_high: identity_before.1,
         file_index_low: identity_before.2,
         size_bytes: identity_before.3,
-    })
+    };
+    Ok((binding, PinnedVendorProgram { _file: file }))
 }
 
 /// Whether a Windows program carries embedded signature data, valid or not.
@@ -8768,8 +8816,8 @@ pub fn validate_vendor_executable_trust(
 
 pub fn revalidate_vendor_uninstall_invocation(
     invocation: &VendorUninstallInvocation,
-) -> Result<(), String> {
-    let current = bind_vendor_executable(&invocation.program).map_err(|error| {
+) -> Result<PinnedVendorProgram, String> {
+    let (current, pinned) = open_vendor_executable(&invocation.program).map_err(|error| {
         format!("vendor executable failed pre-launch trust revalidation: {error}")
     })?;
     if current != invocation.executable {
@@ -8779,7 +8827,10 @@ pub fn revalidate_vendor_uninstall_invocation(
         );
     }
     validate_vendor_executable_trust(&current, invocation.approved_unsigned_sha256.as_deref())
-        .map_err(|error| format!("vendor executable failed pre-launch trust revalidation: {error}"))
+        .map_err(|error| {
+            format!("vendor executable failed pre-launch trust revalidation: {error}")
+        })?;
+    Ok(pinned)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -8857,7 +8908,7 @@ pub fn launch_vendor_maintenance_program(
     } else {
         return Err("maintenance program path is not absolute".into());
     };
-    let binding = bind_vendor_executable(&executable).map_err(|error| {
+    let (binding, _pinned) = open_vendor_executable(&executable).map_err(|error| {
         format!("maintenance program failed pre-launch trust validation: {error}")
     })?;
     validate_vendor_executable_trust(&binding, None).map_err(|error| {
@@ -9807,7 +9858,8 @@ pub fn launch_authenticated_worker_session(
     let secret = ipc_random_hex(32)?;
     let unique = ipc_random_hex(8)?;
     let secret_path = std::env::temp_dir().join(format!("wcleaner-ipc-{unique}.secret"));
-    std::fs::write(&secret_path, format!("{secret}\n"))
+    std::fs::File::create_new(&secret_path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, format!("{secret}\n").as_bytes()))
         .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
 
     let result = (|| {
@@ -10833,6 +10885,10 @@ pub fn valid_scheduled_task_identity(task_path: &str, task_name: &str) -> bool {
         && !task_name.chars().any(|character| character.is_control())
         && !task_path.chars().any(|character| character.is_control())
         && !task_name.contains(['/', '\\'])
+        // The Windows commands for tasks read these as a pattern, which could
+        // match a task that nobody approved.
+        && !task_name.contains(['*', '?', '[', ']'])
+        && !task_path.contains(['*', '?', '[', ']'])
 }
 
 pub trait ScheduledTaskIo {
@@ -11055,10 +11111,11 @@ pub fn validate_service_addition_input(
     }
     if binary_path.is_empty()
         || binary_path.len() > 1024
-        || binary_path.chars().any(|c| c.is_control())
+        || binary_path.chars().any(|c| c.is_control() || c == '"')
     {
         return Err(
-            "service binary path is empty, too long, or contains control characters".into(),
+            "service binary path is empty, too long, or contains quotes or control characters"
+                .into(),
         );
     }
     let binary = std::path::Path::new(binary_path);
@@ -11072,6 +11129,12 @@ pub fn validate_service_addition_input(
         return Err("service start type must be automatic (2), manual (3), or disabled (4)".into());
     }
     Ok(())
+}
+
+/// Without the quotes Windows would try `C:\Program.exe` first for a program
+/// in `C:\Program Files`, and run it with the rights of the service.
+fn service_command_line(binary_path: &str) -> String {
+    format!("\"{binary_path}\"")
 }
 
 pub fn create_service(
@@ -11091,7 +11154,7 @@ pub fn create_service(
         |value: &str| -> Vec<u16> { value.encode_utf16().chain(std::iter::once(0)).collect() };
     let name_wide = wide(service_name);
     let display_wide = wide(display_name);
-    let binary_wide = wide(binary_path);
+    let binary_wide = wide(&service_command_line(binary_path));
     let manager = ServiceHandleGuard(
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
             .map_err(|error| format!("service control manager unavailable: {error}"))?,
@@ -11221,6 +11284,11 @@ pub fn remove_scheduled_task(
 ) -> Result<serde_json::Value, String> {
     if !valid_scheduled_task_identity(task_path, task_name) {
         return Err("scheduled task identity is invalid".into());
+    }
+    if let Some(reason) = scheduled_task_protection_reason(task_path, task_name) {
+        return Err(format!(
+            "scheduled task {task_path}{task_name} is protected as {reason}; removal is refused"
+        ));
     }
     let query = run_scheduled_task_powershell(
         "$task = Get-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH -ErrorAction Stop; if (@($task).Count -ne 1) { Write-Error 'task identity is not unique'; exit 3 }; Export-ScheduledTask -TaskName $env:WCLEANER_TASK_NAME -TaskPath $env:WCLEANER_TASK_PATH",
@@ -13507,7 +13575,45 @@ pub enum VaultSecurityError {
     Security(String),
 }
 
+/// Prepares a backup folder that only SYSTEM and administrators can open.
+///
+/// Any user can create folders in `C:\ProgramData`, so somebody could prepare a
+/// vault with backups of their own making before the first real one. Such a
+/// folder is moved aside, never used and never deleted.
 pub fn ensure_protected_backup_vault(vault: &std::path::Path) -> Result<(), VaultSecurityError> {
+    if ensure_protected_directory(vault)? || directory_is_empty(vault)? {
+        return Ok(());
+    }
+    let mut name = vault
+        .file_name()
+        .ok_or_else(|| VaultSecurityError::Security("backup vault has no folder name".into()))?
+        .to_os_string();
+    let unique = random_bytes(8).map_err(VaultSecurityError::Security)?;
+    name.push(format!(".untrusted-{}", wcleaner_core::hex_lower(&unique)));
+    std::fs::rename(vault, vault.with_file_name(name)).map_err(|error| {
+        VaultSecurityError::Security(format!(
+            "backup vault was prepared by another account and could not be moved aside: {error}"
+        ))
+    })?;
+    std::fs::create_dir(vault).map_err(|error| VaultSecurityError::Create(error.to_string()))?;
+    if ensure_protected_directory(vault)? || directory_is_empty(vault)? {
+        return Ok(());
+    }
+    Err(VaultSecurityError::Security(
+        "backup vault was prepared by another account".into(),
+    ))
+}
+
+fn directory_is_empty(path: &std::path::Path) -> Result<bool, VaultSecurityError> {
+    std::fs::read_dir(path)
+        .map(|mut entries| entries.next().is_none())
+        .map_err(|error| VaultSecurityError::Security(error.to_string()))
+}
+
+/// Creates the folder if needed and lets only SYSTEM and administrators open
+/// it. Returns whether one of them already owned it. If not, whatever is inside
+/// may come from somebody else.
+pub fn ensure_protected_directory(vault: &std::path::Path) -> Result<bool, VaultSecurityError> {
     // A protected directory reached through reparse indirection is not
     // protected at all: the ACL lands on the reparse target (or worse, the
     // creator swaps the link afterwards). This applies equally to junctions in
@@ -13638,9 +13744,50 @@ fn same_file_identity(
         && left.nFileIndexLow == right.nFileIndexLow
 }
 
+fn directory_owner_is_trusted(
+    directory: &DirectoryHandleGuard,
+) -> Result<bool, VaultSecurityError> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows::Win32::Security::{
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the handle is live and was opened with READ_CONTROL. Both output
+    // pointers are valid. `owner` points into `descriptor`, freed below.
+    let result = unsafe {
+        GetSecurityInfo(
+            directory.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        )
+    };
+    if result.0 != 0 {
+        return Err(VaultSecurityError::Security(
+            std::io::Error::from_raw_os_error(result.0 as i32).to_string(),
+        ));
+    }
+    // SAFETY: `owner` stays valid until `descriptor` is freed, exactly once.
+    unsafe {
+        let trusted = !owner.0.is_null()
+            && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
+                || IsWellKnownSid(owner, WinLocalSystemSid).as_bool());
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        Ok(trusted)
+    }
+}
+
 fn restrict_directory_to_system_and_administrators(
     path: &std::path::Path,
-) -> Result<(), VaultSecurityError> {
+) -> Result<bool, VaultSecurityError> {
     use windows::Win32::Foundation::{GENERIC_ALL, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
         ConvertStringSidToSidW, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
@@ -13659,6 +13806,7 @@ fn restrict_directory_to_system_and_administrators(
     // closed at the open or SetSecurityInfo boundary rather than half-applying.
     let _ = enable_process_privilege(windows::Win32::Security::SE_TAKE_OWNERSHIP_NAME);
     let (directory, identity) = open_directory_security_handle(path)?;
+    let trusted = directory_owner_is_trusted(&directory)?;
     let mut system_sid = windows::Win32::Security::PSID(std::ptr::null_mut());
     let mut administrators_sid = windows::Win32::Security::PSID(std::ptr::null_mut());
     // SAFETY: both output pointers reference distinct valid PSID values. The
@@ -13758,7 +13906,7 @@ fn restrict_directory_to_system_and_administrators(
             "protected directory identity changed during security application".into(),
         ));
     }
-    Ok(())
+    Ok(trusted)
 }
 
 pub fn validate_shortcut_creation_input(
@@ -14860,6 +15008,61 @@ mod registry_encoding_tests {
     }
 
     #[test]
+    fn vault_prepared_by_another_account_is_moved_aside() {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("vault");
+        std::fs::create_dir_all(vault.join("backups")).unwrap();
+        std::fs::write(vault.join("backups").join("planted.txt"), b"x").unwrap();
+        // Builtin Users stands in for an account without admin rights.
+        let done = std::process::Command::new("icacls")
+            .arg(&vault)
+            .args(["/setowner", "*S-1-5-32-545"])
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+
+        ensure_protected_backup_vault(&vault).unwrap();
+        assert!(directory_is_empty(&vault).unwrap());
+        let aside = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path != &vault)
+            .unwrap();
+        assert!(aside.join("backups").join("planted.txt").is_file());
+
+        // A vault of our own keeps its backups.
+        std::fs::write(vault.join("kept.txt"), b"x").unwrap();
+        ensure_protected_backup_vault(&vault).unwrap();
+        assert!(vault.join("kept.txt").is_file());
+    }
+
+    #[test]
+    fn service_programs_are_registered_in_quotes() {
+        assert_eq!(
+            service_command_line(r"C:\Program Files\Fixture\service.exe"),
+            r#""C:\Program Files\Fixture\service.exe""#
+        );
+        assert!(
+            validate_service_addition_input("Fixture", "Fixture", r#"C:\a" -x "b.exe"#, 3)
+                .unwrap_err()
+                .contains("quotes")
+        );
+    }
+
+    #[test]
+    fn both_revocation_codes_count_as_revoked() {
+        assert_eq!(signature_status(0x8009_2010), "Revoked");
+        assert_eq!(signature_status(0x800B_010C), "Revoked");
+        // A missing revocation list is not a revocation.
+        assert_ne!(signature_status(0x8009_2012), "Revoked");
+        assert_ne!(signature_status(0x8009_2013), "Revoked");
+        let system =
+            authenticode_signature(std::path::Path::new(&windows_installer_executable_path()))
+                .unwrap();
+        assert_eq!(system.status, "Valid");
+    }
+
+    #[test]
     fn protected_vault_rejects_junction_preplanting() {
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().join("target");
@@ -15156,6 +15359,18 @@ name"
         assert!(!valid_scheduled_task_identity(r"\Fixture\", ""));
         assert!(!valid_scheduled_task_identity("", "Fixture"));
         assert!(!valid_scheduled_task_identity(r"\Fixture\", "bad/name"));
+        for pattern in ["Foo*", "Fo?", "Foo[1]"] {
+            assert!(!valid_scheduled_task_identity(r"\Fixture\", pattern));
+            assert!(!valid_scheduled_task_identity(
+                &format!(r"\{pattern}\"),
+                "Fixture"
+            ));
+        }
+        assert!(
+            remove_scheduled_task(r"\Microsoft\Windows\Fixture\", "Fixture")
+                .unwrap_err()
+                .contains("protected")
+        );
     }
 
     #[test]
@@ -15291,7 +15506,23 @@ name"
         invocation.approved_unsigned_sha256 = Some("0".repeat(64));
         assert!(revalidate_vendor_uninstall_invocation(&invocation).is_err());
         invocation.approved_unsigned_sha256 = Some(sha256.clone());
-        revalidate_vendor_uninstall_invocation(&invocation).unwrap();
+        let pinned = revalidate_vendor_uninstall_invocation(&invocation).unwrap();
+
+        // Between this check and the launch nobody can swap the program, but
+        // Windows can start it.
+        assert!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&program)
+                .is_err()
+        );
+        assert!(std::fs::rename(&program, temp.path().join("other.exe")).is_err());
+        let started = std::process::Command::new(&program)
+            .arg("--list")
+            .output()
+            .unwrap();
+        assert!(started.status.success());
+        drop(pinned);
 
         // The same approval does not cover the file after it changes, even
         // when the changed file is resolved again.
@@ -15375,7 +15606,7 @@ name"
         assert_eq!(invocation.executable.signature_status, "Valid");
         assert!(invocation.executable.signer_thumbprint.is_some());
         assert_eq!(invocation.executable.sha256.len(), 64);
-        revalidate_vendor_uninstall_invocation(&invocation).unwrap();
+        drop(revalidate_vendor_uninstall_invocation(&invocation).unwrap());
 
         let mut tampered = std::fs::OpenOptions::new()
             .append(true)

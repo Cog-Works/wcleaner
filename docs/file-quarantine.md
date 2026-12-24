@@ -13,6 +13,8 @@ The vault currently supports recoverable file and directory quarantine for appro
 - Restores verify every backup hash before writing and refuse to replace an existing destination.
 - Root links and links inside directory trees are rejected rather than followed. Any reparse point (symlink, junction, mount point) counts as a link, both before copying and in the Recycle Bin fallback.
 - Immediately before deleting the source, its live contents are compared with the verified manifest (type, entry set, sizes, SHA-256). A source that changed after staging, including a newer file found on retry after an interrupted operation, is left in place with `source changed since backup`; the existing verified backup is not overwritten.
+- Backups and restores never go through a link in any folder of the path. A restore creates each file new, checks that Windows opened it at the approved path, and keeps it open while its contents, attributes, timestamps and permissions are written, so a folder swapped for a junction midway cannot redirect it. Removing the source deletes the exact file that was compared with the backup.
+- A machine vault that an account without admin rights prepared beforehand is moved aside as `BackupVault.untrusted-<random>` and never used. Nothing in it is deleted.
 - Vault/source overlap is rejected before copying.
 - Backup manifests validate relative paths so manifest data cannot traverse outside the backup root.
 - Backup free-space preflight uses the measured source bytes and stops before copying or source mutation when space is insufficient.

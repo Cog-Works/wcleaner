@@ -88,6 +88,10 @@ pub fn delete_reviewed_junk_file(
             error => JunkDeleteError::Failed(error),
         });
     }
+    // The folders can also have been swapped back in between.
+    if !crate::in_place::is_in_place(&file, path)? {
+        return Err(JunkDeleteError::Refused(Refusal::Changed));
+    }
     let metadata = file.metadata()?;
     if !metadata.is_file() || is_reparse_point(&metadata) {
         return Err(JunkDeleteError::Failed(BackupError::ExpectedRegularFile));
@@ -100,7 +104,10 @@ pub fn delete_reviewed_junk_file(
     if metadata.len() != size_bytes || modified != modified_unix_seconds {
         return Err(JunkDeleteError::Refused(Refusal::Changed));
     }
-    let shared = delete_open_file(file, path)?;
+    let shared = delete_open_file(file, path).map_err(|error| match error {
+        BackupError::Io(error) => error.into(),
+        error => JunkDeleteError::Failed(error),
+    })?;
     Ok(JunkDeletion::Deleted {
         size_bytes: if shared { 0 } else { size_bytes },
     })
@@ -133,21 +140,15 @@ fn open_for_delete(path: &Path) -> io::Result<fs::File> {
 /// Deletes the object behind the handle, not whatever the path names by now.
 /// Returns whether other hard links keep its contents.
 #[cfg(windows)]
-fn delete_open_file(file: fs::File, path: &Path) -> Result<bool, JunkDeleteError> {
+pub(crate) fn delete_open_file(file: fs::File, path: &Path) -> Result<bool, BackupError> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FileDispositionInfo,
-        FileDispositionInfoEx, GetFileInformationByHandle, SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
     };
     let handle = file.as_raw_handle();
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `file` owns a live handle and `info` is writable for the call.
-    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let shared = info.nNumberOfLinks > 1;
+    let shared = crate::in_place::name_count(&file)? > 1;
     let posix = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE
             | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
@@ -190,9 +191,9 @@ fn delete_open_file(file: fs::File, path: &Path) -> Result<bool, JunkDeleteError
     // can keep the name alive. Don't call that a deletion.
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(shared),
-        _ => Err(JunkDeleteError::Failed(BackupError::Io(io::Error::other(
+        _ => Err(BackupError::Io(io::Error::other(
             "Windows deletes the file when the other program using it closes",
-        )))),
+        ))),
     }
 }
 
@@ -202,8 +203,8 @@ fn open_for_delete(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(not(windows))]
-fn delete_open_file(file: fs::File, path: &Path) -> Result<bool, JunkDeleteError> {
-    let shared = std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) > 1;
+pub(crate) fn delete_open_file(file: fs::File, path: &Path) -> Result<bool, BackupError> {
+    let shared = crate::in_place::name_count(&file)? > 1;
     fs::remove_file(path)?;
     Ok(shared)
 }

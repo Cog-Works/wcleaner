@@ -6272,6 +6272,45 @@ fn with_desktop_notice_warning(
     outcome
 }
 
+/// The staged package lies in a folder of the user, where any program of theirs
+/// could replace it before the installer reads it. So the copy that is checked
+/// and started lies where only administrators can write.
+fn protect_update_package(
+    staged: &std::path::Path,
+    kind: UpdatePackageKind,
+    product_data: &std::path::Path,
+    expected_sha256: &str,
+    signer_thumbprint: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    let failed = |error: String| {
+        operational_trace_error(format!("update package protection failed: {error}"))
+    };
+    let folder = product_data.join("UpdatePackage");
+    fresh_protected_directory(&folder).map_err(failed)?;
+    let copy = folder.join(match kind {
+        UpdatePackageKind::Msi => "wcleaner-update.msi",
+        UpdatePackageKind::Exe => "wcleaner-update.exe",
+    });
+    std::fs::copy(staged, &copy).map_err(|error| failed(error.to_string()))?;
+    verify_staged_update_package(&copy, expected_sha256, signer_thumbprint)?;
+    Ok(copy)
+}
+
+/// An empty folder that only administrators can write to. Its parent must be
+/// protected already. Anything there before was left by an earlier update or
+/// placed by somebody else, and is removed. Links are not followed.
+fn fresh_protected_directory(folder: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: {error}", folder.display()));
+        }
+        _ => {}
+    }
+    wcleaner_windows::ensure_protected_directory(folder)
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
 fn apply_staged_update(
     staged_package: &str,
     expected_version: &str,
@@ -6299,18 +6338,29 @@ fn apply_staged_update(
     let install_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()));
-    let rollback_root = std::env::var_os("PROGRAMDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("WCleaner")
-        .join("UpdateRollback")
-        .join(format!("v{}", env!("CARGO_PKG_VERSION")));
+    let journal_path = update_journal_path();
+    let product_data = journal_path
+        .parent()
+        .ok_or_else(|| operational_trace_error("update journal has no folder"))?;
+    let rollback_base = product_data.join("UpdateRollback");
+    // Any user can create folders in ProgramData. The journal steers rollback
+    // and completion, and the snapshot is restored over the installation, so
+    // both folders are restricted to SYSTEM and administrators before anything
+    // is written there. Failing to do so means neither can be trusted.
+    for folder in [product_data, rollback_base.as_path()] {
+        wcleaner_windows::ensure_protected_directory(folder).map_err(|error| {
+            operational_trace_error(format!(
+                "update journal directory protection failed: {error}",
+            ))
+        })?;
+    }
+    let rollback_root = rollback_base.join(format!("v{}", env!("CARGO_PKG_VERSION")));
     let mut snapshot_files = 0usize;
     let mut snapshot_error: Option<String> = None;
     let mut integrity_manifest_sha256 = String::new();
     let mut acl_uncaptured = 0usize;
     if let Some(dir) = &install_dir {
-        if let Err(error) = std::fs::create_dir_all(&rollback_root) {
+        if let Err(error) = fresh_protected_directory(&rollback_root) {
             snapshot_error = Some(format!("rollback directory creation failed: {error}"));
         } else {
             let mut hashes: Vec<(String, String, u32, Option<String>, u64, u64)> = Vec::new();
@@ -6614,20 +6664,13 @@ fn apply_staged_update(
             .map(|d| d.as_secs())
             .unwrap_or(0),
     });
-    let journal_path = update_journal_path();
-    if let Some(parent) = journal_path.parent() {
-        // The machine-scoped journal is security-sensitive state: a preplanted
-        // or rewritten journal steers rollback deletion and completion. The
-        // directory must be restricted to SYSTEM and administrators before the
-        // journal is trusted, exactly like the backup vault — creation is
-        // fail-open neither here nor in the vault because a permission failure
-        // means the journal cannot be trusted either way.
-        wcleaner_windows::ensure_protected_backup_vault(parent).map_err(|error| {
-            operational_trace_error(format!(
-                "update journal directory protection failed: {error}",
-            ))
-        })?;
-    }
+    let launch_package = protect_update_package(
+        path,
+        package_kind,
+        product_data,
+        expected_sha256,
+        signer_thumbprint,
+    )?;
     let apply_key = create_journal_key_with_provenance_reset().map_err(|error| {
         operational_trace_error(format!("update journal key creation failed: {error}"))
     })?;
@@ -6654,41 +6697,16 @@ fn apply_staged_update(
     );
     // Launch detached so the installer can replace this running binary; the
     // process must not be a child that dies with us.
-    // Canonicalize before launch: CreateProcess does not resolve bare
-    // relative filenames through the working directory the way a shell does.
-    let canonical_package = std::fs::canonicalize(staged_package).map_err(|error| {
-        operational_trace_error(format!("staged package path resolution failed: {error}"))
-    })?;
-    // The rollback snapshot and journal take time. Re-verify the exact object
-    // we are about to launch after that window, not merely the earlier path.
-    let launch_kind =
-        verify_staged_update_package(&canonical_package, expected_sha256, signer_thumbprint)?;
-    if launch_kind != package_kind {
-        return Err(operational_trace_error(
-            "staged package kind changed between verification and launch",
-        ));
-    }
-    let mut launch_path = canonical_package.to_string_lossy().to_string();
-    if package_kind == UpdatePackageKind::Msi {
-        // msiexec parses its package argument with shell-era path handling
-        // and silently fails on the \?\ verbatim prefix canonicalize
-        // produces; strip it for the msiexec invocation only. Executable
-        // installers keep the canonical path verbatim-safe because
-        // CreateProcess consumes it directly rather than re-parsing it.
-        if let Some(stripped) = launch_path.strip_prefix("\\\\?\\") {
-            launch_path = stripped.to_string();
-        }
-    }
     let mut command = if package_kind == UpdatePackageKind::Msi {
         let mut c =
             std::process::Command::new(wcleaner_windows::windows_installer_executable_path());
-        c.arg("/i").arg(&launch_path);
+        c.arg("/i").arg(&launch_package);
         if silent {
             c.arg("/qn").arg("/norestart");
         }
         c
     } else {
-        let mut c = std::process::Command::new(&launch_path);
+        let mut c = std::process::Command::new(&launch_package);
         if silent {
             c.arg("/S");
         }

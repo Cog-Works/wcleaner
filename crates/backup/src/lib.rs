@@ -1,3 +1,4 @@
+mod in_place;
 pub mod junk_delete;
 pub mod manager;
 pub mod registry;
@@ -392,14 +393,57 @@ fn remove_verified_source(
         return Err(BackupError::ExpectedRegularFile);
     }
     if source.try_exists()? {
-        ensure_source_matches_backup(source, &manifest)?;
         if manifest.original_is_directory {
+            // Pinned, so that the folder can't be reached through a link that
+            // appears after the comparison. Links inside are never followed.
+            let parent = source.parent().ok_or(BackupError::UnsafeBackupPath)?;
+            let _parent = in_place::pin_folder(parent)?;
+            ensure_source_matches_backup(source, &manifest)?;
             fs::remove_dir_all(source)?;
         } else {
-            fs::remove_file(source)?;
+            remove_matching_file(source, &manifest)?;
         }
     }
     Ok(manifest)
+}
+
+/// Deletes the exact file that was compared with the backup, not whatever its
+/// name leads to by then.
+fn remove_matching_file(source: &Path, manifest: &BackupManifest) -> Result<(), BackupError> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::GENERIC_READ,
+            Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT},
+        };
+        options
+            .access_mode(GENERIC_READ | DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(source)?;
+    let metadata = file.metadata()?;
+    if is_reparse_point(&metadata) {
+        return Err(BackupError::LinkNotSupported(source.display().to_string()));
+    }
+    in_place::require_in_place(&file, source)?;
+    let entry = manifest
+        .entries
+        .first()
+        .ok_or(BackupError::InvalidManifest)?;
+    if !metadata.is_file()
+        || metadata.len() != entry.size_bytes
+        || Some(hash_reader(&file)?) != entry.sha256
+    {
+        return Err(BackupError::SourceChangedSinceBackup(format!(
+            "{}: content differs from the verified backup",
+            source.display()
+        )));
+    }
+    junk_delete::delete_open_file(file, source).map(drop)
 }
 
 /// Evidence that the shell moved an item into the Recycle Bin rather than
@@ -600,10 +644,8 @@ fn backup_path(
         return Err(BackupError::MissingBackup);
     }
 
+    in_place::reject_links(source)?;
     let source_meta = fs::symlink_metadata(source)?;
-    if is_reparse_point(&source_meta) {
-        return Err(BackupError::LinkNotSupported(source.display().to_string()));
-    }
     reject_overlapping_paths(source, vault)?;
     let required_bytes = measured_source_bytes(source)?;
     disk_space_probe
@@ -888,6 +930,9 @@ pub fn restore_backup_selective_with_security(
         return Err(BackupError::EmptySelection);
     }
 
+    // The folder that a file came from may belong to somebody without admin
+    // rights, who could have replaced it with a link to a protected folder.
+    in_place::reject_links(&destination)?;
     if destination.exists() {
         let acceptable_existing_directory = manifest.original_is_directory
             && destination.is_dir()
@@ -933,6 +978,20 @@ pub fn restore_backup_selective_with_security(
 
     let mut security_restores = Vec::new();
     let mut timestamp_restores = Vec::new();
+    let apply_metadata = |path: &Path,
+                          timestamps: Option<BackupTimestamps>,
+                          sddl: Option<&str>|
+     -> Result<(), BackupError> {
+        if let Some(timestamps) = timestamps {
+            apply_creation_time(path, &timestamps)?;
+            fs::set_times(path, timestamps.file_times())?;
+        }
+        if let (Some(io), Some(sddl)) = (security_io, sddl) {
+            io.apply_security_descriptor(path, sddl)
+                .map_err(BackupError::SecurityMetadata)?;
+        }
+        Ok(())
+    };
     for entry in manifest
         .entries
         .iter()
@@ -951,23 +1010,39 @@ pub fn restore_backup_selective_with_security(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&source, &target)?;
-        let restored_hash = hash_file(&target)?;
-        if Some(restored_hash) != entry.sha256 {
+        // While this file is open, `target` can't lead anywhere else, so its
+        // attributes and permissions reach the same file as its contents.
+        let mut restored = in_place::create_new_file(&target)?;
+        std::io::copy(&mut fs::File::open(&source)?, &mut restored)?;
+        std::io::Seek::rewind(&mut restored)?;
+        if Some(hash_reader(&restored)?) != entry.sha256 {
             return Err(BackupError::VerificationFailed {
                 path: target.display().to_string(),
             });
         }
+        // Carries hidden and similar attributes over, too.
+        let mut permissions = fs::metadata(&source)?.permissions();
         if entry.readonly {
-            let mut permissions = fs::metadata(&target)?.permissions();
             permissions.set_readonly(true);
-            fs::set_permissions(&target, permissions)?;
         }
+        fs::set_permissions(&target, permissions)?;
+        apply_metadata(
+            &target,
+            entry.timestamps,
+            entry.security_descriptor_sddl.as_deref(),
+        )?;
+        if !manifest.original_is_directory {
+            // The manifest describes a single file as its own root, too.
+            apply_metadata(
+                &target,
+                manifest.root_timestamps,
+                manifest.root_security_descriptor_sddl.as_deref(),
+            )?;
+        }
+        // Closing a file that was written to can update its times, unless they
+        // were set through that same handle.
         if let Some(timestamps) = entry.timestamps {
-            timestamp_restores.push((target.clone(), timestamps));
-        }
-        if let Some(sddl) = &entry.security_descriptor_sddl {
-            security_restores.push((target, sddl.clone()));
+            restored.set_times(timestamps.file_times())?;
         }
     }
     for (relative, sddl, timestamps) in directories {
@@ -979,23 +1054,23 @@ pub fn restore_backup_selective_with_security(
             security_restores.push((path, sddl));
         }
     }
-    if let Some(timestamps) = manifest.root_timestamps {
-        timestamp_restores.push((destination.clone(), timestamps));
-    }
-    if let Some(sddl) = &manifest.root_security_descriptor_sddl {
-        security_restores.push((destination.clone(), sddl.clone()));
+    if manifest.original_is_directory {
+        if let Some(timestamps) = manifest.root_timestamps {
+            timestamp_restores.push((destination.clone(), timestamps));
+        }
+        if let Some(sddl) = &manifest.root_security_descriptor_sddl {
+            security_restores.push((destination.clone(), sddl.clone()));
+        }
     }
     timestamp_restores.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
     for (path, timestamps) in timestamp_restores {
-        apply_creation_time(&path, &timestamps)?;
-        fs::set_times(&path, timestamps.file_times())?;
+        let _folder = in_place::pin_folder(&path)?;
+        apply_metadata(&path, Some(timestamps), None)?;
     }
-    if let Some(io) = security_io {
-        security_restores.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-        for (path, sddl) in security_restores {
-            io.apply_security_descriptor(&path, &sddl)
-                .map_err(BackupError::SecurityMetadata)?;
-        }
+    security_restores.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, sddl) in security_restores {
+        let _folder = in_place::pin_folder(&path)?;
+        apply_metadata(&path, None, Some(&sddl))?;
     }
     Ok(manifest)
 }
@@ -1089,6 +1164,7 @@ pub fn backup_file_copy(
     if !source.is_file() {
         return Err(BackupError::MissingBackup);
     }
+    in_place::reject_links(source)?;
     reject_overlapping_paths(source, vault)?;
     let file_name = source
         .file_name()
@@ -1219,6 +1295,7 @@ fn create_unique_restore_stage(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    in_place::reject_links(destination)?;
     let file_name = destination
         .file_name()
         .and_then(|name| name.to_str())
@@ -1233,7 +1310,10 @@ fn create_unique_restore_stage(
             .create_new(true)
             .open(&candidate)
         {
-            Ok(file) => return Ok((candidate, file)),
+            Ok(file) => {
+                in_place::require_in_place(&file, &candidate)?;
+                return Ok((candidate, file));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         }
@@ -1405,8 +1485,10 @@ pub fn restore_file_copy_backup_replacing(
         let _ = fs::remove_file(&stage_path);
         return Err(error);
     }
+    // Still open here: that keeps the folder where it was checked.
+    let replaced = replace_file_atomically(&stage_path, &destination);
     drop(stage_file);
-    if let Err(error) = replace_file_atomically(&stage_path, &destination) {
+    if let Err(error) = replaced {
         let _ = fs::remove_file(&stage_path);
         return Err(error);
     }
@@ -1473,8 +1555,10 @@ pub fn restore_file_copy_backup(
         let _ = fs::remove_file(&stage_path);
         return Err(error);
     }
+    // Still open here: that keeps the folder where it was checked.
+    let persisted = persist_new_file_atomically(&stage_path, &destination);
     drop(stage_file);
-    if let Err(error) = persist_new_file_atomically(&stage_path, &destination) {
+    if let Err(error) = persisted {
         let _ = fs::remove_file(&stage_path);
         return Err(error);
     }
@@ -2010,11 +2094,24 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
             != 0
 }
 
+/// Overwriting a file destroys its contents under every name it has, and only
+/// the reviewed name was approved.
+fn reject_other_names(file: &fs::File, path: &Path) -> Result<(), BackupError> {
+    if in_place::name_count(file)? > 1 {
+        return Err(BackupError::InvalidErasureTarget(format!(
+            "the same contents also exist under another name (hard link): {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn secure_erasure_file_line(
     root: &Path,
     entry_path: &Path,
     metadata: &fs::Metadata,
 ) -> Result<String, BackupError> {
+    reject_other_names(&fs::File::open(entry_path)?, entry_path)?;
     let relative = entry_path
         .strip_prefix(root)
         .unwrap_or(entry_path)
@@ -2202,8 +2299,30 @@ pub fn securely_delete_file(path: &Path, passes: u8) -> Result<(), BackupError> 
             path.display().to_string(),
         ));
     }
+    let mut options = fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::GENERIC_WRITE,
+            Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT},
+        };
+        options
+            .access_mode(GENERIC_WRITE | DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Err(BackupError::InvalidErasureTarget(
+            path.display().to_string(),
+        ));
+    }
+    in_place::require_in_place(&file, path)?;
+    reject_other_names(&file, path)?;
     let length = metadata.len();
-    let mut file = fs::OpenOptions::new().write(true).open(path)?;
     let block_size = 4 * 1024 * 1024usize;
     let mut block = vec![0u8; block_size];
     for pass in 0..passes {
@@ -2224,9 +2343,7 @@ pub fn securely_delete_file(path: &Path, passes: u8) -> Result<(), BackupError> 
     }
     file.set_len(0)?;
     file.sync_all()?;
-    drop(file);
-    fs::remove_file(path)?;
-    Ok(())
+    junk_delete::delete_open_file(file, path).map(drop)
 }
 
 #[cfg(test)]
@@ -2492,6 +2609,59 @@ mod tests {
             securely_delete_file(temp.path(), 1),
             Err(BackupError::InvalidErasureTarget(_))
         ));
+    }
+
+    #[test]
+    fn secure_erasure_refuses_a_file_that_has_another_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("reviewed.txt");
+        let other = temp.path().join("other name.txt");
+        fs::write(&file, "synthetic").unwrap();
+        fs::hard_link(&file, &other).unwrap();
+
+        assert!(matches!(
+            inspect_secure_erasure_target(&file, 1, false),
+            Err(BackupError::InvalidErasureTarget(_))
+        ));
+        assert!(matches!(
+            securely_delete_file(&file, 1),
+            Err(BackupError::InvalidErasureTarget(_))
+        ));
+        assert_eq!(fs::read(&file).unwrap(), b"synthetic");
+        assert_eq!(fs::read(&other).unwrap(), b"synthetic");
+    }
+
+    #[test]
+    fn restore_never_writes_through_a_folder_that_became_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("folder");
+        let protected = temp.path().join("protected");
+        let vault = temp.path().join("vault");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&protected).unwrap();
+        let source = folder.join("tool.dll");
+        fs::write(&source, b"payload").unwrap();
+        let quarantined = quarantine_path(
+            &source,
+            &vault,
+            "operation",
+            &target(&source),
+            1,
+            &AllowSpaceProbe,
+        )
+        .unwrap();
+        fs::write(&source, b"payload").unwrap();
+        let copied = backup_file_copy(&source, &vault, "copy", &target(&source), 2).unwrap();
+        fs::remove_file(&source).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        in_place::tests::link_folder(&folder, &protected);
+
+        assert!(matches!(
+            restore_backup(&vault, &quarantined.backup_id, None),
+            Err(BackupError::LinkNotSupported(_))
+        ));
+        assert!(restore_file_copy_backup(&vault, &copied.backup_id).is_err());
+        assert_eq!(fs::read_dir(&protected).unwrap().count(), 0);
     }
 
     #[test]

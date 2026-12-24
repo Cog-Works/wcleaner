@@ -3,6 +3,7 @@
 Implemented:
 
 - A narrowly scoped regular-file erasure primitive that rejects directories and links, overwrites content for one to seven passes, truncates to zero, flushes each mutation, and then removes the file.
+- A file with more than one name (hard link) is refused in review and again just before overwriting, because overwriting destroys the contents under every name. The file that was opened and checked is the one that is overwritten and deleted.
 - Recursive erasure for explicitly selected disposable folders. The implementation pre-validates the whole tree, rejects symlinks/reparse points before mutation, removes nested files deepest-first, and returns file/directory/overwrite-byte counts.
 - Typed `SecureErasure` approval targets and `SecurelyDeletePath` worker operations. The approved path, pass count, and user-data allowance are exact and cannot be widened by the elevated worker.
 - CLI `secure-delete` requiring `--confirm-irreversible`; targets inside Documents/Desktop/Downloads additionally require `--allow-user-data`. Windows system paths, volume roots, redirected/network paths, non-canonical drive-relative, dot-segment, alternate-stream, trailing-dot/space, or reserved-device-name paths, unknown/unavailable device types, DOS device aliases such as substituted drives, and unsupported device classes are rejected before mutation. Fixed, removable, and RAM-disk volumes may be reviewed; network devices are always refused.
