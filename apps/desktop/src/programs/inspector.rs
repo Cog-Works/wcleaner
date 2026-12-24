@@ -1,33 +1,17 @@
 use super::*;
 
-fn uninstall_action(
-    inventory_row: &InventoryRow,
-    exec: Rc<DesktopExec>,
-    armed_uninstall: Signal<Option<String>>,
-    language: &str,
-) -> View {
-    let entry = inventory_row.entry.clone();
-    let stable_id = vendor_key(&entry);
-    let operation_language = language.to_owned();
-    let armed_now =
-        armed_uninstall.with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
-    let armed_state = armed_uninstall.clone();
-    let unsigned = unsigned_uninstall(&exec, &entry).is_some();
-    let label = tr(
-        language,
-        if armed_now && unsigned {
-            "action.confirm-unsigned-uninstall"
-        } else if armed_now {
-            "action.confirm-uninstall"
-        } else {
-            "action.uninstall"
-        },
-    );
+/// Opens the same review as a longer list. It never starts an uninstaller.
+fn uninstall_action(inventory_row: &InventoryRow, exec: Rc<DesktopExec>, language: &str) -> View {
     let c = colors();
-    let disabled = exec.running.get() || !has_vendor_command(&entry);
-    let title = entry.display_name.clone();
-    let approve = control(&label, false)
+    let entry = inventory_row.entry.clone();
+    let label = tr(language, "action.uninstall");
+    let query = exec.cleanup.query.clone();
+    let busy = exec.running.clone();
+    let lang = language.to_owned();
+    control(&label, false)
+        .id("program-uninstall")
         .max_w_percent(100.)
+        .child(icon("trash-2", c.danger, 16.))
         .child(
             text(label)
                 .min_w(0.)
@@ -35,60 +19,14 @@ fn uninstall_action(
                 .text_size(scaled_font(14.))
                 .font_weight(600),
         )
-        .disabled(disabled)
         .text_color(rgb(c.danger))
-        .border_color(rgb(if armed_now { c.danger } else { c.border }))
-        .bg(rgb(if armed_now { c.danger_soft } else { c.surface }))
+        .disabled(!has_vendor_command(&entry))
+        .disabled_when(move || busy.get())
         .on_click(move || {
-            if !is_current(&exec, &entry) || crate::fixture::current().is_some() {
-                armed_state.set(None);
-                return;
+            if is_current(&exec, &entry) {
+                bulk::open(&exec, &query, &lang, vec![(*entry).clone()]);
             }
-            // A second click delivered to the old button in the same
-            // frame can only arm the confirmation, never execute it.
-            if !armed_now {
-                armed_state.set(Some(stable_id.clone()));
-                return;
-            }
-            execute_confirmed_vendor_uninstall(&exec, &entry, &armed_state, &operation_language);
-        });
-    if !armed_now {
-        return approve;
-    }
-    let message = if unsigned {
-        wcleaner_core::resources::trf(language, "programs.unsigned-armed", &[&title])
-    } else {
-        let question = phrase(
-            language,
-            "Start the vendor uninstaller for",
-            "Deinstallation starten für",
-        );
-        format!("{question} {title}?")
-    };
-    column()
-        .w_full()
-        .gap(space::RELATED)
-        .p(space::GROUP)
-        .bg(rgb(c.danger_soft))
-        .rounded(8.)
-        .child(
-            text(message)
-                .text_color(rgb(c.primary))
-                .text_size(scaled_font(12.))
-                .text_wrap(true),
-        )
-        .child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .gap(space::RELATED)
-                .child(
-                    action(phrase(language, "Cancel", "Abbrechen")).on_click(move || {
-                        armed_uninstall.set(None);
-                    }),
-                )
-                .child(approve),
-        )
+        })
 }
 
 // The ring only depicts the known sizes in the *visible* projection. It
@@ -309,7 +247,7 @@ impl Programs {
         .min_w(0.)
         .flex_basis(0.)
         .grow()
-        .bg(rgb(c.canvas))
+        .bg(rgb(c.elevated))
         .text_size(scaled_font(12.))
         .rounded(6.)
         .border(1.)
@@ -355,7 +293,6 @@ impl Programs {
         total: u64,
         comment: Signal<String>,
     ) -> View {
-        let c = colors();
         let lang = &self.language;
         let e = &item.entry;
         let mut info = column()
@@ -365,8 +302,8 @@ impl Programs {
             .p(space::SECTION)
             .gap(space::SECTION)
             .child(self.hero_panel(item, total));
-        // A selection remains a review queue, never consent to run a
-        // vendor command. The user confirms one visible app at a time.
+        // A selection is a review queue, never consent to run a vendor
+        // command.
         if let Some(exec) = self.exec.clone() {
             let status = self.status.clone();
             let entry = e.clone();
@@ -414,7 +351,7 @@ impl Programs {
                             });
                         }),
                 )
-                .child(uninstall_action(item, exec, self.armed.clone(), lang));
+                .child(uninstall_action(item, exec, lang));
             info = info.child(actions);
         }
         info = info
@@ -452,6 +389,12 @@ impl Programs {
             flags.push(tr(lang, "programs.badge-hidden"));
         }
         info = info.child(field(&tr(lang, "column.type"), flags.join(" · ")));
+        self.side_scroll(crate::motion::inspector(info, motion_key(&e.stable_id)))
+    }
+
+    /// The pane to the right of every Programs page, or under it when narrow.
+    fn side_scroll(&self, content: View) -> View {
+        let c = colors();
         scroll(self.inspector_scroll.clone())
             .id("program-inspector")
             .scrollbar(true)
@@ -459,20 +402,150 @@ impl Programs {
             // Give long paths and actions room without letting the inspector
             // consume the virtual list on small displays.
             .w_percent(28.)
-            .min_w(336.)
-            .max_w(720.)
+            .min_w(scaled_font(320.).clamp(320., 420.))
+            .max_w(560.)
             .shrink_0()
             .h_full()
             .min_h(0.)
-            .bg(rgb(c.surface))
-            .border(1.)
-            .rounded(16.)
-            .border_color(rgb(c.border))
-            .when_container(Query::new().max_w(1052.), |s| s.min_w(0.).w(264.))
-            .when_container(narrow(), |s| {
-                s.min_w(0.).max_w_percent(100.).w_full().h_percent(38.)
+            .border_edges(zgx::scene::Insets {
+                left: 1.,
+                ..Default::default()
             })
-            .child(crate::motion::inspector(info, motion_key(&e.stable_id)))
+            .border_color(rgb(c.border))
+            .when_container(Query::new().max_w(1052.), |s| s.min_w(0.).w(272.))
+            .when_container(narrow(), |s| {
+                s.min_w(0.)
+                    .max_w_percent(100.)
+                    .w_full()
+                    .h_percent(38.)
+                    .border_edges(zgx::scene::Insets {
+                        top: 1.,
+                        ..Default::default()
+                    })
+            })
+            .child(content)
+    }
+
+    pub(super) fn side_pane(&self, content: View, id: &str) -> View {
+        self.side_scroll(
+            content
+                .id(id.to_owned())
+                .p(space::SECTION)
+                .shrink_0()
+                .min_w(0.),
+        )
+    }
+
+    /// What is ticked, in the order of the list, each with its own way out.
+    pub(super) fn selection_pane(&self, projection: &InventoryProjection, count: usize) -> View {
+        const SHOWN: usize = 30;
+        let c = colors();
+        let selected = visible_rows(projection)
+            .filter(|row| row.selected)
+            .collect::<Vec<_>>();
+        let total = selected
+            .iter()
+            .filter_map(|row| row.entry.size_bytes)
+            .fold(0u64, u64::saturating_add);
+        let line = |label: String, ink: u32| {
+            text(label)
+                .text_size(scaled_font(13.))
+                .line_height(scaled_font(19.))
+                .text_color(rgb(ink))
+                .text_wrap(true)
+        };
+        let mut pane = column().w_full().gap(space::GROUP).child(
+            row()
+                .items_center()
+                .flex_wrap()
+                .gap(space::RELATED)
+                .child(heading(count.to_string(), 34.))
+                .child(line(self.t("selected", "ausgewählt").into(), c.secondary)),
+        );
+        if total > 0 {
+            pane = pane.child(line(
+                format!(
+                    "{} {}",
+                    format_size(Some(total)),
+                    self.t("on disk", "belegt")
+                ),
+                c.secondary,
+            ));
+        }
+        if selected.len() < count {
+            pane = pane.child(line(
+                format!(
+                    "{} {}",
+                    count - selected.len(),
+                    self.t(
+                        "hidden by the search or a filter. They are not included.",
+                        "durch Suche oder Filter verborgen und nicht enthalten.",
+                    )
+                ),
+                c.caution,
+            ));
+        }
+        pane = pane.child(rule());
+        for item in selected.iter().take(SHOWN) {
+            let id = item.entry.stable_id.clone();
+            let label = wcleaner_core::resources::trf(
+                &self.language,
+                "programs.deselect-entry",
+                &[&item.entry.display_name],
+            );
+            pane = pane.child(
+                row()
+                    .w_full()
+                    .min_h(38.)
+                    .items_center()
+                    .gap(space::RELATED)
+                    .child(self.program_icon(item, false).scale(0.74))
+                    .child(
+                        text(item.entry.display_name.clone())
+                            .grow()
+                            .flex_basis(0.)
+                            .min_w(0.)
+                            .truncate()
+                            .text_size(scaled_font(13.))
+                            .font_weight(500)
+                            .text_color(rgb(c.primary)),
+                    )
+                    .child(
+                        line(
+                            value_or_dash(format_size(item.entry.size_bytes)),
+                            c.secondary,
+                        )
+                        .shrink_0(),
+                    )
+                    .child(self.change(bulk::remove_button(label), false, move |view| {
+                        view.selected_ids.remove(&id);
+                    })),
+            );
+        }
+        if selected.len() > SHOWN {
+            pane = pane.child(line(
+                format!(
+                    "{} {}",
+                    self.t("and", "und"),
+                    match selected.len() - SHOWN {
+                        1 => self.t("1 more", "1 weiteres").to_owned(),
+                        n => format!("{n} {}", self.t("more", "weitere")),
+                    }
+                ),
+                c.secondary,
+            ));
+        }
+        self.side_pane(
+            pane.child(rule()).child(line(
+                self.t(
+                    "You will see the full list and approve it before anything is uninstalled.",
+                    "Sie sehen die ganze Liste und geben sie frei, bevor etwas deinstalliert wird.",
+                )
+                .into(),
+                c.secondary,
+            )),
+            "program-selection",
+        )
     }
 }
 

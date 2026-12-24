@@ -1,6 +1,11 @@
-//! Native, responsive shell. Search is mounted outside the content switch so
-//! filtering 10,000 virtual rows cannot replace the editor or lose IME focus.
-use super::{Pattern, bottom_edge, caption, colors, configure, icon, palette, phrase, rule, space};
+//! The Sunrise window: a halftone backdrop, tabs in the title bar, one
+//! floating panel per tool and a floating action bar. Search is mounted outside
+//! the content switch so filtering 10,000 virtual rows cannot replace the
+//! editor or lose IME focus.
+use super::{
+    Pattern, Viewport, backdrop, bottom_edge, colors, configure, control, heading, icon, launcher,
+    palette, phrase, space,
+};
 use crate::{DesktopData, DesktopModule, scaled_font};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use wcleaner_core::{
@@ -11,7 +16,8 @@ use zgx::{
     compose::{prelude::*, switch_keeping_focus},
     container_query::Query,
     reactive::Signal,
-    scene::Insets,
+    scene::{BoxShadow, Transform},
+    semantics::Role,
 };
 
 pub(crate) type ViewRef = Rc<RefCell<Option<zgx::compose::NodeHandle>>>;
@@ -20,6 +26,9 @@ pub(crate) type ViewRef = Rc<RefCell<Option<zgx::compose::NodeHandle>>>;
 pub(crate) struct Shell {
     pub module: Signal<DesktopModule>,
     pub query: Signal<String>,
+    pub home_query: Signal<String>,
+    pub status: Signal<String>,
+    pub advisories: Rc<Vec<String>>,
     pub data: Signal<DesktopData>,
     pub language: Rc<str>,
     pub hidden_modules: Rc<Vec<String>>,
@@ -27,39 +36,71 @@ pub(crate) struct Shell {
     pub theme: Signal<Theme>,
     pub accent: Signal<AccentColor>,
     pub help_open: Signal<bool>,
+    pub actions_open: Signal<bool>,
     pub pattern: Signal<Pattern>,
     pub search: ViewRef,
+    pub home_search: ViewRef,
     pub inventory_view: Signal<wcleaner_core::inventory_view::InventoryViewState>,
+    pub focused_program: Signal<Option<String>>,
     pub synthetic: bool,
     pub elevated: Option<bool>,
 }
 
 impl Shell {
-    fn appearance(&self) -> (Theme, Pattern, AccentColor) {
+    pub(super) fn appearance(&self) -> (Theme, Pattern, AccentColor) {
         (self.theme.get(), self.pattern.get(), self.accent.get())
+    }
+
+    /// Synthetic data only ever shows Programs.
+    pub(super) fn route(&self) -> DesktopModule {
+        if self.synthetic {
+            DesktopModule::Programs
+        } else {
+            self.module.get()
+        }
+    }
+
+    pub(super) fn shows(&self, item: &Item) -> bool {
+        if self.synthetic {
+            return item.0 == DesktopModule::Programs;
+        }
+        !self.hidden_modules.iter().any(|hidden| hidden == item.1)
+    }
+
+    pub(super) fn open(&self, module: DesktopModule) {
+        self.help_open.set(false);
+        self.module.set(module);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample(ui: &zgx::widgets::Ui, module: DesktopModule, synthetic: bool) -> Self {
+        Self {
+            module: ui.signal(module),
+            query: ui.signal(String::new()),
+            home_query: ui.signal(String::new()),
+            status: ui.signal(String::new()),
+            advisories: Rc::default(),
+            data: ui.signal(DesktopData::empty()),
+            language: "en".into(),
+            hidden_modules: Rc::default(),
+            theme: ui.signal(Theme::Dark),
+            accent: ui.signal(AccentColor::Orange),
+            help_open: ui.signal(false),
+            actions_open: ui.signal(false),
+            pattern: ui.signal(Pattern::default()),
+            search: ViewRef::default(),
+            home_search: ViewRef::default(),
+            inventory_view: ui.signal(Default::default()),
+            focused_program: ui.signal(None),
+            synthetic,
+            elevated: Some(false),
+        }
     }
 }
 
+const COMPACT_WIDTH: f32 = 980.;
 fn compact() -> Query {
-    Query::new().max_w(compact_limit())
-}
-const MEDIUM_WIDTH: f32 = 1152.;
-fn medium() -> Query {
-    Query::new().max_w(MEDIUM_WIDTH)
-}
-fn compact_limit() -> f32 {
-    980_f32.max(scaled_font(820.))
-}
-fn rail_width(viewport_width: f32) -> f32 {
-    if viewport_width <= 0. {
-        236. // Before the root reports its first layout.
-    } else if viewport_width <= compact_limit() {
-        64.
-    } else if viewport_width <= MEDIUM_WIDTH {
-        208.
-    } else {
-        236.
-    }
+    Query::new().max_w(COMPACT_WIDTH.max(scaled_font(820.)))
 }
 fn tight() -> Query {
     Query::new().max_w(760_f32.max(scaled_font(640.)))
@@ -68,17 +109,12 @@ fn tight() -> Query {
 fn wordmark() -> View {
     let logo = SvgData::new(include_bytes!("sweep.svg").to_vec()).expect("bundled Sweep mark");
     row()
-        .h(76.)
-        .w_full()
-        .window_drag()
         .shrink_0()
         .items_center()
         .gap(space::RELATED)
-        .pl(space::PAGE)
-        .when_container(compact(), |s| s.pl(0.).justify_center())
         .child(
             svg("", Arc::new(logo))
-                .size(40., 40.)
+                .size(28., 28.)
                 .shrink_0()
                 .accessible_hidden()
                 .pointer_events(false),
@@ -87,36 +123,36 @@ fn wordmark() -> View {
             text("WCleaner")
                 // Branding, unlike the surrounding interface, retains its face.
                 .font_family(FontFamily::from(crate::UI_SANS))
-                .font_weight(700)
-                .text_size(scaled_font(23.))
+                .font_weight(600)
+                .text_size(scaled_font(17.))
                 .text_color(rgb(colors().primary))
-                .letter_spacing(-0.85)
+                .letter_spacing(-0.5)
                 .truncate()
                 .min_w(0.)
                 .when_container(compact(), |s| s.hidden()),
         )
 }
 
-fn search_box(shell: &Shell) -> View {
+fn search_box(shell: &Shell, module: &DesktopModule) -> View {
     let c = colors();
     let focus = shell.search.clone();
-    let label = tr(&shell.language, "action.search");
-    let prompt = if scaled_font(13.) > 16. {
-        phrase(&shell.language, "Search", "Suchen")
+    let lang = &shell.language;
+    let name = active_label(lang, module);
+    let prompt = if lang.starts_with("de") {
+        format!("{name} durchsuchen")
     } else {
-        phrase(&shell.language, "Search WCleaner", "WCleaner durchsuchen")
+        format!("Search {}", name.to_lowercase())
     };
     row()
-        .max_w(328.)
         .grow()
-        .flex_basis(328.)
-        .min_w(0.)
+        .flex_basis(0.)
+        .min_w(scaled_font(88.))
         .items_center()
         .relative()
         .child(
-            text_input(label, shell.query.clone())
+            text_input(tr(lang, "action.search"), shell.query.clone())
                 .id("precision-search")
-                .shortcut("Ctrl+K")
+                .shortcut("Ctrl+F")
                 .on_mount(move |handle| *focus.borrow_mut() = Some(handle))
                 .placeholder(prompt)
                 .text_wrap(false)
@@ -126,49 +162,25 @@ fn search_box(shell: &Shell) -> View {
                 .h(scaled_font(26.).max(36.))
                 .rounded(8.)
                 .text_color(rgb(c.primary))
-                .text_size(scaled_font(13.))
+                .text_size(scaled_font(14.))
                 .pl(space::GUTTER)
-                .pr(space::LARGE * 2.)
+                .pr(space::RELATED)
                 .py(space::TIGHT)
-                .when_container(compact(), |s| s.pr(space::RELATED))
-                .bg(rgb(c.surface))
+                .bg(rgba(0))
                 .border(1.)
-                .border_color(rgb(c.border))
+                .border_color(if c.contrast() { rgb(c.border) } else { rgba(0) })
                 .focus(move |s| s.border_color(rgb(c.accent))),
         )
         .child(icon("search", c.muted, 16.).absolute().left(space::GROUP))
-        .child(
-            text("Ctrl K")
-                .text_size(scaled_font(12.))
-                .font_weight(500)
-                .text_color(rgb(c.secondary))
-                .absolute()
-                .right(space::RELATED)
-                .bg(rgb(c.elevated))
-                .rounded(6.)
-                .px(space::RELATED)
-                .line_height(scaled_font(26.))
-                .pointer_events(false)
-                .accessible_hidden()
-                .when_container(compact(), |s| s.hidden()),
-        )
 }
 
-fn separator() -> View {
-    div()
-        .w(1.)
-        .h(20.)
-        .bg(rgb(colors().border))
-        .shrink_0()
-        .accessible_hidden()
-}
-
-fn toolbar_action(label: &str) -> View {
+/// A quiet button whose label may be hidden, but is always named.
+pub(super) fn ghost(label: &str) -> View {
     let c = colors();
     button()
         .accessible_label(label)
         .h(36.)
-        .min_w(32.)
+        .min_w(36.)
         .px(space::RELATED)
         .flex_row()
         .items_center()
@@ -179,60 +191,15 @@ fn toolbar_action(label: &str) -> View {
         .rounded(8.)
         .border(0.)
         .hover(move |s| s.bg(rgb(c.hover)))
+        .active(move |s| s.bg(rgb(c.selected)))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-}
-
-fn breadcrumb(shell: &Shell, active: &DesktopModule, navigation_open: Signal<bool>) -> View {
-    let c = colors();
-    let lang = &shell.language;
-    let name = phrase(lang, "Toggle navigation", "Navigation umschalten");
-    let show_nav = navigation_open.clone();
-    let mut crumbs = row()
-        .items_center()
-        .gap(space::PANEL)
-        .min_w(0.)
-        .when_container(compact(), |s| s.gap(space::TIGHT))
-        .child(
-            toolbar_action(name)
-                .id("toggle-rail")
-                .pressed_when(move || show_nav.get())
-                .child(icon("panel-left", c.secondary, 18.))
-                .on_click(move || {
-                    navigation_open.update(|open| *open = !*open);
-                }),
-        )
-        .child(separator().when_container(compact(), |s| s.hidden()));
-    let group = SECTIONS
-        .iter()
-        .find_map(|(en, de, items)| {
-            items
-                .iter()
-                .any(|item| &item.0 == active)
-                .then(|| phrase(lang, en, de))
-        })
-        .unwrap_or("WCleaner");
-    crumbs = crumbs
-        .child(
-            text(group)
-                .text_size(scaled_font(14.))
-                .font_weight(500)
-                .text_color(rgb(c.muted))
-                .truncate()
-                .when_container(medium(), |s| s.hidden()),
-        )
-        .child(icon("chevron-right", c.muted, 14.).when_container(medium(), |s| s.hidden()));
-    crumbs.child(
-        text(active_label(lang, active))
-            .font_weight(500)
-            .text_size(scaled_font(14.))
-            .text_color(rgb(c.primary))
-            .min_w(0.)
-            .truncate()
-            .when_container(tight(), |s| s.hidden()),
-    )
+        .disabled_style(|s| s.opacity(0.58))
 }
 
 pub(crate) fn active_label(language: &str, module: &DesktopModule) -> String {
+    if *module == DesktopModule::Home {
+        return phrase(language, "Home", "Start").to_owned();
+    }
     let id = SECTIONS
         .iter()
         .flat_map(|group| group.2)
@@ -241,15 +208,156 @@ pub(crate) fn active_label(language: &str, module: &DesktopModule) -> String {
     module_label(language, id)
 }
 
-fn header(shell: &Shell, cancel: View, navigation_open: Signal<bool>) -> View {
-    let paint = shell.clone();
-    let active = shell.clone();
-    let crumbs = shell.clone();
-    let search = shell.clone();
-    let help = shell.help_open.clone();
-    let lang = shell.language.clone();
-    let appearance = shell.clone();
-    let watch = move || appearance.appearance();
+fn section_of(module: &DesktopModule) -> Option<usize> {
+    if *module == DesktopModule::Settings {
+        return Some(SECTIONS.len() - 1);
+    }
+    SECTIONS
+        .iter()
+        .position(|section| section.2.iter().any(|item| &item.0 == module))
+}
+
+/// The dark or light plate shared by the tabs, the panel and the action bar.
+pub(super) fn plate(radius: f32) -> View {
+    let c = colors();
+    let plate = row()
+        .bg(rgb(c.panel))
+        .border(1.)
+        .border_color(rgb(c.border))
+        .rounded(radius);
+    if c.contrast() {
+        return plate;
+    }
+    plate.shadow(BoxShadow {
+        color: rgba(if c.is_light() { 0x3a240f26 } else { 0x0000008c }),
+        offset: Transform { x: 0., y: 12. },
+        blur_radius: 18.,
+        spread: 0.,
+    })
+}
+
+fn tabs(shell: &Shell, active: &DesktopModule) -> View {
+    let c = colors();
+    let lang = &shell.language;
+    let current = section_of(active);
+    let tab = |id: &str, label: &str, glyph: &str, selected: bool| {
+        ghost(label)
+            .id(format!("tab-{id}"))
+            .h(scaled_font(24.).max(32.))
+            .px(space::GROUP)
+            .role(Role::Tab)
+            .selected_when(move || selected)
+            .bg(if selected { rgb(c.selected) } else { rgba(0) })
+            .child(
+                icon(glyph, if selected { c.primary } else { c.secondary }, 16.)
+                    .hidden()
+                    .when_container(tight(), |s| s.flex()),
+            )
+            .child(
+                text(label.to_owned())
+                    .text_size(scaled_font(13.))
+                    .font_weight(500)
+                    .text_color(rgb(if selected { c.primary } else { c.secondary }))
+                    .when_container(tight(), |s| s.hidden()),
+            )
+    };
+    let home = shell.clone();
+    let mut bar = plate(11.)
+        .id("precision-tabs")
+        .role(Role::TabList)
+        .accessible_label(phrase(lang, "Sections", "Bereiche"))
+        .shrink_0()
+        .items_center()
+        .gap(space::TIGHT)
+        .p(3.)
+        .child(
+            tab(
+                "home",
+                phrase(lang, "Home", "Start"),
+                "house",
+                *active == DesktopModule::Home,
+            )
+            .disabled(shell.synthetic)
+            .on_click(move || home.open(DesktopModule::Home)),
+        );
+    for (index, (en, de, items)) in SECTIONS.iter().enumerate() {
+        let first = items.iter().find(|item| shell.shows(item));
+        // Settings can't be hidden, so its section always has somewhere to go.
+        let target = match first {
+            Some(item) => item.0.clone(),
+            None if index == SECTIONS.len() - 1 && !shell.synthetic => DesktopModule::Settings,
+            None => continue,
+        };
+        let shell = shell.clone();
+        let selected = current == Some(index);
+        bar = bar.child(
+            tab(items[0].1, phrase(lang, en, de), items[0].4, selected).on_click(move || {
+                if !selected {
+                    shell.open(target.clone());
+                }
+            }),
+        );
+    }
+    bar
+}
+
+fn title_bar(shell: &Shell, cancel: View) -> View {
+    let watch = shell.clone();
+    let mark = switch_keeping_focus(
+        move || watch.appearance(),
+        |(theme, pattern, accent), _| {
+            configure(theme, pattern, accent);
+            wordmark()
+        },
+    );
+    let watch = shell.clone();
+    let nav = shell.clone();
+    let middle = switch_keeping_focus(
+        move || (watch.appearance(), watch.route()),
+        move |((theme, pattern, accent), route), _| {
+            configure(theme, pattern, accent);
+            tabs(&nav, &route)
+        },
+    );
+    let watch = shell.clone();
+    let end = shell.clone();
+    let tools = switch_keeping_focus(
+        move || (watch.appearance(), watch.route()),
+        move |((theme, pattern, accent), route), _| {
+            configure(theme, pattern, accent);
+            let c = colors();
+            let lang = &end.language;
+            let settings = end.clone();
+            let help = end.help_open.clone();
+            let selected = route == DesktopModule::Settings;
+            row()
+                .shrink_0()
+                .items_center()
+                .gap(space::TIGHT)
+                .child(
+                    ghost(&tr(lang, "nav.settings"))
+                        .id("nav-settings")
+                        .selected_when(move || selected)
+                        .disabled(end.synthetic)
+                        .child(icon(
+                            "settings",
+                            if selected { c.primary } else { c.secondary },
+                            17.,
+                        ))
+                        .on_click(move || settings.open(DesktopModule::Settings))
+                        .tooltip(tr(lang, "nav.settings")),
+                )
+                .child(
+                    ghost(phrase(lang, "Help & shortcuts", "Hilfe & Tastenkürzel"))
+                        .id("toggle-help")
+                        .shortcut("F1")
+                        .child(icon("circle-question-mark", c.secondary, 17.))
+                        .on_click(move || {
+                            help.set(!help.get());
+                        }),
+                )
+        },
+    );
     row()
         .id("precision-header")
         .window_drag()
@@ -257,64 +365,261 @@ fn header(shell: &Shell, cancel: View, navigation_open: Signal<bool>) -> View {
         .h(space::CAPTION_HEIGHT)
         .shrink_0()
         .items_center()
+        .gap(space::RELATED)
         .pl(space::PAGE)
         .pr(space::CAPTION_BUTTONS)
-        .gap(space::PANEL)
-        .when_container(compact(), |s| s.pl(space::RELATED).gap(space::RELATED))
+        .when_container(compact(), |s| s.pl(space::PANEL))
+        .child(
+            // As wide as the tools and the caption buttons, so that the tabs
+            // are in the middle of the window whenever there is room.
+            row()
+                .grow()
+                .flex_basis(space::CAPTION_BUTTONS)
+                .min_w(0.)
+                .items_center()
+                .child(mark),
+        )
+        .child(middle)
+        .child(
+            row()
+                .grow()
+                .flex_basis(0.)
+                .items_center()
+                .justify_end()
+                .gap(space::RELATED)
+                .child(cancel)
+                .child(tools),
+        )
+}
+
+/// Back, the current tool, its search and the other tools of its section.
+fn panel_header(shell: &Shell) -> View {
+    let watch = shell.clone();
+    let start = shell.clone();
+    let lead = switch_keeping_focus(
+        move || (watch.appearance(), watch.route()),
+        move |((theme, pattern, accent), route), _| {
+            configure(theme, pattern, accent);
+            let c = colors();
+            let back = start.clone();
+            let label = phrase(&start.language, "Back to Home", "Zurück zum Start");
+            row()
+                .shrink_0()
+                .items_center()
+                .gap(space::GROUP)
+                .child(
+                    ghost(label)
+                        .id("panel-back")
+                        .size(32., 32.)
+                        .min_w(32.)
+                        .p(0.)
+                        .bg(rgb(c.elevated))
+                        .disabled(start.synthetic)
+                        .child(icon("chevron-left", c.secondary, 17.))
+                        .on_click(move || back.open(DesktopModule::Home))
+                        .tooltip(label),
+                )
+                .child(crate::motion::route_label(
+                    heading(active_label(&start.language, &route), 19.)
+                        .id("panel-title")
+                        .heading(1)
+                        .shrink_0(),
+                ))
+                .child(
+                    div()
+                        .w(1.)
+                        .h(20.)
+                        .shrink_0()
+                        .bg(rgb(c.border))
+                        .accessible_hidden(),
+                )
+        },
+    );
+    let watch = shell.clone();
+    let search = shell.clone();
+    let filter = switch_keeping_focus(
+        move || (watch.appearance(), watch.route()),
+        move |((theme, pattern, accent), route), _| {
+            configure(theme, pattern, accent);
+            search_box(&search, &route)
+        },
+    );
+    let watch = shell.clone();
+    let nav = shell.clone();
+    let siblings = switch_keeping_focus(
+        move || {
+            (
+                watch.appearance(),
+                watch.route(),
+                watch.data.get(),
+                watch.inventory_view.get(),
+            )
+        },
+        move |((theme, pattern, accent), route, data, view), _| {
+            configure(theme, pattern, accent);
+            siblings(&nav, &route, &data, &view)
+        },
+    );
+    let paint = shell.clone();
+    row()
+        .id("panel-header")
+        .w_full()
+        .min_h(scaled_font(44.).max(60.))
+        .shrink_0()
+        .items_center()
+        .gap(space::GROUP)
+        .px(space::PANEL)
+        .when_container(tight(), |s| s.gap(space::RELATED).px(space::GROUP))
         .border_edges(bottom_edge())
         .reactive_style(move || {
             let (theme, _, accent) = paint.appearance();
-            let c = palette(theme, accent);
-            Styles::new().bg(rgb(c.canvas)).border_color(rgb(c.border))
+            Styles::new().border_color(rgb(palette(theme, accent).border))
         })
-        .child(switch_keeping_focus(
-            move || (active.appearance(), active.module.get()),
-            move |((theme, pattern, accent), route), _| {
-                configure(theme, pattern, accent);
-                breadcrumb(&crumbs, &route, navigation_open.clone())
-            },
-        ))
-        .child(div().grow().flex_basis(0.).min_w(0.))
-        .child(cancel)
-        .child(switch_keeping_focus(
-            watch.clone(),
-            move |(theme, pattern, accent), _| {
-                configure(theme, pattern, accent);
-                search_box(&search)
-            },
-        ))
-        .child(switch_keeping_focus(
-            watch,
-            move |(theme, pattern, accent), _| {
-                configure(theme, pattern, accent);
-                let c = colors();
-                let help = help.clone();
-                row()
-                    .shrink_0()
-                    .items_center()
-                    .gap(space::PANEL)
-                    .child(
-                        toolbar_action(phrase(&lang, "Help & shortcuts", "Hilfe & Tastenkürzel"))
-                            .id("toggle-help")
-                            .shortcut("F1")
-                            .child(icon("circle-question-mark", c.primary, 18.))
-                            .child(
-                                text(phrase(&lang, "Help", "Hilfe"))
-                                    .font_weight(500)
-                                    .text_size(scaled_font(14.))
-                                    .text_color(rgb(c.primary))
-                                    .when_container(compact(), |s| s.hidden()),
-                            )
-                            .on_click(move || {
-                                help.set(!help.get());
-                            }),
-                    )
-                    .child(separator())
-            },
-        ))
+        .child(lead)
+        .child(filter)
+        .child(siblings)
 }
 
-fn module_count(
+fn siblings(
+    shell: &Shell,
+    active: &DesktopModule,
+    data: &DesktopData,
+    view: &wcleaner_core::inventory_view::InventoryViewState,
+) -> View {
+    let c = colors();
+    let mut group = row().shrink_0().items_center().gap(space::TIGHT);
+    let Some(section) = section_of(active) else {
+        return group;
+    };
+    for item in SECTIONS[section].2 {
+        if !shell.shows(item) {
+            continue;
+        }
+        let selected = &item.0 == active;
+        let ink = if selected { c.primary } else { c.secondary };
+        let mut label = module_label(&shell.language, item.1);
+        if let Some(count) = module_count(&item.0, data, view) {
+            label = format!("{label}  {count}");
+        }
+        let shell = shell.clone();
+        group = group.child(
+            ghost(&tr(&shell.language, item.2))
+                .id(format!("nav-{}", item.1))
+                .selected_when(move || selected)
+                .bg(if selected { rgb(c.selected) } else { rgba(0) })
+                .h(32.)
+                .child(icon(item.4, ink, 15.))
+                .child(
+                    text(label)
+                        .text_size(scaled_font(13.))
+                        .font_weight(500)
+                        .text_color(rgb(ink))
+                        .when_container(compact(), |s| s.hidden()),
+                )
+                .on_click(move || shell.open(item.0.clone())),
+        );
+    }
+    group
+}
+
+pub(super) fn key_cap(label: &str, ink: u32) -> View {
+    text(label.to_owned())
+        .text_size(scaled_font(11.))
+        .font_weight(500)
+        .text_color(rgb(ink))
+        .px(5.)
+        .line_height(scaled_font(18.))
+        .rounded(4.)
+        .border(1.)
+        .border_color(rgb(ink))
+        .opacity(0.8)
+        .shrink_0()
+        .pointer_events(false)
+        .accessible_hidden()
+}
+
+/// A button for the action bar, with its shortcut drawn as key caps.
+pub(crate) fn bar_button(label: &str, keys: &[&str], accent: bool) -> View {
+    let c = colors();
+    let ink = if accent { c.on_accent() } else { c.primary };
+    let mut face = if accent {
+        control(label, true)
+    } else {
+        ghost(label)
+    }
+    .min_h(scaled_font(26.).max(36.))
+    .px(space::GROUP)
+    .shrink_0()
+    .child(
+        text(label.to_owned())
+            .text_size(scaled_font(13.))
+            .font_weight(600)
+            .text_color(rgb(ink)),
+    );
+    for key in keys {
+        face = face.child(
+            key_cap(key, if accent { ink } else { c.muted })
+                .when_container(compact(), |s| s.hidden()),
+        );
+    }
+    face
+}
+
+/// Where the current step is explained and continued. `summary` is a status,
+/// never a claim about work that has not been verified.
+pub(crate) fn action_bar(
+    summary: String,
+    actions: Signal<bool>,
+    language: &str,
+    buttons: Vec<View>,
+) -> View {
+    let c = colors();
+    let mut bar = plate(14.)
+        .id("precision-actions")
+        .role(Role::Toolbar)
+        .max_w(scaled_font(780.).max(780.))
+        .w_full()
+        .min_h(scaled_font(40.).max(54.))
+        .items_center()
+        .gap(space::RELATED)
+        .pl(space::PANEL)
+        .pr(space::RELATED)
+        .py(space::RELATED)
+        .child(
+            text(summary)
+                .id("action-summary")
+                .role(Role::Status)
+                .text_size(scaled_font(13.))
+                .text_color(rgb(c.secondary))
+                .grow()
+                .flex_basis(0.)
+                .min_w(0.)
+                .truncate(),
+        );
+    let mut buttons = buttons.into_iter();
+    let last = buttons.next_back();
+    for item in buttons {
+        bar = bar.child(item);
+    }
+    bar = bar.child(
+        bar_button(
+            phrase(language, "Actions", "Aktionen"),
+            &["Ctrl", "K"],
+            false,
+        )
+        .id("open-actions")
+        .shortcut("Ctrl+K")
+        .on_click(move || {
+            actions.set(true);
+        }),
+    );
+    if let Some(last) = last {
+        bar = bar.child(last);
+    }
+    bar
+}
+
+pub(super) fn module_count(
     module: &DesktopModule,
     data: &DesktopData,
     view_state: &wcleaner_core::inventory_view::InventoryViewState,
@@ -336,16 +641,17 @@ fn module_count(
     })
 }
 
-struct Item(
-    DesktopModule,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
+/// Module, settings id, accessible name, visible name and icon.
+pub(super) struct Item(
+    pub DesktopModule,
+    pub &'static str,
+    pub &'static str,
+    pub &'static str,
+    pub &'static str,
 );
-type Section = (&'static str, &'static str, &'static [Item]);
+pub(super) type Section = (&'static str, &'static str, &'static [Item]);
 
-const SECTIONS: [Section; 4] = [
+pub(super) const SECTIONS: [Section; 4] = [
     (
         "Cleanup",
         "Bereinigung",
@@ -428,8 +734,8 @@ const SECTIONS: [Section; 4] = [
         ],
     ),
     (
-        "Safety & Audit",
-        "Schutz & Verlauf",
+        "Safety",
+        "Schutz",
         &[
             Item(
                 DesktopModule::Backups,
@@ -449,6 +755,17 @@ const SECTIONS: [Section; 4] = [
     ),
 ];
 
+pub(crate) fn module_name(route: &DesktopModule, language: &str) -> String {
+    SECTIONS
+        .iter()
+        .flat_map(|section| section.2)
+        .find(|item| item.0 == *route)
+        .map_or_else(
+            || module_label(language, "settings"),
+            |item| module_label(language, item.1),
+        )
+}
+
 pub(crate) fn module_label(language: &str, id: &str) -> String {
     if id == "settings" {
         return tr(language, "nav.settings");
@@ -461,231 +778,6 @@ pub(crate) fn module_label(language: &str, id: &str) -> String {
         || id.to_owned(),
         |item| phrase(language, item.3, &tr(language, item.2)).to_owned(),
     )
-}
-
-fn nav_item(
-    shell: &Shell,
-    item: &Item,
-    active: &DesktopModule,
-    data: &DesktopData,
-    view_state: &wcleaner_core::inventory_view::InventoryViewState,
-) -> View {
-    let c = colors();
-    let selected = active == &item.0;
-    let module = item.0.clone();
-    let label = module_label(&shell.language, item.1);
-    let foreground = if selected && !c.contrast() {
-        c.accent
-    } else if selected {
-        c.primary
-    } else {
-        c.secondary
-    };
-    let next = shell.module.clone();
-    let help = shell.help_open.clone();
-    let mut destination = button()
-        .id(format!("nav-{}", item.1))
-        .accessible_label(tr(&shell.language, item.2))
-        .selected_when(move || selected)
-        .disabled(shell.synthetic && module != DesktopModule::Programs)
-        .w_full()
-        .shrink_0()
-        .min_h(scaled_font(32.).max(40.))
-        .rounded(9.)
-        .px(space::GROUP)
-        .py(space::TIGHT)
-        .border(0.)
-        .flex_row()
-        .items_center()
-        .justify_start()
-        .gap(space::GROUP)
-        .when_container(compact(), |s| s.justify_center().px(space::TIGHT))
-        .bg(if selected { rgb(c.active) } else { rgba(0) })
-        .hover(move |s| s.bg(rgb(if selected { c.active } else { c.hover })))
-        .active(move |s| s.bg(rgb(if selected { c.active } else { c.selected })))
-        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-        .on_click(move || {
-            help.set(false);
-            next.set(module.clone());
-        })
-        .child(icon(item.4, foreground, 18.))
-        .child(
-            text(label)
-                .text_size(scaled_font(14.))
-                .font_weight(if selected { 600 } else { 500 })
-                .text_color(rgb(foreground))
-                .grow()
-                .flex_basis(0.)
-                .min_w(0.)
-                .truncate()
-                .when_container(compact(), |s| s.hidden()),
-        );
-    if let Some(count) = module_count(&item.0, data, view_state) {
-        destination = destination.child(
-            text(count.to_string())
-                .text_size(scaled_font(12.))
-                .font_weight(500)
-                .text_color(rgb(if selected { foreground } else { c.muted }))
-                .shrink_0()
-                .when_container(compact(), |s| s.hidden()),
-        );
-    }
-    row()
-        .min_h(42.)
-        .w_full()
-        .items_center()
-        .shrink_0()
-        .child(destination)
-}
-
-fn local_status(shell: &Shell) -> View {
-    let c = colors();
-    let lang = &shell.language;
-    // A design placeholder is not evidence of successful journal verification.
-    let (label, state, tint) = if shell.synthetic {
-        (
-            phrase(lang, "Fixture", "Testdaten"),
-            phrase(lang, "Read only", "Schreibgeschützt"),
-            c.caution,
-        )
-    } else {
-        let mode = match shell.elevated {
-            Some(false) => phrase(lang, "Offline  ·  Unelevated", "Offline  ·  Benutzermodus"),
-            Some(true) => phrase(lang, "Offline  ·  Elevated", "Offline  ·  Administrator"),
-            None => "Offline",
-        };
-        (
-            phrase(lang, "Local journal", "Lokales Protokoll"),
-            mode,
-            if shell.elevated == Some(true) {
-                c.caution
-            } else {
-                c.safe
-            },
-        )
-    };
-    row()
-        .w_full()
-        .min_h(44.)
-        .gap(space::GROUP)
-        .items_center()
-        .px(space::GROUP)
-        .when_container(compact(), |s| s.hidden())
-        .child(icon(
-            if tint == c.caution {
-                "shield-alert"
-            } else {
-                "shield"
-            },
-            tint,
-            21.,
-        ))
-        .child(
-            column()
-                .grow()
-                .min_w(0.)
-                .gap(space::TIGHT)
-                .child(
-                    text(label)
-                        .font_weight(500)
-                        .text_size(scaled_font(13.))
-                        .text_color(rgb(c.primary))
-                        .truncate(),
-                )
-                .child(
-                    text(state)
-                        .text_size(scaled_font(12.))
-                        .text_color(rgb(c.muted))
-                        .truncate(),
-                ),
-        )
-}
-
-fn sidebar(
-    shell: &Shell,
-    active: DesktopModule,
-    data: DesktopData,
-    offset: Signal<f32>,
-    view_state: wcleaner_core::inventory_view::InventoryViewState,
-) -> View {
-    let c = colors();
-    let mut groups = column()
-        .w_full()
-        .items_center()
-        .gap(space::PANEL)
-        .px(space::GROUP)
-        .pt(space::RELATED)
-        .pb(space::GROUP)
-        .when_container(compact(), |s| s.px(space::RELATED));
-    for (en, de, items) in SECTIONS {
-        let mut group = column().w_full().max_w(208.);
-        let mut visible = false;
-        for item in items {
-            if shell.hidden_modules.iter().any(|hidden| hidden == item.1) {
-                continue;
-            }
-            if !visible {
-                group = group.child(
-                    caption(phrase(&shell.language, en, de))
-                        .px(space::GROUP)
-                        .line_height(scaled_font(28.))
-                        .truncate()
-                        .when_container(compact(), |s| s.hidden()),
-                );
-                visible = true;
-            }
-            group = group.child(nav_item(shell, item, &active, &data, &view_state));
-        }
-        if visible {
-            groups = groups.child(group);
-        }
-    }
-    let settings = Item(
-        DesktopModule::Settings,
-        "settings",
-        "nav.settings",
-        "Settings",
-        "settings",
-    );
-    let foot = column()
-        .w_full()
-        .shrink_0()
-        .items_center()
-        .px(space::GROUP)
-        .pt(space::RELATED)
-        .pb(space::SECTION)
-        .when_container(compact(), |s| s.p(space::RELATED))
-        .child(
-            column()
-                .w_full()
-                .max_w(208.)
-                .gap(space::GROUP)
-                .child(nav_item(shell, &settings, &active, &data, &view_state))
-                .child(rule().when_container(compact(), |s| s.hidden()))
-                .child(local_status(shell)),
-        );
-    column()
-        .id("precision-rail")
-        .w_full()
-        .h_full()
-        .shrink_0()
-        .bg(rgb(c.sidebar))
-        .border_edges(Insets {
-            right: 1.,
-            ..Default::default()
-        })
-        .border_color(rgb(c.border))
-        .child(wordmark())
-        .child(
-            scroll(offset)
-                .w_full()
-                .grow()
-                .flex_basis(0.)
-                .min_h(0.)
-                .scrollbar_style(super::rail())
-                .child(groups),
-        )
-        .child(foot)
 }
 
 /// Keep notices and prose at reading width. Multi-pane workspaces distribute
@@ -760,68 +852,123 @@ pub(crate) fn work_area(
     )
 }
 
-pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View, help: View) -> View {
+pub(crate) fn precision_shell(
+    shell: Shell,
+    refresh: View,
+    content: View,
+    bar: View,
+    help: View,
+) -> View {
     component(move |cx| {
-        let offset = cx.state(0.);
-        let navigation_open = cx.state(true);
-        let reveal = crate::motion::Reveal::new(cx, navigation_open.clone());
-        let viewport = cx.state((0_f32, 0_f32));
-        let full = viewport.clone();
-        let clipped = viewport.clone();
+        let viewport = Viewport(cx.state((0_f32, 0_f32)));
+        let scale = cx.state(1_f32);
         let paint = shell.clone();
-        let rail = shell.clone();
-        let rail_shell = shell.clone();
-        let nav = switch_keeping_focus(
-            move || {
-                (
-                    rail.appearance(),
-                    rail.module.get(),
-                    rail.data.get(),
-                    rail.inventory_view.get(),
-                )
-            },
-            move |((theme, pattern, accent), active, data, view_state), _| {
-                configure(theme, pattern, accent);
-                sidebar(&rail_shell, active, data, offset.clone(), view_state)
+        let sky_size = Viewport(viewport.0.clone());
+        let sky_scale = scale.clone();
+        let sky = switch(
+            move || (paint.theme.get(), paint.accent.get()),
+            move |(theme, accent), _| {
+                configure(theme, Pattern::default(), accent);
+                backdrop::sunrise(&sky_size, sky_scale.clone())
             },
         );
-        let phase = reveal.fraction.clone();
-        let slide = reveal.fraction.clone();
-        let ready = navigation_open.clone();
-        let nav = row()
-            .id("precision-rail-slot")
-            .h_full()
-            .min_w(0.)
-            .shrink_0()
+
+        let paint = shell.clone();
+        let panel = column()
+            .id("precision-panel")
+            .w_full()
+            .grow()
+            .flex_basis(0.)
+            .min_h(0.)
+            .container()
             .overflow_hidden()
-            .reactive_style(move || Styles::new().w(rail_width(clipped.get().0) * phase.get()))
-            .child(crate::motion::gated_input(
-                column()
-                    .h_full()
-                    .shrink_0()
-                    .reactive_style(move || {
-                        let width = rail_width(full.get().0);
-                        Styles::new()
-                            .w(width)
-                            .translate(width * (slide.get() - 1.), 0.)
+            .rounded(16.)
+            .border(1.)
+            .reactive_style(move || {
+                let (theme, _, accent) = paint.appearance();
+                let c = palette(theme, accent);
+                Styles::new()
+                    .bg(rgb(c.panel))
+                    .border_color(rgb(c.border))
+                    .shadow(BoxShadow {
+                        color: rgba(match () {
+                            () if c.contrast() => 0,
+                            () if c.is_light() => 0x3a240f30,
+                            () => 0x000000a6,
+                        }),
+                        offset: Transform { x: 0., y: 16. },
+                        blur_radius: 26.,
+                        spread: 0.,
                     })
-                    .child(nav),
-                move || ready.get() && reveal.fraction.get() == 1.,
-                false,
-            ));
-        let measured = viewport.clone();
+            })
+            .child(panel_header(&shell))
+            .child(content.w_full());
+        let route = shell.clone();
+        let shown = shell.clone();
+        let workspace = column()
+            .id("precision-workspace")
+            .w_full()
+            .h_full()
+            .min_h(0.)
+            .items_center()
+            .gap(space::GROUP)
+            .px_percent(7.)
+            .pt(space::TIGHT)
+            .pb(space::PANEL)
+            .when_container(Query::new().max_w(1240.), |s| s.px(space::PAGE))
+            .when_container(compact(), |s| {
+                s.px(space::RELATED).gap(space::RELATED).pb(space::RELATED)
+            })
+            .child(panel)
+            .child(bar)
+            // The tool behind Home keeps its scroll position and search box,
+            // but nothing in it can be seen or reached.
+            .reactive_style(move || {
+                let home = shown.route() == DesktopModule::Home;
+                Styles::new().opacity(if home { 0. } else { 1. })
+            });
+        let workspace = crate::motion::gated_input(
+            workspace,
+            move || route.route() != DesktopModule::Home,
+            false,
+        );
+
+        let watch = shell.clone();
+        let start = shell.clone();
+        let home = switch(
+            move || (watch.route() == DesktopModule::Home).then(|| watch.appearance()),
+            move |shown, _| match shown {
+                Some((theme, pattern, accent)) => {
+                    configure(theme, pattern, accent);
+                    launcher::home(&start)
+                }
+                None => div().hidden(),
+            },
+        );
+
+        let measured = viewport.0.clone();
         let runtime = cx.runtime();
-        let window = row()
+        let paint = shell.clone();
+        let window = column()
             .on_mount(move |node| {
                 if let Some(size) = node.observe_size() {
+                    let watched = node.clone();
                     node.retain(runtime.effect(move || {
                         measured.set(size.get());
+                        // Moving to another display changes both together.
+                        if let Some(scene) = watched.scene() {
+                            let current = scene.borrow().pixel_scale();
+                            if scale.with_untracked(|scale| *scale != current) {
+                                scale.set(current);
+                            }
+                        }
                     }));
                 }
             })
             .w_full()
             .h_full()
             .container()
+            .relative()
             .min_w(0.)
             .min_h(0.)
             .overflow_hidden()
@@ -831,22 +978,23 @@ pub(crate) fn precision_shell(shell: Shell, refresh: View, content: View, help: 
                 let c = palette(theme, accent);
                 Styles::new().bg(rgb(c.canvas)).text_color(rgb(c.primary))
             })
-            .child(nav)
+            .child(sky)
+            .child(title_bar(&shell, refresh))
             .child(
                 column()
+                    .w_full()
                     .grow()
                     .flex_basis(0.)
-                    .min_w(0.)
-                    .h_full()
-                    .overflow_hidden()
-                    .child(header(&shell, refresh, navigation_open))
-                    .child(content.w_full())
+                    .min_h(0.)
+                    .relative()
+                    .child(workspace)
+                    .child(home)
                     // A modal already mounts a zero-size out-of-flow owner.
                     // Styling it absolute here would remove the actual drawer
                     // from the portal's right-edge width calculation.
                     .child(help),
             );
-        provide(super::Viewport(viewport), window)
+        provide(viewport, window)
     })
 }
 
@@ -887,19 +1035,10 @@ mod tests {
         };
         apply(Theme::Light, UiSettings::default().font_family);
         let shell = Shell {
-            module: ui.signal(DesktopModule::Programs),
             query: query.clone(),
-            data: ui.signal(DesktopData::empty()),
             language: "de".into(),
-            hidden_modules: Rc::default(),
             theme: theme.clone(),
-            accent: ui.signal(accent),
-            help_open: ui.signal(false),
-            pattern: ui.signal(Pattern::default()),
-            search: ViewRef::default(),
-            inventory_view: ui.signal(wcleaner_core::inventory_view::InventoryViewState::default()),
-            synthetic: true,
-            elevated: None,
+            ..Shell::sample(&ui, DesktopModule::Programs, true)
         };
         let content = column()
             .child(super::super::heading("Installierte Programme", 32.).id("sample-heading"))
@@ -908,7 +1047,13 @@ mod tests {
                 super::super::mono(r"C:\Programme\Werkzeug", 12., colors().secondary)
                     .id("sample-path"),
             );
-        let mounted = ui.mount(precision_shell(shell, div(), content, div().hidden()));
+        let mounted = ui.mount(precision_shell(
+            shell,
+            div(),
+            content,
+            div(),
+            div().hidden(),
+        ));
         let mut last_search = mounted.find("precision-search").unwrap();
         let mut last_appearance = Theme::Light;
         assert!(ui.input.focus(&ui.scene, Some(last_search)));
@@ -990,22 +1135,7 @@ mod tests {
         ] {
             let prose = module == DesktopModule::Settings;
             let mut ui = Ui::new(width, height);
-            let shell = Shell {
-                module: ui.signal(module.clone()),
-                query: ui.signal(String::new()),
-                data: ui.signal(DesktopData::empty()),
-                language: "en".into(),
-                hidden_modules: Rc::default(),
-                theme: ui.signal(Theme::Dark),
-                accent: ui.signal(AccentColor::Orange),
-                help_open: ui.signal(false),
-                pattern: ui.signal(Pattern::default()),
-                search: ViewRef::default(),
-                inventory_view: ui
-                    .signal(wcleaner_core::inventory_view::InventoryViewState::default()),
-                synthetic: false,
-                elevated: Some(false),
-            };
+            let shell = Shell::sample(&ui, module.clone(), false);
             let visible = ui.signal(true);
             let show = visible.clone();
             let route = switch_keeping_focus(
@@ -1024,7 +1154,7 @@ mod tests {
             .flex_basis(0.)
             .min_h(0.)
             .min_w(0.);
-            let tree = ui.mount(precision_shell(shell, div(), route, div().hidden()));
+            let tree = ui.mount(precision_shell(shell, div(), route, div(), div().hidden()));
             let settle = || {
                 for _ in 0..4 {
                     ui.prepare_frame();
@@ -1033,12 +1163,14 @@ mod tests {
             };
             let rect = |name: &str| ui.scene.borrow().bounds(tree.find(name).unwrap());
             settle();
-            let rail = rect("precision-rail");
-            let header = rect("precision-header");
+            let panel = rect("precision-panel");
+            let header = rect("panel-header");
             let strip = rect("precision-feedback");
             let body = rect("test-module");
-            assert_eq!(strip.x, rail.x + rail.width);
-            assert_eq!(strip.x + strip.width, width);
+            // Inside the panel's one point border.
+            assert!((strip.x - panel.x - 1.).abs() < 0.1);
+            assert!((strip.width - panel.width + 2.).abs() < 0.1);
+            assert!(panel.x > 0. && panel.x + panel.width < width);
             assert_eq!(strip.y, header.y + header.height);
             assert!(strip.height > 0. && body.height > 0.);
             assert_eq!(body.y, strip.y + strip.height);

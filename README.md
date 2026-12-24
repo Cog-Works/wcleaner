@@ -75,10 +75,11 @@ Destructive integration tests must remain opt-in and run only on resettable Wind
 Run `cargo run -p wcleaner-desktop -- --fixture-rows=10000` for an isolated,
 read-only Programs list. Omit the flag to use real Windows inventory.
 
-- **Ctrl+K** focuses search. **F1** opens offline, contextual help with its own
+- The app opens on Home. Type to find a tool, program or junk file.
+- **Ctrl+F** focuses search. **Ctrl+K** opens the actions of a page. **F1** opens offline, contextual help with its own
   search. **Esc** dismisses it. **F5** or **Ctrl+R** refreshes inventory.
-- Programs selection forms a review queue, not blanket consent to uninstall
-  applications. Inspect leftover files and registry entries before authorizing
+- Tick one or more programs to uninstall them from one list. You approve that
+  exact list first, and approving starts nothing. Inspect leftover files and registry entries before authorizing
   changes. The Junk Files review lists the exact selected paths; its result
   distinguishes files moved to quarantine from files already absent. Quarantine
   size is not a claim of physical disk space recovered.

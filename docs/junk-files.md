@@ -30,11 +30,11 @@ Expand the Junk Files entry in Operation History to see the failure detail.
 
 The ZGX desktop uses the same preview policy. **Review cleanup** freezes
 the checked, eligible files in the current filter. The count and size refer
-to that subset only. Scroll the listed paths independently or tab to the
-list and use the arrow keys, Page Up/Down or Home/End. Cancel and **Clean**
-stay on the right, moving to the bottom right in a compact window. Opening
-the dialog does not authorize cleanup. Escape cancels, and an outdated
-review cannot start a job. Guided GUI controls for custom patterns, age
+to that subset only, and the review shows every path. **Approve** and then
+**Move** are separate buttons in the action bar, so a long list can't push
+them out of the window. Neither opening the review nor approving it moves a
+file, and Move is not available until a second after approving. Escape goes
+back, and a new scan, search or selection takes the approval back. Guided GUI controls for custom patterns, age
 limits, and drive or folder selection remain incomplete.
 
 Interrupted cleanup/restart recovery, standard-user UAC prompt/denial behavior, and reference-tool ruleset parity remain unverified. Windows system roots remain review-only under the ownership policy even when a preset scans them. Do not run destructive validation outside resettable Windows VMs or disposable volumes with synthetic data.
@@ -42,14 +42,16 @@ Interrupted cleanup/restart recovery, standard-user UAC prompt/denial behavior, 
 ## Cleanup receipt on the desktop
 
 After a confirmed job returns, the desktop checks every item against the
-approved operation and the recorded result. Only sectors whose files were
-verified as moved to the backup vault or Recycle Bin can crumble. Locked or
+approved operation and the recorded result. Each file is an arc of fine dots, colored by its extension: temporary files,
+crash dumps, installers or logs. The color never decides what may be cleaned.
+Only arcs whose files were verified as moved to the backup vault or Recycle
+Bin can turn to dust. Locked or
 failed files remain in the ring, unchecked items remain unchanged, and
 already-absent files do not count as moved. The receipt distinguishes partial
 results from complete cleanup. Its byte total is the size of moved files, not
 a claim of disk space reclaimed.
 
-The clockwise crumble and drifting dust last about 2.6 seconds. They are
+The dots drift up and away for about 3.6 seconds. They are
 optional visual feedback, not part of approval or execution. The receipt and
 its controls are available immediately, without waiting for the dust to settle.
 Reduce motion, Windows reduced-motion and high contrast show the final result

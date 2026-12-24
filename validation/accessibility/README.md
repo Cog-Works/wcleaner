@@ -32,6 +32,17 @@ also use ordinary app sessions, not the isolated fixture route. Neither
 fixture exercises the real updater, worker, inventory adapters or recovery.
 Do not use these checks as evidence for those paths or a release decision.
 
+## Status after the Sunrise layout
+
+The shell now has tabs, a Home page and an action bar in place of the side
+navigation. `uia_shortcuts_test.ps1` is updated for it but has not been run on
+Windows yet. The harnesses that look for the full list of navigation buttons
+or sample fixed areas and colors (`uia_keyboard_test.ps1`,
+`uia_screenreader_test.ps1`, `uia_fontscale_test.ps1`,
+`uia_tabfocus_test.ps1`, `uia_german_test.ps1`, `wc02_10k_render_test.ps1`,
+`pixel_theme_test.ps1`) still describe the earlier layout. Update them in a
+Windows VM before using them as evidence.
+
 ## Harnesses
 
 - `uia_keyboard_test.ps1` — module navigation through the accessibility
@@ -42,10 +53,10 @@ Do not use these checks as evidence for those paths or a release decision.
   keyboard input in an isolated default-English session: Ctrl+1..Ctrl+0 must
   follow navigation order, the implemented Alt accelerators and Ctrl+Alt+T
   must expose their module titles in UIA, Ctrl+U outside Programs must expose
-  the contextual refusal without arming, exactly one Ctrl+U activation inside
-  Programs must expose the armed Confirm uninstall state, and Alt+X must
-  close through the normal close path. Ctrl+U is never injected twice in the
-  armed Programs context, so no uninstall starts.
+  the contextual refusal without opening a review, one Ctrl+U activation
+  inside Programs must open the uninstall review, and Alt+X must close
+  through the normal close path. The script never sends Ctrl+Enter, which
+  approves and starts, so no uninstall starts.
 - `uia_tabfocus_test.ps1` — Tab focus order: injected Tab keystrokes walk
   programmatic focus through the navigation in canonical order, verified via
   the system-wide UIA focused element after each press.

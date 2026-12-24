@@ -154,7 +154,6 @@ pub(crate) fn backup_list(
         ))
     };
     page(
-        tr(language, "nav.backups"),
         copy(
             language,
             "Restore selected files or registry keys from verified local backups.",
@@ -371,7 +370,6 @@ pub(crate) fn operation_history_list(
         entries
     };
     page(
-        copy(language, "Operation History", "Operationsverlauf"),
         copy(
             language,
             "Read the local journal without changing any stored records.",

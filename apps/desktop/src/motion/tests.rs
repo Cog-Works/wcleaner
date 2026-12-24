@@ -180,6 +180,7 @@ fn dial_only_changes_selection_and_never_ticks_hidden_or_idle() {
                 platter(
                     448.,
                     vec![1024, 0, 1024],
+                    vec![0, 0, 1],
                     mask,
                     "Selected",
                     Some(Rc::new(move |i| clicked.borrow_mut().push(i))),
@@ -188,7 +189,7 @@ fn dial_only_changes_selection_and_never_ticks_hidden_or_idle() {
             )
         }
     }));
-    assert!(rig.frames.wants_frame());
+    assert!(!rig.frames.wants_frame(), "an idle ring doesn't move");
     let dial = tree.find("dial").unwrap();
     let rect = rig.ui.scene.borrow().bounds(dial);
     let gesture = |ui: &mut Ui, from: f32, to: f32| {
@@ -311,14 +312,14 @@ fn receipt_dust_ends_without_scheduling_a_reader() {
             receipt_platter(
                 448.,
                 Rc::new(vec![10, 15, 20]),
+                Rc::new(vec![0, 1, 2]),
                 Rc::new(vec![
                     ReceiptTile::Removed,
                     ReceiptTile::Unchanged,
                     ReceiptTile::Inactive,
                 ]),
                 10,
-                "Moved",
-                false,
+                ("Moved", false),
                 DustTicket::new(true),
             ),
         )
@@ -562,10 +563,10 @@ fn measured_platter_starts_after_its_first_post_layout_swap() {
                     receipt_platter(
                         diameter,
                         Rc::new(vec![24, 32]),
+                        Rc::new(vec![0, 1]),
                         Rc::new(vec![ReceiptTile::Removed, ReceiptTile::Unchanged]),
                         24,
-                        "Moved",
-                        false,
+                        ("Moved", false),
                         ticket.clone(),
                     )
                 })
@@ -598,25 +599,9 @@ fn measured_platter_starts_after_its_first_post_layout_swap() {
 }
 
 fn panel_shell(rig: &mut Rig) -> (zgx::compose::ViewHandle, Signal<bool>, Signal<Theme>) {
-    use crate::{DesktopData, DesktopModule, precision};
+    use crate::{DesktopModule, precision};
     let route = DesktopModule::Programs;
-    let shell = Shell {
-        module: rig.ui.signal(route.clone()),
-        query: rig.ui.signal(String::new()),
-        data: rig.ui.signal(DesktopData::empty()),
-        language: "en".into(),
-        hidden_modules: Rc::default(),
-        theme: rig.ui.signal(Theme::Dark),
-        accent: rig.ui.signal(wcleaner_core::settings::AccentColor::Orange),
-        help_open: rig.ui.signal(false),
-        pattern: rig.ui.signal(precision::Pattern::default()),
-        search: precision::ViewRef::default(),
-        inventory_view: rig
-            .ui
-            .signal(wcleaner_core::inventory_view::InventoryViewState::default()),
-        synthetic: true,
-        elevated: Some(false),
-    };
+    let shell = Shell::sample(&rig.ui, route.clone(), true);
     let open = shell.help_open.clone();
     let theme = shell.theme.clone();
     let quiet = rig.ui.signal(false);
@@ -643,7 +628,7 @@ fn panel_shell(rig: &mut Rig) -> (zgx::compose::ViewHandle, Signal<bool>, Signal
         .min_h(0.);
         provide(
             motion,
-            precision::precision_shell(shell, div(), workspace, help),
+            precision::precision_shell(shell, div(), workspace, div(), help),
         )
     }));
     (tree, open, theme)
@@ -686,56 +671,34 @@ fn near(a: f32, b: f32) {
 }
 
 #[test]
-fn toolbar_rail_reverses_in_place_without_a_gap_or_squashed_contents() {
-    for (width, expected) in [(720., 64.), (1100., 208.), (1440., 236.), (3440., 236.)] {
+fn the_panel_keeps_its_tool_inside_at_every_width() {
+    for width in [720., 1100., 1440., 3440.] {
         let mut rig = Rig::at_size(width, 800.);
         let (tree, _, _) = panel_shell(&mut rig);
-        let nav = tree.find("nav-programs").unwrap();
-        let toggle = tree.find("toggle-rail").unwrap();
-        let bounds = |rig: &Rig| rect(rig, &tree, "precision-rail-slot");
-        let meets = |rig: &Rig| {
-            let slot = bounds(rig);
-            let rail = rect(rig, &tree, "precision-rail");
-            let programs = rect(rig, &tree, "fixture-programs");
-            near(rail.width, expected);
-            near(rail.x + rail.width, slot.x + slot.width);
-            near(programs.x, slot.x + slot.width);
-            near(programs.x + programs.width, width);
-        };
-        near(bounds(&rig).width, expected);
-        assert!(rig.ui.input.focus(&rig.ui.scene, Some(toggle)));
-        key(&mut rig, Key::Enter);
-        near(bounds(&rig).width, expected);
-        rig.at(64);
-        let middle = bounds(&rig).width;
-        assert!(middle > 0. && middle < expected);
-        meets(&rig);
-        assert!(rig.ui.scene.borrow().inert_around(nav).is_some());
-        assert_eq!(rig.ui.input.focused(), Some(toggle));
-        click(&mut rig, &tree, "toggle-rail");
-        near(bounds(&rig).width, middle);
-        rig.at(112);
-        assert!(bounds(&rig).width > middle);
-        meets(&rig);
-        rig.at(365);
-        near(bounds(&rig).width, expected);
-        assert!(rig.ui.scene.borrow().inert_around(nav).is_none());
-        click(&mut rig, &tree, "toggle-rail");
-        rig.at(665);
-        near(bounds(&rig).width, 0.);
-        meets(&rig);
-        assert!(!rig.frames.wants_frame());
+        rig.settle();
+        let panel = rect(&rig, &tree, "precision-panel");
+        let tool = rect(&rig, &tree, "fixture-programs");
+        near(panel.x + panel.width / 2., width / 2.);
+        assert!(panel.x > 0. && panel.y >= rect(&rig, &tree, "precision-header").height);
+        assert!(tool.x >= panel.x && tool.x + tool.width <= panel.x + panel.width);
+        assert!(tool.width > width * 0.8 && tool.height > 500.);
+        for id in ["tab-home", "panel-back", "precision-search", "toggle-help"] {
+            let item = rect(&rig, &tree, id);
+            assert!(
+                item.width >= 32. && item.x >= 0. && item.x + item.width <= width,
+                "{id}"
+            );
+        }
     }
 }
 
 #[test]
-fn help_f1_escape_and_backdrop_slide_and_restore_focus_while_rail_also_moves() {
+fn help_f1_escape_and_backdrop_slide_and_restore_focus() {
     let mut rig = Rig::at_size(1440., 900.);
     let (tree, open, _) = panel_shell(&mut rig);
     let toggle = tree.find("toggle-help").unwrap();
     let face = |rig: &Rig| rect(rig, &tree, "help-drawer");
     assert!(rig.ui.input.focus_scope().is_none());
-    click(&mut rig, &tree, "toggle-rail");
     assert!(rig.ui.input.focus(&rig.ui.scene, Some(toggle)));
     click(&mut rig, &tree, "toggle-help");
     assert!(open.get());
@@ -744,7 +707,6 @@ fn help_f1_escape_and_backdrop_slide_and_restore_focus_while_rail_also_moves() {
     rig.at(72);
     let x = face(&rig).x;
     assert!(x > 892. && x < 1440., "{x}");
-    assert!((0. ..236.).contains(&rect(&rig, &tree, "precision-rail-slot").width));
     key(&mut rig, Key::Escape);
     assert!(!open.get());
     near(face(&rig).x, x);
@@ -757,7 +719,6 @@ fn help_f1_escape_and_backdrop_slide_and_restore_focus_while_rail_also_moves() {
     rig.at(410);
     assert!(open.get());
     near(face(&rig).x, 892.);
-    near(rect(&rig, &tree, "precision-rail-slot").width, 0.);
     click_at(&mut rig, 100., 460.);
     assert!(!open.get());
     assert!(
@@ -774,7 +735,7 @@ fn help_f1_escape_and_backdrop_slide_and_restore_focus_while_rail_also_moves() {
 }
 
 #[test]
-fn both_left_and_right_panels_finish_immediately_in_quiet_modes() {
+fn the_help_panel_finishes_immediately_in_quiet_modes() {
     let mut rig = Rig::at_size(520., 600.);
     let (tree, open, theme) = panel_shell(&mut rig);
     let sys = Themes::of(&rig.ui.runtime);
@@ -783,8 +744,6 @@ fn both_left_and_right_panels_finish_immediately_in_quiet_modes() {
         ..Default::default()
     });
     rig.settle();
-    click(&mut rig, &tree, "toggle-rail");
-    near(rect(&rig, &tree, "precision-rail-slot").width, 0.);
     click(&mut rig, &tree, "toggle-help");
     assert!(open.get());
     near(rect(&rig, &tree, "help-drawer").x, 0.);
@@ -795,8 +754,6 @@ fn both_left_and_right_panels_finish_immediately_in_quiet_modes() {
     sys.set_system_preferences(SystemPreferences::default());
     theme.set(Theme::HighContrast);
     rig.settle();
-    click(&mut rig, &tree, "toggle-rail");
-    near(rect(&rig, &tree, "precision-rail-slot").width, 64.);
     click(&mut rig, &tree, "toggle-help");
     assert!(open.get());
     assert!(!rig.frames.wants_frame());

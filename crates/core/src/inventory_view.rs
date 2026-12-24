@@ -481,6 +481,17 @@ pub fn visual_inventory_rows(
     projection: &InventoryProjection,
     mode: InventoryViewMode,
 ) -> Vec<InventoryVisualRow> {
+    visual_inventory_rows_in(projection, mode, INVENTORY_ICON_VIEW_COLUMNS)
+}
+
+/// [`visual_inventory_rows`] with as many cards in a row as the view has room
+/// for.
+pub fn visual_inventory_rows_in(
+    projection: &InventoryProjection,
+    mode: InventoryViewMode,
+    columns: usize,
+) -> Vec<InventoryVisualRow> {
+    let columns = columns.max(1);
     fn flush_icons(visual: &mut Vec<InventoryVisualRow>, pending: &mut Vec<usize>) {
         if !pending.is_empty() {
             visual.push(InventoryVisualRow::IconSet(std::mem::take(pending)));
@@ -500,7 +511,7 @@ pub fn visual_inventory_rows(
             }
             InventoryListRow::Entry(_) if mode == InventoryViewMode::Icons => {
                 pending_icons.push(index);
-                if pending_icons.len() == INVENTORY_ICON_VIEW_COLUMNS {
+                if pending_icons.len() >= columns {
                     flush_icons(&mut visual, &mut pending_icons);
                 }
             }

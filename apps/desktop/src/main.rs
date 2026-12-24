@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
 mod fixture;
 mod fixture_tree;
 mod help_content;
@@ -43,6 +44,8 @@ use zgx_desktop::{Application, TaskSpawner, WindowOptions};
 #[derive(Clone, Debug, Eq, PartialEq)]
 
 enum DesktopModule {
+    Home,
+
     Programs,
 
     Hunter,
@@ -75,6 +78,8 @@ enum DesktopModule {
 struct SwitchModuleAction(DesktopModule);
 
 struct RefreshInventoryAction;
+
+struct OpenActionsAction;
 
 struct ToggleHelpAction;
 
@@ -887,6 +892,7 @@ struct DesktopExec {
     focused_program: Signal<Option<String>>,
     review: leftovers::ReviewUi,
     cleanup: precision_cleanup::CleanupUi,
+    bulk: programs::bulk::BulkUi,
     pool: BackgroundPool,
     tasks: TaskSpawner,
     data: Signal<DesktopData>,
@@ -1590,7 +1596,13 @@ fn execute_vendor_uninstall_entry(
             restore_point_fallback: wcleaner_engine::RestorePointFallbackPolicy::RequireVerifiedNew,
         },
     )
-    .map_err(|error| match error {
+    .map_err(|error| vendor_engine_error(&error))?;
+    vendor_report_message(&execution.vendor, &entry.display_name)
+        .map(VendorUninstallOutcome::Completed)
+}
+
+fn vendor_engine_error(error: &wcleaner_engine::EngineError) -> String {
+    match error {
         wcleaner_engine::EngineError::RestorePointUnavailable(_) => format!(
             "{error} - use the CLI with --allow-restore-point-unavailable only after reviewing the risks"
         ),
@@ -1598,9 +1610,7 @@ fn execute_vendor_uninstall_entry(
             "{error} - fallback is not allowed because the privileged worker response was not trustworthy"
         ),
         other => other.to_string(),
-    })?;
-    vendor_report_message(&execution.vendor, &entry.display_name)
-        .map(VendorUninstallOutcome::Completed)
+    }
 }
 
 /// Only `Ok` may continue to a leftover scan. Files that the vendor scheduled
@@ -3171,6 +3181,7 @@ fn register_font_themes(themes: &zgx::theme::Themes) {
 
 fn desktop_module_from_id(id: &str) -> DesktopModule {
     match id {
+        "home" => DesktopModule::Home,
         "hunter" => DesktopModule::Hunter,
         "autoruns" => DesktopModule::Autoruns,
         "windows-apps" => DesktopModule::WindowsApps,
@@ -3487,6 +3498,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let focused_program = cx.ui.signal(None::<String>);
             let inspector_scroll = cx.ui.signal(0.0_f32);
             let search_handle = precision::ViewRef::default();
+            let home_search = precision::ViewRef::default();
+            let actions_open = cx.ui.signal(false);
             let autoruns_tab = cx.ui.signal(0usize);
             let extensions_tab = cx.ui.signal(0usize);
             let hunter_selected = cx.ui.signal(None::<String>);
@@ -3523,8 +3536,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cx.ui.signal(Vec::<bool>::new()),
                         module.clone(),
                         query.clone(),
-                        !hidden_modules.iter().any(|id| id == "history"),
+                        (
+                            !hidden_modules.iter().any(|id| id == "history"),
+                            !hidden_modules.iter().any(|id| id == "backups"),
+                        ),
                     ),
+                    bulk: programs::bulk::BulkUi::new(cx.ui.signal(0_u64), cx.ui.signal(0_f32)),
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
                     data: desktop_data.clone(),
@@ -3559,10 +3576,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scroll: cx.ui.signal(0.0_f32),
                 cached_settings: Rc::new(RefCell::new(None)),
             };
-            let mut shortcut_handles: Option<(BackgroundPool, TaskSpawner)> = None;
+            // Shared by F5, the action bar and the Actions menu.
+            let mut refresh: Rc<dyn Fn()> = Rc::new(|| ());
             let refresh_control = match pool_result {
                 Ok(pool) => {
-                    shortcut_handles.replace((pool.clone(), cx.tasks.clone()));
                     let pool_retained = pool.clone();
 
                     cx.on_closed(move || {
@@ -3579,6 +3596,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         inventory_view_state.clone(),
                         cancel_state.clone(),
                     );
+                    let refresh_pool = pool.clone();
+                    let refresh_tasks = cx.tasks.clone();
+                    let refresh_exec = exec_context.clone();
+                    let refresh_data = desktop_data.clone();
+                    let refresh_status = inventory_status.clone();
+                    let refresh_running = scan_running.clone();
+                    let refresh_view = inventory_view_state.clone();
+                    let refresh_cancel = cancel_state.clone();
+                    refresh = Rc::new(move || {
+                        if !refresh_running.with_untracked(|busy| *busy)
+                            && let Some(exec) = &refresh_exec
+                        {
+                            exec.cleanup.clear_receipt();
+                        }
+                        start_desktop_inventory_load(
+                            &refresh_pool,
+                            &refresh_tasks,
+                            refresh_data.clone(),
+                            refresh_status.clone(),
+                            refresh_running.clone(),
+                            refresh_view.clone(),
+                            refresh_cancel.clone(),
+                        );
+                    });
 
                     let cancel_button_state = cancel_state.clone();
                     let cancel_cleanup = exec_context.as_ref().map(|exec| exec.cleanup.clone());
@@ -3733,12 +3774,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .bind(
                     zgx::actions::KeyBinding::new(
                         [zgx::actions::Keystroke::new(
-                            zgx::input::Key::Character("k".into()),
+                            zgx::input::Key::Character("f".into()),
                             control,
                         )],
                         zgx::actions::Action::new(FocusSearchAction),
                     )
                     .expect("single-stroke search binding"),
+                )
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("k".into()),
+                            control,
+                        )],
+                        zgx::actions::Action::new(OpenActionsAction),
+                    )
+                    .expect("single-stroke actions binding"),
                 )
                 .bind(
                     zgx::actions::KeyBinding::new(
@@ -3854,15 +3905,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let uninstall_module = module.clone();
             let uninstall_exec = exec_context.clone();
             let uninstall_query = query.clone();
-            let uninstall_armed = armed_uninstall.clone();
             let uninstall_status = inventory_status.clone();
             let uninstall_language = language.clone();
-            let shortcut_scan_running = scan_running.clone();
-            let shortcut_cleanup = exec_context.clone();
-            let shortcut_cancel = cancel_state.clone();
-            let shortcut_inventory_view = inventory_view_state.clone();
-            let shortcut_data = desktop_data.clone();
-            let shortcut_status = inventory_status.clone();
+            let shortcut_refresh = refresh.clone();
+            let shortcut_actions = actions_open.clone();
+            let shortcut_home_search = home_search.clone();
             let review_exec = exec_context.clone();
             let review_module = module.clone();
             let review_query = query.clone();
@@ -3878,26 +3925,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let export_key = exec_context.clone();
             let review_is_open = {
                 let exec = exec_context.clone();
-                move || {
-                    exec.as_ref()
-                        .is_some_and(|exec| exec.review.is_open() || exec.cleanup.is_open())
-                }
+                move || exec.as_ref().is_some_and(|exec| exec.review.is_open())
             };
             let key_help = help_open.clone();
+            let key_actions = actions_open.clone();
+            let review_language = language.clone();
             let shell = precision::Shell {
                 module: module.clone(),
                 query: query.clone(),
+                home_query: cx.ui.signal(String::new()),
+                status: inventory_status.clone(),
+                advisories: startup_advisories.clone(),
                 data: desktop_data.clone(),
                 language: language.clone(),
                 hidden_modules,
                 theme: appearance_signal.clone(),
                 accent: accent_signal.clone(),
                 help_open: help_open.clone(),
+                actions_open: actions_open.clone(),
                 pattern: pattern.clone(),
                 search: search_handle.clone(),
+                home_search,
                 inventory_view: inventory_view_state.clone(),
+                focused_program: focused_program.clone(),
                 synthetic,
                 elevated: fixture::live(wcleaner_windows::current_process_is_elevated),
+            };
+            let action_ui = actions::ActionUi {
+                shell: shell.clone(),
+                exec: exec_context.clone(),
+                armed: armed_uninstall.clone(),
+                refresh,
             };
             let guard = {
                 let cleanup_exec = exec_context.clone();
@@ -3912,8 +3970,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 move || {
                     // Single-action confirmations are never portable across
                     // filters, inspections, navigation or inventory revisions.
-                    route.with(|_| ());
-                    filter.with(|_| ());
+                    let page = route.get();
+                    let search = filter.get().to_lowercase();
                     state.with(|_| ());
                     focused.with(|_| ());
                     help.with(|_| ());
@@ -3921,6 +3979,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rows.with(|data| {
                         if let Some(exec) = &cleanup_exec {
                             exec.cleanup.invalidate(data);
+                            exec.bulk.invalidate(&page, &search, data.revision);
                         }
                     });
                     trace.set(None);
@@ -3942,16 +4001,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if uninstall_module.with_untracked(|m| *m != DesktopModule::Programs)
                         || help_open_action.with_untracked(|open| *open)
                     {
-                        uninstall_armed.set(None);
                         uninstall_status
                             .set(tr(&uninstall_language, "programs.uninstall-wrong-module"));
-                    } else if let Some(exec) = &uninstall_exec {
-                        programs::uninstall_detail(
-                            exec,
-                            &uninstall_query,
-                            &uninstall_armed,
-                            &uninstall_language,
-                        );
+                    } else if let Some(exec) = &uninstall_exec
+                        && !exec.bulk.is_open()
+                    {
+                        let chosen = programs::bulk::chosen(exec, &uninstall_query);
+                        programs::bulk::open(exec, &uninstall_query, &uninstall_language, chosen);
                     }
                     event.prevent_default();
                     event.stop_propagation();
@@ -3967,8 +4023,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     help_open_action.set(!help_open_action.get());
                 } else if action.downcast_ref::<FocusSearchAction>().is_some() {
                     help_open_action.set(false);
-                    if let Some(search) = search_handle.borrow().clone() {
+                    let home =
+                        !synthetic && shortcut_module.with_untracked(|m| *m == DesktopModule::Home);
+                    let field = if home {
+                        &shortcut_home_search
+                    } else {
+                        &search_handle
+                    };
+                    if let Some(search) = field.borrow().clone() {
                         search.focus();
+                    }
+                } else if action.downcast_ref::<OpenActionsAction>().is_some() {
+                    // Home has its own list, and Help must not stay underneath.
+                    if synthetic || shortcut_module.with_untracked(|m| *m != DesktopModule::Home) {
+                        help_open_action.set(false);
+                        shortcut_actions.set(true);
                     }
                 } else if action.downcast_ref::<CloseApplicationAction>().is_some() {
                     shortcut_window.request_close();
@@ -3981,22 +4050,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         spawn_trace_installer_dialog(exec.clone(), install_trace_ui.clone());
                     }
                 } else if action.downcast_ref::<RefreshInventoryAction>().is_some() {
-                    if let Some((pool, tasks)) = shortcut_handles.as_ref() {
-                        if !shortcut_scan_running.with_untracked(|busy| *busy)
-                            && let Some(exec) = &shortcut_cleanup
-                        {
-                            exec.cleanup.clear_receipt();
-                        }
-                        start_desktop_inventory_load(
-                            pool,
-                            tasks,
-                            shortcut_data.clone(),
-                            shortcut_status.clone(),
-                            shortcut_scan_running.clone(),
-                            shortcut_inventory_view.clone(),
-                            shortcut_cancel.clone(),
-                        );
-                    }
+                    shortcut_refresh();
                 } else {
                     return;
                 }
@@ -4011,6 +4065,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Replacing the review page can unmount the focused row.
                     .takes_unfocused_keys()
                     .on_event(move |cx| {
+                        if cx.phase != zgx::input::EventPhase::Bubble
+                            && !key_help.with_untracked(|open| *open)
+                            && !key_actions.with_untracked(|open| *open)
+                            && let Some(exec) = &review_exec
+                            && !exec.review.is_open()
+                            && match review_module.with_untracked(Clone::clone) {
+                                DesktopModule::Programs => programs::bulk::key(
+                                    exec,
+                                    &review_query,
+                                    &review_armed,
+                                    &review_language,
+                                    &cx.event,
+                                ),
+                                DesktopModule::JunkFiles => {
+                                    precision_cleanup::key(exec, &review_language, &cx.event)
+                                }
+                                _ => false,
+                            }
+                        {
+                            cx.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
                         if cx.phase != zgx::input::EventPhase::Bubble
                             && !key_help.with_untracked(|open| *open)
                             && let Some(command) = leftovers::shortcut(&cx.event)
@@ -4039,10 +4116,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let help_drawer = zgx::compose::switch_keeping_focus(
                             move || {
                                 help_revision.with(|_| ());
-                                let blocked = help_exec.as_ref().is_some_and(|exec| {
-                                    exec.cleanup.revision.with(|_| ());
-                                    exec.review.is_open() || exec.cleanup.is_open()
-                                });
+                                let blocked =
+                                    help_exec.as_ref().is_some_and(|exec| exec.review.is_open());
                                 (
                                     if synthetic {
                                         DesktopModule::Programs
@@ -4095,9 +4170,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             ),
                                             (
                                                 review_revision.get(),
-                                                export_key
-                                                    .as_ref()
-                                                    .map(|e| e.cleanup.revision.get()),
+                                                export_key.as_ref().map(|e| {
+                                                    (
+                                                        e.cleanup.revision.get(),
+                                                        e.bulk.revision.get(),
+                                                    )
+                                                }),
                                             ),
                                             tuple_diag_state.get(),
                                             (
@@ -4149,6 +4227,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         None
                                     };
                                     let page = match selected {
+                                        // The shell draws Home. Mount no tool
+                                        // behind it that nobody asked for.
+                                        DesktopModule::Home => div().hidden(),
                                         DesktopModule::Programs => {
                                             programs::inventory_list_filtered(
                                                 data.entries.clone(),
@@ -4229,7 +4310,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         ),
 
                                         DesktopModule::JunkFiles => precision_cleanup::page(
-                                            cx,
                                             content_exec.as_ref(),
                                             &language,
                                             || {
@@ -4237,7 +4317,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     data.junk_inventory.clone(),
                                                     &search,
                                                     content_exec.clone(),
-                                                    content_armed.clone(),
                                                     &language,
                                                     junk_offset.clone(),
                                                 )
@@ -4301,8 +4380,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         && content_exec.as_ref().is_some_and(|exec| {
                                             exec.cleanup.shows_status(&status, &language)
                                         });
-                                    let feedback = (!status.is_empty() && !receipt_visible)
-                                        .then_some(status.as_str());
+                                    let feedback = (!status.is_empty()
+                                        && !receipt_visible
+                                        && !actions::routine_status(&status))
+                                    .then_some(status.as_str());
                                     let mut page = precision::work_area(
                                         cx,
                                         &selected,
@@ -4322,7 +4403,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .flex_basis(0.)
                             .overflow_hidden()
                             .reactive_style(move || motion::fade(route.get())),
-                            help_drawer,
+                            action_ui.bar(),
+                            column().child(help_drawer).child(action_ui.palette()),
                         );
                         provide(motion, desktop)
                     })),
@@ -4662,6 +4744,7 @@ fn localized_font_family_label(
 
 fn localized_module_label(module_id: &str, language: &str) -> String {
     let key = match module_id {
+        "home" => return precision::phrase(language, "Home", "Start").to_owned(),
         "programs" => "nav.programs",
         "hunter" => "nav.hunter",
         "autoruns" => "nav.autoruns",
@@ -4799,6 +4882,7 @@ struct SettingsPanels {
 /// shell module often draws on several task areas.
 fn module_help_ids(module: &DesktopModule) -> &'static [&'static str] {
     match module {
+        DesktopModule::Home => &["programs", "junk"],
         DesktopModule::Programs => &["programs", "uninstaller", "leftovers"],
         DesktopModule::Hunter => &["hunter"],
         DesktopModule::WindowsApps => &["windows-apps"],

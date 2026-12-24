@@ -1,10 +1,10 @@
 # WC-72 accessibility validation: exact module accelerators through real
-# Windows keyboard input. The app runs with an isolated LOCALAPPDATA tree so
-# the default English Programs start module is deterministic and no operator
-# settings are touched. Navigation, normal close, the wrong-module Ctrl+U
-# refusal, and exactly one in-context Ctrl+U arming activation are exercised.
-# Ctrl+U is never injected twice in the armed Programs context, so no
-# uninstall execution starts. Exit 0 = pass.
+# Windows keyboard input. The app runs with an isolated LOCALAPPDATA tree and
+# starts on Programs in English, so no operator settings are touched.
+# Navigation, normal close, the wrong-module Ctrl+U refusal, and exactly one
+# in-context Ctrl+U activation are exercised. That opens the uninstall review
+# and nothing else: approving and starting are separate steps (Ctrl+Enter),
+# which this script never sends, so no uninstall starts. Exit 0 = pass.
 
 param(
     [string]$Exe = 'C:\Users\Administrator\repos\wcleaner\target\debug\wcleaner-desktop.exe'
@@ -43,11 +43,11 @@ function Get-TreeText($root) {
 }
 
 function Test-ModuleTitle($root, [string]$title) {
-    # A sidebar label can equal the active page heading. Require a real
-    # Text element to the right of the Settings nav button, not its label.
+    # A tab label can equal the active page heading. Require the Text element
+    # directly to the right of the Back to Home button, not a tab's label.
     $nav = New-Object System.Windows.Automation.AndCondition(
         (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
-        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Settings'))
+        (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Back to Home'))
     )
     $heading = New-Object System.Windows.Automation.AndCondition(
         (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)),
@@ -55,12 +55,13 @@ function Test-ModuleTitle($root, [string]$title) {
     )
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
         try {
-            $settings = $root.FindFirst([System.Windows.Automation.TreeScope]::Subtree, $nav)
-            if ($settings -and $settings.Current.BoundingRectangle.Width -gt 0) {
-                $railRight = $settings.Current.BoundingRectangle.Right
+            $back = $root.FindFirst([System.Windows.Automation.TreeScope]::Subtree, $nav)
+            if ($back -and $back.Current.BoundingRectangle.Width -gt 0) {
+                $anchor = $back.Current.BoundingRectangle
                 foreach ($item in $root.FindAll([System.Windows.Automation.TreeScope]::Subtree, $heading)) {
                     $rect = $item.Current.BoundingRectangle
-                    if ($rect.Width -gt 0 -and $rect.Left -gt $railRight -and -not $item.Current.IsOffscreen) {
+                    $gap = $rect.Left - $anchor.Right
+                    if ($rect.Width -gt 0 -and $gap -ge 0 -and $gap -lt $anchor.Width -and $rect.Top -lt $anchor.Bottom -and $rect.Bottom -gt $anchor.Top -and -not $item.Current.IsOffscreen) {
                         return $true
                     }
                 }
@@ -90,6 +91,7 @@ $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $Exe
 $psi.UseShellExecute = $false
 $psi.EnvironmentVariables['LOCALAPPDATA'] = $isolated
+$psi.EnvironmentVariables['WCDESKTOP_START_MODULE'] = 'programs'
 $proc = [System.Diagnostics.Process]::Start($psi)
 
 $failures = @()
@@ -114,29 +116,29 @@ try {
     [ShortcutInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 400
 
-    if (-not (Test-ModuleTitle $root 'Installed Programs')) {
-        $failures += 'isolated default session did not start on Programs'
+    if (-not (Test-ModuleTitle $root 'Programs')) {
+        $failures += 'isolated session did not start on Programs'
     }
 
     $cases = @(
-        @{ Name = 'Ctrl+1'; Ctrl = $true; Alt = $false; Vk = 0x31; Scan = 0x02; Title = 'Installed Programs' },
+        @{ Name = 'Ctrl+1'; Ctrl = $true; Alt = $false; Vk = 0x31; Scan = 0x02; Title = 'Programs' },
         @{ Name = 'Ctrl+2'; Ctrl = $true; Alt = $false; Vk = 0x32; Scan = 0x03; Title = 'Hunter Mode' },
-        @{ Name = 'Ctrl+3'; Ctrl = $true; Alt = $false; Vk = 0x33; Scan = 0x04; Title = 'Windows Apps (Store / UWP)' },
+        @{ Name = 'Ctrl+3'; Ctrl = $true; Alt = $false; Vk = 0x33; Scan = 0x04; Title = 'Windows Apps' },
         @{ Name = 'Ctrl+4'; Ctrl = $true; Alt = $false; Vk = 0x34; Scan = 0x05; Title = 'Operation History' },
-        @{ Name = 'Ctrl+5'; Ctrl = $true; Alt = $false; Vk = 0x35; Scan = 0x06; Title = 'Browser Extensions' },
-        @{ Name = 'Ctrl+6'; Ctrl = $true; Alt = $false; Vk = 0x36; Scan = 0x07; Title = 'Browser Privacy Cleaner' },
+        @{ Name = 'Ctrl+5'; Ctrl = $true; Alt = $false; Vk = 0x35; Scan = 0x06; Title = 'Extensions' },
+        @{ Name = 'Ctrl+6'; Ctrl = $true; Alt = $false; Vk = 0x36; Scan = 0x07; Title = 'Browser Cleaner' },
         @{ Name = 'Ctrl+7'; Ctrl = $true; Alt = $false; Vk = 0x37; Scan = 0x08; Title = 'Backup Manager' },
         @{ Name = 'Ctrl+8'; Ctrl = $true; Alt = $false; Vk = 0x38; Scan = 0x09; Title = 'Junk Files' },
         @{ Name = 'Ctrl+9'; Ctrl = $true; Alt = $false; Vk = 0x39; Scan = 0x0A; Title = 'Windows Tools' },
         @{ Name = 'Ctrl+0'; Ctrl = $true; Alt = $false; Vk = 0x30; Scan = 0x0B; Title = 'Autoruns' },
         @{ Name = 'Alt+H'; Ctrl = $false; Alt = $true; Vk = 0x48; Scan = 0x23; Title = 'Hunter Mode' },
-        @{ Name = 'Alt+W'; Ctrl = $false; Alt = $true; Vk = 0x57; Scan = 0x11; Title = 'Windows Apps (Store / UWP)' },
-        @{ Name = 'Alt+R'; Ctrl = $false; Alt = $true; Vk = 0x52; Scan = 0x13; Title = 'Browser Extensions' },
+        @{ Name = 'Alt+W'; Ctrl = $false; Alt = $true; Vk = 0x57; Scan = 0x11; Title = 'Windows Apps' },
+        @{ Name = 'Alt+R'; Ctrl = $false; Alt = $true; Vk = 0x52; Scan = 0x13; Title = 'Extensions' },
         @{ Name = 'Alt+A'; Ctrl = $false; Alt = $true; Vk = 0x41; Scan = 0x1E; Title = 'Autoruns' },
         @{ Name = 'Alt+J'; Ctrl = $false; Alt = $true; Vk = 0x4A; Scan = 0x24; Title = 'Junk Files' },
         @{ Name = 'Alt+T'; Ctrl = $false; Alt = $true; Vk = 0x54; Scan = 0x14; Title = 'Windows Tools' },
         @{ Name = 'Alt+B'; Ctrl = $false; Alt = $true; Vk = 0x42; Scan = 0x30; Title = 'Backup Manager' },
-        @{ Name = 'Ctrl+Alt+T'; Ctrl = $true; Alt = $true; Vk = 0x54; Scan = 0x14; Title = 'Installation Trace Logs' },
+        @{ Name = 'Ctrl+Alt+T'; Ctrl = $true; Alt = $true; Vk = 0x54; Scan = 0x14; Title = 'Trace Logs' },
         @{ Name = 'Alt+O'; Ctrl = $false; Alt = $true; Vk = 0x4F; Scan = 0x18; Title = 'Settings' }
     )
 
@@ -155,29 +157,28 @@ try {
     }
     Send-ModifiedKey $true $false 0x55 0x16
     $wrongModuleStatus = $false
-    $wrongModuleArmed = $false
+    $wrongModuleReview = $false
     for ($attempt = 0; $attempt -lt 6; $attempt++) {
         $tree = Get-TreeText $root
         if ($tree.Contains('Ctrl+U uninstall is available only while the Programs module is active.')) {
             $wrongModuleStatus = $true
         }
-        if ([regex]::IsMatch($tree, "(?m)^ControlType\.Button::Confirm uninstall`r?$") -or
-            [regex]::IsMatch($tree, "(?m)^ControlType\.Text::Uninstall armed for .+; press Ctrl\+U again to confirm\.`r?$")) {
-            $wrongModuleArmed = $true
+        if ([regex]::IsMatch($tree, "(?m)^ControlType\.Button::Approve \d+ uninstalls?")) {
+            $wrongModuleReview = $true
         }
-        if ($wrongModuleStatus -or $wrongModuleArmed) { break }
+        if ($wrongModuleStatus -or $wrongModuleReview) { break }
         Start-Sleep -Milliseconds 250
     }
     Write-Output ('Ctrl+U outside Programs refuses contextually: ' + $(if ($wrongModuleStatus) { 'yes' } else { 'NO' }))
     if (-not $wrongModuleStatus) {
         $failures += 'Ctrl+U outside Programs did not expose the contextual refusal status'
     }
-    if ($wrongModuleArmed) {
-        $failures += 'Ctrl+U outside Programs armed a Programs uninstall target'
+    if ($wrongModuleReview) {
+        $failures += 'Ctrl+U outside Programs opened an uninstall review'
     }
 
     Send-ModifiedKey $false $true 0x55 0x16
-    $programsVisible = Test-ModuleTitle $root 'Installed Programs'
+    $programsVisible = Test-ModuleTitle $root 'Programs'
     if ($programsVisible) {
         Write-Output 'Alt+U -> Programs: yes'
     } else {
@@ -185,21 +186,20 @@ try {
         $failures += 'Alt+U did not expose the Programs module title in UIA'
     }
 
-    if ($programsVisible -and $wrongModuleStatus -and -not $wrongModuleArmed) {
+    if ($programsVisible -and $wrongModuleStatus -and -not $wrongModuleReview) {
         Send-ModifiedKey $true $false 0x55 0x16
-        $uninstallArmed = $false
+        $reviewOpened = $false
         for ($attempt = 0; $attempt -lt 6; $attempt++) {
             $tree = Get-TreeText $root
-            if ([regex]::IsMatch($tree, "(?m)^ControlType\.Button::Confirm uninstall`r?$") -or
-                [regex]::IsMatch($tree, "(?m)^ControlType\.Text::Uninstall armed for .+; press Ctrl\+U again to confirm\.`r?$")) {
-                $uninstallArmed = $true
+            if ([regex]::IsMatch($tree, "(?m)^ControlType\.Button::Approve \d+ uninstalls?")) {
+                $reviewOpened = $true
                 break
             }
             Start-Sleep -Milliseconds 250
         }
-        Write-Output ('Ctrl+U first activation arms without executing: ' + $(if ($uninstallArmed) { 'yes' } else { 'NO' }))
-        if (-not $uninstallArmed) {
-            $failures += 'one Ctrl+U activation did not expose the Confirm uninstall armed state'
+        Write-Output ('Ctrl+U opens the uninstall review: ' + $(if ($reviewOpened) { 'yes' } else { 'NO' }))
+        if (-not $reviewOpened) {
+            $failures += 'Ctrl+U in Programs did not open the uninstall review'
         }
     }
 

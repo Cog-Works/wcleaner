@@ -19,8 +19,9 @@ mod trace;
 pub(super) use apps::{browser_extensions_list, hunter_windows_list, windows_apps_list};
 pub(super) use archive::{backup_list, operation_history_list};
 pub(super) use clean::junk_files_list;
+use clean::{cleanup_footer, sector_card};
 pub(crate) use clean::{
-    cleanup_footer, file_icon, junk_header_tools, junk_selection, sector_card, sweep_workspace,
+    file_kind, junk_selection, kind_dot, kind_heading, kind_name, open_temp_folder, sweep_workspace,
 };
 pub(super) use privacy::browser_privacy_list;
 pub(super) use settings::settings_view;
@@ -111,7 +112,6 @@ fn refresh(exec: &Option<Rc<DesktopExec>>, language: &str) -> View {
 }
 
 pub(crate) fn page(
-    heading: impl Into<String>,
     summary: impl Into<String>,
     tools: Option<View>,
     offset: Signal<f32>,
@@ -120,7 +120,7 @@ pub(crate) fn page(
     let mut header = row()
         .id("module-header")
         .w_full()
-        .min_h(66.)
+        .min_h(36.)
         .items_center()
         .gap(space::GROUP)
         .when_container(narrow(856.), |s| {
@@ -132,7 +132,6 @@ pub(crate) fn page(
                 .grow()
                 .gap(space::TIGHT)
                 .when_container(narrow(856.), |s| s.w_full())
-                .child(crate::motion::route_label(headline(heading, 32.)))
                 .child(note(summary).text_size(scaled_font(14.))),
         );
     if let Some(tools) = tools {
@@ -458,6 +457,41 @@ pub(crate) fn instrument(max_diameter: f32, render: impl Fn(f32) -> View + 'stat
     })
 }
 
+/// [`instrument`] for a pane of its own: as large as both sides allow.
+pub(crate) fn fitted(max_diameter: f32, render: impl Fn(f32) -> View + 'static) -> View {
+    component(move |cx| {
+        let viewport = cx.state(None::<Signal<(f32, f32)>>);
+        let slot = viewport.clone();
+        column()
+            .w_full()
+            .h_full()
+            .min_w(0.)
+            .min_h(0.)
+            .items_center()
+            .justify_center()
+            .on_mount(move |node| {
+                slot.mutate(|size| {
+                    *size = node.observe_size();
+                    true
+                });
+            })
+            .child(switch(
+                move || {
+                    let (width, height) = viewport
+                        .with(|size| size.as_ref().map(Signal::get))
+                        .unwrap_or_default();
+                    (width.min(height).min(max_diameter) / space::UNIT).floor() as usize
+                },
+                move |units, _| {
+                    if units == 0 {
+                        return div();
+                    }
+                    render(units as f32 * space::UNIT)
+                },
+            ))
+    })
+}
+
 pub(crate) fn split() -> View {
     row()
         .w_full()
@@ -500,7 +534,7 @@ fn event(epoch: u64, index: usize, count: usize, card: View, language: &str) -> 
             div()
                 .w(1.)
                 .h(25.)
-                .bg(rgb(if index == 0 { c.canvas } else { c.border })),
+                .bg(rgb(if index == 0 { c.panel } else { c.border })),
         )
         .child(
             row()

@@ -456,6 +456,7 @@ pub(crate) fn browser_privacy_list(
                 crate::motion::platter(
                     diameter,
                     sizes.clone(),
+                    (0..sizes.len()).collect(),
                     selected.clone(),
                     &dial_label,
                     Some(toggle.clone()),
@@ -489,7 +490,6 @@ pub(crate) fn browser_privacy_list(
             move |yes, _| picker.footer(yes),
         ));
         page(
-            copy(language, "Browser Cleaner", "Browser-Bereinigung"),
             copy(
                 language,
                 "Choose which browser data to clear in each profile.",

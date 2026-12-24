@@ -2,7 +2,7 @@
 //! panel geometry, never the route selector or virtualized inventory.
 //! Accept, cancel, focus and hit targets don't wait for a transition.
 mod instrument;
-pub(crate) use instrument::{ReceiptTile, platter, receipt_platter, reticle, sector_color};
+pub(crate) use instrument::{ReceiptTile, kind_color, platter, receipt_platter, reticle};
 
 use crate::precision::Shell;
 use std::{cell::Cell, rc::Rc, time::Instant};
@@ -305,7 +305,7 @@ impl Motion {
     }
 }
 
-const DUST_MS: u32 = 2640;
+const DUST_MS: u32 = 3600;
 
 /// Presentation-only permission for one just-delivered journal receipt. A
 /// chart can be remounted by a refresh or resize without resetting its clock.
@@ -482,18 +482,6 @@ pub(crate) fn inspector(panel: View, key: u64) -> View {
 
 pub(crate) fn review(panel: View, key: u64) -> View {
     keyed_panel(panel, key, |m| &m.review)
-}
-
-pub(crate) fn dialog(panel: View) -> View {
-    component(move |cx| {
-        let Some(m) = cx.try_service::<Motion>() else {
-            return panel;
-        };
-        match &m.driver {
-            Some(driver) => paint(panel, driver.transition(cx, 340, true, || Some(()))),
-            None => panel,
-        }
-    })
 }
 
 #[cfg(test)]

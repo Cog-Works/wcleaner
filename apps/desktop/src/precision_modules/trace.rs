@@ -352,7 +352,6 @@ pub(crate) fn trace_logs_list(
     } else {
         content = content.child(captures).child(management);
     }
-    let heading = copy(language, "Trace Logs", "Installationsprotokolle").to_owned();
     let summary = copy(
         language,
         "Compare files and registry keys recorded during an installation.",
@@ -360,23 +359,9 @@ pub(crate) fn trace_logs_list(
     )
     .to_owned();
     if let Some(trace) = trace_ui {
-        page(
-            heading,
-            summary,
-            Some(refresh_button),
-            trace.list_scroll,
-            content,
-        )
+        page(summary, Some(refresh_button), trace.list_scroll, content)
     } else {
-        component(move |cx| {
-            page(
-                heading,
-                summary,
-                Some(refresh_button),
-                cx.state(0.),
-                content,
-            )
-        })
+        component(move |cx| page(summary, Some(refresh_button), cx.state(0.), content))
     }
 }
 

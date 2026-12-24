@@ -1,9 +1,15 @@
 //! Precision's shared design system. Views use logical points, not physical
 //! pixels. Type scales independently; hairlines, glyphs and corner radii are
 //! geometry, not spacing. The painter never reads the user's filesystem.
+mod backdrop;
 mod icons;
+mod launcher;
 mod shell;
-pub(super) use shell::{Shell, ViewRef, active_label, module_label, precision_shell, work_area};
+pub(super) use launcher::{Action, palette as action_palette};
+pub(super) use shell::{
+    Shell, ViewRef, action_bar, active_label, bar_button, module_label, module_name,
+    precision_shell, work_area,
+};
 pub(super) use wcleaner_core::settings::{DiskPattern as PatternMode, DiskSurface as Pattern};
 
 use super::scaled_font;
@@ -42,6 +48,8 @@ pub(super) mod space {
 pub(super) struct Colors {
     pub canvas: u32,
     pub sidebar: u32,
+    /// The floating panel, tabs and action bar over the backdrop.
+    pub panel: u32,
     pub surface: u32,
     pub elevated: u32,
     pub hover: u32,
@@ -98,6 +106,7 @@ impl Colors {
 const DARK: Colors = Colors {
     canvas: 0x101115,
     sidebar: 0x17181e,
+    panel: 0x17181e,
     surface: 0x1b1c23,
     elevated: 0x24262e,
     hover: 0x272930,
@@ -124,6 +133,7 @@ const DARK: Colors = Colors {
 const LIGHT: Colors = Colors {
     canvas: 0xedf1f6,
     sidebar: 0xe3e9f1,
+    panel: 0xf6f8fb,
     surface: 0xffffff,
     elevated: 0xf6f8fb,
     hover: 0xdce4ef,
@@ -150,6 +160,7 @@ const LIGHT: Colors = Colors {
 const CONTRAST: Colors = Colors {
     canvas: 0x000000,
     sidebar: 0x000000,
+    panel: 0x000000,
     surface: 0x0a0a0a,
     elevated: 0x141414,
     hover: 0x222222,
@@ -390,6 +401,23 @@ pub(super) fn phrase<'a>(language: &str, en: &'a str, de: &'a str) -> &'a str {
 }
 
 #[cfg(test)]
+pub(crate) fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let light = |value: u32| {
+        let linear = |shift: u32| {
+            let s = f64::from((value >> shift) & 0xff) / 255.;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -413,22 +441,6 @@ mod tests {
         }
     }
 
-    fn contrast_ratio(a: u32, b: u32) -> f64 {
-        let light = |value: u32| {
-            let linear = |shift: u32| {
-                let s = f64::from((value >> shift) & 0xff) / 255.;
-                if s <= 0.04045 {
-                    s / 12.92
-                } else {
-                    ((s + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
-        };
-        let (a, b) = (light(a), light(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     #[test]
     fn every_preset_keeps_readable_actions_rows_and_semantic_states() {
         for theme in [Theme::Dark, Theme::Light, Theme::HighContrast] {
@@ -450,7 +462,8 @@ mod tests {
                 check(c.accent, c.selected, 3.);
                 check(c.accent, c.accent_soft, 4.5);
                 for fill in [
-                    c.canvas, c.surface, c.elevated, c.sidebar, c.hover, c.active, c.selected,
+                    c.canvas, c.panel, c.surface, c.elevated, c.sidebar, c.hover, c.active,
+                    c.selected,
                 ] {
                     check(c.primary, fill, 4.5);
                     check(c.secondary, fill, 4.5);

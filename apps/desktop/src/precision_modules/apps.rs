@@ -382,7 +382,6 @@ pub(crate) fn hunter_windows_list(
         picker = picker.child(records(cards, search, language));
     }
     page(
-        copy(language, "Hunter Mode", "Jägermodus"),
         copy(
             language,
             "Select an open window to identify the installed program behind it.",
@@ -570,7 +569,6 @@ pub(crate) fn windows_apps_list(
         false,
     );
     page(
-        copy(language, "Windows Apps", "Windows-Apps"),
         copy(
             language,
             "Review Store apps installed for your account and protected Windows components.",
@@ -785,7 +783,6 @@ pub(crate) fn browser_extensions_list(
         ));
     }
     page(
-        copy(language, "Browser Extensions", "Browser-Erweiterungen"),
         copy(
             language,
             "Inspect browser extensions by profile before making changes.",

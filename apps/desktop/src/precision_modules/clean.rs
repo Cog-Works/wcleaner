@@ -101,13 +101,56 @@ pub(super) fn marker(checked: bool, available: bool) -> View {
     }
 }
 
-fn file_tile(index: usize, diameter: f32) -> View {
-    let glyph = ["file-code", "file-box", "file-text", "file-cog"][index % 4];
-    glyph_tile(glyph, index, diameter)
+/// What a file is, by its extension only. It picks a color and a heading; it
+/// never decides whether the file may be cleaned.
+pub(crate) fn file_kind(path: &str) -> usize {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let extension = name
+        .rsplit_once('.')
+        .map_or("", |(_, extension)| extension)
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "dmp" | "mdmp" | "hdmp" | "wer" => 1,
+        "msi" | "msp" | "msix" | "exe" | "cab" => 2,
+        "log" | "etl" | "trace" => 3,
+        _ => 0,
+    }
 }
 
-pub(crate) fn file_icon(index: usize) -> View {
-    file_tile(index, 36.)
+pub(crate) fn kind_name(kind: usize, language: &str) -> &'static str {
+    match kind {
+        1 => copy(language, "Crash dumps", "Absturzabbilder"),
+        2 => copy(language, "Installers", "Installationsdateien"),
+        3 => copy(language, "Logs", "Protokolle"),
+        _ => copy(language, "Temporary files", "Temporäre Dateien"),
+    }
+}
+
+pub(crate) fn kind_dot(kind: usize) -> View {
+    div()
+        .size(10., 10.)
+        .rounded(5.)
+        .shrink_0()
+        .bg(rgb(crate::motion::kind_color(kind)))
+        .accessible_hidden()
+}
+
+/// A heading for the files of one kind: its color, name and total.
+pub(crate) fn kind_heading(kind: usize, count: usize, bytes: u64, language: &str) -> View {
+    row()
+        .w_full()
+        .min_h(34.)
+        .items_center()
+        .gap(space::RELATED)
+        .px(space::TIGHT)
+        .child(kind_dot(kind))
+        .child(
+            title(kind_name(kind, language))
+                .text_size(scaled_font(13.))
+                .grow()
+                .min_w(0.),
+        )
+        .child(note(format!("{count}  ·  {}", size(bytes))))
 }
 
 pub(super) fn selection_row(label: String) -> View {
@@ -121,7 +164,7 @@ pub(super) fn selection_row(label: String) -> View {
         .px(space::TIGHT)
         .border(0.)
         .rounded(8.)
-        .bg(rgb(c.canvas))
+        .bg(rgb(c.panel))
         .hover(move |s| s.bg(rgb(c.hover)))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .accessible_label(label)
@@ -155,30 +198,77 @@ fn panoramic() -> Query {
     Query::new().min_w(scaled_font(2048.).max(2048.))
 }
 
-/// On a wide display use the third pane for selection and actions, not
-/// whitespace between filenames and sizes. The same controls return below
-/// the results when larger type or a smaller viewport needs that width.
-pub(crate) fn sweep_workspace(platter: View, details: View, actions: View) -> View {
-    let medium = Query::new()
-        .min_w(scaled_font(864.).max(864.))
-        .max_w(scaled_font(1072.));
-    let short = Query::new().max_h(784.);
-    stack()
+/// The ring stays put while the list next to it scrolls. On a narrow window
+/// the list moves below.
+pub(crate) fn sweep_workspace(ring: View, side: View, offset: Signal<f32>) -> View {
+    let c = colors();
+    row()
         .id("sweep-workspace")
-        .when_container(short, |s| s.gap(space::PANEL))
-        .when_container(panoramic(), |s| s.flex_row().items_start())
+        .w_full()
+        .h_full()
+        .container()
         .child(
-            split()
-                .when_container(medium, |s| s.flex_row())
-                .when_container(panoramic(), |s| s.grow().flex_basis(0.))
+            row()
+                .w_full()
+                .h_full()
+                .min_h(0.)
+                .when_container(narrow(840.), |s| s.flex_col())
                 .child(
-                    platter
-                        .when_container(medium, |s| s.w_percent(40.))
-                        .when_container(short, |s| s.min_h(0.)),
+                    column()
+                        .grow()
+                        .flex_basis(0.)
+                        .min_w(0.)
+                        .h_full()
+                        .min_h(0.)
+                        .p(space::PAGE)
+                        .when_container(narrow(840.), |s| {
+                            s.w_full()
+                                .flex_grow(0.)
+                                .h_percent(42.)
+                                .flex_basis(zgx::layout::Length::Auto)
+                                .p(space::GROUP)
+                        })
+                        .child(ring),
                 )
-                .child(details.when_container(medium, |s| s.grow().flex_basis(0.))),
+                .child(
+                    scroll(offset)
+                        .id("cleanup-results")
+                        .w_percent(42.)
+                        .min_w(scaled_font(360.).clamp(360., 520.))
+                        .max_w(720.)
+                        .shrink_0()
+                        .h_full()
+                        .min_h(0.)
+                        .border_edges(zgx::scene::Insets {
+                            left: 1.,
+                            ..Default::default()
+                        })
+                        .border_color(rgb(c.border))
+                        .scrollbar(true)
+                        .scrollbar_style(crate::precision::rail())
+                        .when_container(narrow(840.), |s| {
+                            s.w_full()
+                                .min_w(0.)
+                                .max_w_percent(100.)
+                                .grow()
+                                .flex_shrink(1.)
+                                .flex_basis(0.)
+                                .border_edges(zgx::scene::Insets {
+                                    top: 1.,
+                                    ..Default::default()
+                                })
+                        })
+                        .child(
+                            column()
+                                .w_full()
+                                .shrink_0()
+                                .container()
+                                .gap(space::PANEL)
+                                .p(space::PANEL)
+                                .child(side),
+                        ),
+                ),
         )
-        .child(actions)
 }
 
 pub(crate) fn cleanup_footer(body: View, actions: View) -> View {
@@ -226,30 +316,39 @@ fn file_row(
         .unwrap_or(&file.path)
         .to_owned();
     let caption = if allowed {
-        copy(language, "Temporary file", "Temporäre Datei")
+        kind_name(file_kind(&file.path), language)
     } else if file.assessment.disposition == CandidateDisposition::ManualReview {
         copy(language, "Review only", "Nur prüfen")
     } else {
         copy(language, "Excluded", "Ausgeschlossen")
     };
     let bytes = size(file.reclaimable_bytes);
-    let detail = format!(
-        "{caption}   ·   {} {}",
-        size(file.logical_bytes),
-        copy(language, "logical", "logisch")
-    );
+    let folder = file
+        .path
+        .rsplit_once(['/', '\\'])
+        .map_or("", |(parent, _)| parent)
+        .to_owned();
+    let mut detail = if allowed {
+        folder
+    } else {
+        format!("{caption}  ·  {folder}")
+    };
+    if file.logical_bytes != file.reclaimable_bytes {
+        detail = format!(
+            "{} {}  ·  {detail}",
+            size(file.logical_bytes),
+            copy(language, "logical", "logisch")
+        );
+    }
     let state = selected.clone();
     let mark = switch(
         move || allowed && selected_at(&state, index),
         move |checked, _| marker(checked, allowed),
     );
-    let tile = if allowed {
-        file_tile(index, 42.)
-    } else {
-        glyph_tile("lock-keyhole", index, 42.).bg(rgb(c.caution_soft))
-    };
-    let check = selection_row(format!("{} · {detail} · {bytes}", file.path))
-        .min_h(87.)
+    let check = selection_row(format!("{} · {caption} · {bytes}", file.path))
+        .min_h(scaled_font(46.).max(52.))
+        .py(space::RELATED)
+        .gap(space::GROUP)
         .grow()
         .flex_basis(0.)
         .min_w(0.)
@@ -258,25 +357,19 @@ fn file_row(
         .disabled(!allowed)
         .on_click(move || toggle(index))
         .child(mark)
-        .child(tile.when_container(narrow(580.), |s| s.hidden()))
         .child(
             identity()
                 .min_w(0.)
-                .child(title(name).text_size(scaled_font(15.)).truncate())
-                .child(note(detail).text_color(rgb(if allowed { c.muted } else { c.caution }))),
+                .gap(2.)
+                .child(title(name).text_size(scaled_font(14.)).truncate())
+                .child(
+                    note(detail)
+                        .text_size(scaled_font(12.))
+                        .text_color(rgb(if allowed { c.muted } else { c.caution }))
+                        .truncate(),
+                ),
         )
-        .child(
-            note(
-                file.path
-                    .rsplit_once(['/', '\\'])
-                    .map_or("", |(parent, _)| parent)
-                    .to_owned(),
-            )
-            .hidden()
-            .when_container(panoramic(), |s| s.flex().grow().flex_basis(0.).min_w(0.))
-            .truncate(),
-        )
-        .child(title(bytes).text_size(scaled_font(14.)).shrink_0());
+        .child(title(bytes).text_size(scaled_font(13.)).shrink_0());
     let path = file.path.clone();
     let description = format!("{}: {path}", copy(language, "File location", "Speicherort"));
     // Disclosure and selection are sibling controls. Inspecting a path must
@@ -302,7 +395,7 @@ fn file_row(
                             .rounded(6.)
                             .items_center()
                             .justify_center()
-                            .bg(rgb(c.canvas))
+                            .bg(rgb(c.panel))
                             .hover(move |s| s.bg(rgb(c.hover)))
                             .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
                             .accessible_label(description)
@@ -339,41 +432,23 @@ fn file_row(
                         }
                     }),
             )
-            .child(line())
     })
 }
 
+/// Everything the scan saw, not only what may be cleaned.
 fn scan_breakdown(inventory: &JunkInventory, language: &str) -> View {
     let c = colors();
     let bytes = scan_bytes(inventory);
-    let count = inventory.automatic_targets.len();
     column()
         .w_full()
-        .grow()
-        .justify_center()
         .gap(space::RELATED)
-        .px(space::RELATED)
-        .child(
-            cluster()
-                .w_full()
-                .child(icon("hard-drive", c.secondary, 17.))
-                .child(
-                    title(copy(language, "Temporary files", "Temporäre Dateien"))
-                        .text_size(scaled_font(14.)),
-                )
-                .child(div().grow())
-                .child(note(format!(
-                    "{count} {}",
-                    copy(language, "eligible", "freigebbar")
-                ))),
-        )
         .child(
             distribution(&[
                 (bytes.retained, c.muted),
                 (bytes.review, c.caution),
                 (bytes.eligible, c.accent),
             ])
-            .h(7.),
+            .h(6.),
         )
         .child(
             cluster()
@@ -397,88 +472,41 @@ fn scan_breakdown(inventory: &JunkInventory, language: &str) -> View {
         )
 }
 
-pub(crate) fn junk_header_tools(exec: &Option<Rc<DesktopExec>>, language: &str) -> View {
-    let c = colors();
-    // The host scans configured temp roots, not a selected whole drive.
+/// The host scans its configured temp folders, not a whole drive.
+pub(crate) fn open_temp_folder(exec: &DesktopExec, language: &str) {
     let roots = crate::default_junk_scan_roots();
-    let tooltip = roots
+    let Some(root) = roots
         .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let exec_for_click = exec.clone();
-    let click_language = language.to_owned();
-    cluster()
-        .gap(space::GROUP)
-        .child(
-            button()
-                .flex_row()
-                .items_center()
-                .min_h(40.)
-                .px(space::PANEL)
-                .gap(space::RELATED)
-                .border_1()
-                .border_color(rgb(c.border))
-                .rounded(9.)
-                .bg(rgb(c.elevated))
-                .hover(move |s| s.bg(rgb(c.hover)).border_color(rgb(c.strong)))
-                .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-                .accessible_label(copy(language, "Open temp folders", "Temp-Ordner öffnen"))
-                .tooltip(tooltip)
-                .child(icon("hard-drive", c.primary, 17.))
-                .child(
-                    note(copy(language, "Temp folders", "Temp-Ordner")).text_size(scaled_font(14.)),
+        .find(|path| path.is_dir())
+        .or_else(|| roots.first())
+    else {
+        exec.status.set(
+            copy(
+                language,
+                "No temp folder is available to open.",
+                "Kein Temp-Ordner zum Öffnen verfügbar.",
+            )
+            .into(),
+        );
+        return;
+    };
+    exec.status.set(
+        match std::process::Command::new("explorer.exe").arg(root).spawn() {
+            Ok(_) => format!(
+                "{}: {}",
+                copy(language, "Opened temp folder", "Temp-Ordner geöffnet"),
+                root.display()
+            ),
+            Err(error) => format!(
+                "{}: {error}",
+                copy(
+                    language,
+                    "Could not open temp folder",
+                    "Temp-Ordner konnte nicht geöffnet werden"
                 )
-                .on_click(move || {
-                    let language = click_language.as_str();
-                    let roots = crate::default_junk_scan_roots();
-                    let Some(root) = roots
-                        .iter()
-                        .find(|path| path.is_dir())
-                        .or_else(|| roots.first())
-                    else {
-                        if let Some(exec) = &exec_for_click {
-                            exec.status.set(
-                                copy(
-                                    language,
-                                    "No temp folder is available to open.",
-                                    "Kein Temp-Ordner zum Öffnen verfügbar.",
-                                )
-                                .into(),
-                            );
-                        }
-                        return;
-                    };
-                    match std::process::Command::new("explorer.exe").arg(root).spawn() {
-                        Ok(_) => {
-                            if let Some(exec) = &exec_for_click {
-                                exec.status.set(format!(
-                                    "{}: {}",
-                                    copy(language, "Opened temp folder", "Temp-Ordner geöffnet"),
-                                    root.display()
-                                ));
-                            }
-                        }
-                        Err(error) => {
-                            if let Some(exec) = &exec_for_click {
-                                exec.status.set(format!(
-                                    "{}: {error}",
-                                    copy(
-                                        language,
-                                        "Could not open temp folder",
-                                        "Temp-Ordner konnte nicht geöffnet werden"
-                                    )
-                                ));
-                            }
-                        }
-                    }
-                }),
-        )
-        .child(refresh_control(
-            exec,
-            language,
-            copy(language, "Scan again", "Erneut scannen"),
-        ))
+            ),
+        },
+    );
 }
 
 pub(super) fn file_results(rows: Vec<View>, language: &str, search: &str) -> View {
@@ -505,7 +533,6 @@ pub(crate) fn junk_files_list(
     inventory: Rc<JunkInventory>,
     search: &str,
     exec: Option<Rc<DesktopExec>>,
-    _armed_clean: Signal<Option<String>>,
     language: &str,
     offset: Signal<f32>,
 ) -> View {
@@ -531,13 +558,23 @@ pub(crate) fn junk_files_list(
                 }
             });
         });
-        let mut rows = Vec::new();
+        let kinds = inventory
+            .rows
+            .iter()
+            .map(|file| file_kind(&file.path))
+            .collect::<Vec<_>>();
+        let mut groups: [(usize, u64, Vec<View>); 4] = Default::default();
         let mut sizes = vec![0; inventory.rows.len()];
+        let mut shown = 0;
         for (index, file) in visible_files(&inventory, &search) {
             if mask[index] {
                 sizes[index] = file.reclaimable_bytes;
             }
-            rows.push(file_row(
+            shown += 1;
+            let group = &mut groups[kinds[index]];
+            group.0 += 1;
+            group.1 = group.1.saturating_add(file.reclaimable_bytes);
+            group.2.push(file_row(
                 index,
                 file,
                 mask[index],
@@ -547,32 +584,21 @@ pub(crate) fn junk_files_list(
             ));
         }
         let dial = selected.clone();
-        let caption = copy(language, "Reclaimable", "Freigebbar").to_owned();
-        let chart = instrument(656., move |diameter| {
+        let caption = copy(language, "Selected", "Ausgewählt").to_owned();
+        let chart = fitted(560., move |diameter| {
             crate::motion::platter(
                 diameter,
                 sizes.clone(),
+                kinds.clone(),
                 dial.clone(),
                 &caption,
                 Some(toggle.clone()),
             )
         });
-        let platter = sector_card(chart, scan_breakdown(&inventory, language));
-        let mut files = split_body()
-            .child(
-                cluster()
-                    .w_full()
-                    .min_h(58.)
-                    .child(headline(
-                        copy(language, "Scan results", "Scanergebnisse"),
-                        21.,
-                    ))
-                    .child(count_badge(rows.len()))
-                    .child(div().grow())
-                    .child(note(copy(language, "Largest first", "Größte zuerst")).font_weight(500))
-                    .child(icon("arrow-down-wide-narrow", c.secondary, 16.)),
-            )
-            .child(line());
+        let mut files = column()
+            .w_full()
+            .gap(space::PANEL)
+            .child(scan_breakdown(&inventory, language));
         if inventory.truncated || inventory.issue_count > 0 {
             let suffix = if inventory.truncated {
                 copy(language, " · Scan truncated", " · Scan gekürzt")
@@ -592,10 +618,9 @@ pub(crate) fn junk_files_list(
                 .text_color(rgb(c.caution)),
             );
         }
-        if inventory.rows.len() > rows.len() {
+        if inventory.rows.len() > shown {
             files = files.child(note(format!(
-                "{}/{} · {}",
-                rows.len(),
+                "{shown}/{} · {}",
                 inventory.rows.len(),
                 copy(
                     language,
@@ -607,79 +632,34 @@ pub(crate) fn junk_files_list(
         if exec.is_none() {
             files = files.child(note(tr(language, "status.worker-offline")));
         }
-        files = files.child(file_results(rows, language, &search)).child(
-            notice(
-                "shield-check",
-                c.safe,
-                format!(
-                    "{} · {} {}",
-                    copy(
-                        language,
-                        "Documents, media and archives are excluded.",
-                        "Dokumente, Medien und Archive sind ausgeschlossen."
-                    ),
-                    inventory.protected_documents_excluded,
-                    copy(language, "protected", "geschützt")
-                ),
-            )
-            .min_h(58.),
-        );
-        let summary = selected.clone();
-        let suffix = copy(language, "files selected", "Dateien ausgewählt").to_owned();
-        let none = selected.clone();
-        let clear = selected.clone();
-        let controls = cleanup_footer(
-            identity()
-                .child(
-                    text_signal(move || {
-                        format!(
-                            "{} {suffix}",
-                            summary.with(|v| v.iter().filter(|v| **v).count())
-                        )
-                    })
-                    .text_color(rgb(c.primary))
-                    .text_size(scaled_font(18.))
-                    .font_weight(600),
-                )
-                .child(
-                    note(copy(
-                        language,
-                        "Review the cleanup plan before anything is removed.",
-                        "Prüfen Sie den Plan, bevor Dateien entfernt werden.",
-                    ))
-                    .text_size(scaled_font(14.)),
-                ),
-            cluster()
-                .gap(space::PANEL)
-                .when_container(panoramic(), |s| s.flex_col().items_stretch())
-                .child(
-                    action(copy(language, "Clear selection", "Auswahl löschen"))
-                        .id("junk-clear")
-                        .min_h(44.)
-                        .bg(rgb(c.surface))
-                        .disabled_when(move || none.with(|v| !v.iter().any(|v| *v)))
-                        .on_click(move || {
-                            clear.update(|v| v.fill(false));
-                        }),
-                )
-                .child(crate::precision_cleanup::review_button(
-                    exec.clone(),
-                    inventory.clone(),
-                    selected,
+        if shown == 0 {
+            files = files.child(records(Vec::new(), &search, language));
+        }
+        for (kind, (count, bytes, rows)) in groups.into_iter().enumerate() {
+            if count > 0 {
+                files = files.child(
+                    column()
+                        .w_full()
+                        .child(kind_heading(kind, count, bytes, language))
+                        .children_vec(rows),
+                );
+            }
+        }
+        files = files.child(line()).child(notice(
+            "shield-check",
+            c.safe,
+            format!(
+                "{} · {} {}",
+                copy(
                     language,
-                )),
-        );
-        page(
-            copy(language, "Junk Files", "Junk-Dateien"),
-            copy(
-                language,
-                "Review temporary files before cleaning your drive.",
-                "Prüfen Sie temporäre Dateien vor der Bereinigung.",
+                    "Documents, media and archives are excluded.",
+                    "Dokumente, Medien und Archive sind ausgeschlossen."
+                ),
+                inventory.protected_documents_excluded,
+                copy(language, "protected", "geschützt")
             ),
-            Some(junk_header_tools(&exec, language)),
-            offset,
-            sweep_workspace(platter, files, controls),
-        )
+        ));
+        sweep_workspace(chart, files, offset)
     })
 }
 
@@ -746,6 +726,20 @@ mod tests {
         assert!(all[..RESULT_LIMIT].iter().all(|checked| *checked));
         assert!(!all[RESULT_LIMIT]);
         assert!(junk_selection(&scan, &format!("file{RESULT_LIMIT}."))[RESULT_LIMIT]);
+    }
+
+    #[test]
+    fn a_kind_comes_from_the_last_extension_and_defaults_to_temporary() {
+        for (path, kind) in [
+            (r"C:\Temp\a.tmp", 0),
+            (r"C:\Temp\a.log.tmp", 0),
+            (r"C:\Temp.log\noextension", 0),
+            ("C:/Temp/App.DMP", 1),
+            (r"C:\Temp\setup.MSI", 2),
+            (r"C:\Temp\install.log", 3),
+        ] {
+            assert_eq!(file_kind(path), kind, "{path}");
+        }
     }
 
     #[test]

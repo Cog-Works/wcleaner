@@ -276,7 +276,6 @@ pub(crate) fn windows_tools_list(
             "Tools marked for confirmation can change your system. A recorded launch does not mean the task completed.",
             "Bestätigungspflichtige Tools können Ihr System verändern. Ein protokollierter Start ist kein Abschlussnachweis.")));
     page(
-        copy(language, "Windows Tools", "Windows-Tools"),
         copy(
             language,
             "Open a Windows utility and check whether it needs administrator access.",
@@ -686,7 +685,6 @@ pub(crate) fn autoruns_list(
         )));
     }
     page(
-        copy(language, "Autoruns", "Autostart"),
         copy(
             language,
             "Control which programs launch at sign-in or run in the background.",

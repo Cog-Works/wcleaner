@@ -237,7 +237,9 @@ impl Default for UiSettings {
             font_scale: 1.0,
             font_family: UiFontFamily::System,
             language: default_language(),
-            start_module: default_start_module(),
+            // New profiles open on the overview. A document saved without
+            // this field keeps opening on Programs, as it always has.
+            start_module: HOME_PAGE_ID.into(),
             minimize_to_tray: false,
             picker_compact: false,
             update_checks_enabled: false,
@@ -263,6 +265,10 @@ pub const KNOWN_MODULE_IDS: &[&str] = &[
     "windows-tools",
     "history",
 ];
+
+/// The overview the app opens on. It is not a module: it can be the start
+/// page, but it can never be hidden.
+pub const HOME_PAGE_ID: &str = "home";
 
 impl UiSettings {
     /// Validate every field. Returns Err with a precise reason on the first
@@ -335,9 +341,11 @@ impl UiSettings {
                 ));
             }
         }
-        if !KNOWN_MODULE_IDS.contains(&self.start_module.as_str()) {
+        if self.start_module != HOME_PAGE_ID
+            && !KNOWN_MODULE_IDS.contains(&self.start_module.as_str())
+        {
             return Err(format!(
-                "unknown start module {:?}; expected one of {}",
+                "unknown start module {:?}; expected {HOME_PAGE_ID} or one of {}",
                 self.start_module,
                 KNOWN_MODULE_IDS.join(", ")
             ));
@@ -516,6 +524,20 @@ mod tests {
     fn rejects_unknown_module() {
         let settings = UiSettings {
             start_module: "shell".into(),
+            ..UiSettings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn home_can_be_the_start_page_but_never_hidden() {
+        assert_eq!(UiSettings::default().start_module, HOME_PAGE_ID);
+        assert!(UiSettings::default().validate().is_ok());
+        let legacy = r#"{"schema_version":1,"font_scale":1.0,"language":"en","theme":"light"}"#;
+        assert_eq!(parse_settings(legacy).unwrap().start_module, "programs");
+        let settings = UiSettings {
+            hidden_modules: vec![HOME_PAGE_ID.into()],
+            start_module: "programs".into(),
             ..UiSettings::default()
         };
         assert!(settings.validate().is_err());

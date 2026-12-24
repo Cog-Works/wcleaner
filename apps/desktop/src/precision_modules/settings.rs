@@ -370,30 +370,16 @@ fn disk_preview(language: &str) -> View {
     let values = vec![412_000_000, 284_000_000, 118_500_000, 96_400_000];
     let disk = component(move |cx| {
         let mask = cx.state(vec![true; values.len()]);
-        crate::motion::platter(448., values, mask, sample, None)
+        crate::motion::platter(448., values, vec![0, 1, 3, 2], mask, sample, None)
     });
     let mut legend = cluster().w_full().justify_between().min_h(40.);
-    for (index, caption) in [
-        "Cache",
-        copy(language, "Dump", "Abbild"),
-        copy(language, "Log", "Protokoll"),
-        "Build",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for kind in 0..4 {
         legend = legend.child(
             row()
                 .items_center()
                 .gap(space::RELATED)
-                .child(
-                    div()
-                        .size(10., 10.)
-                        .rounded(5.)
-                        .bg(rgb(crate::motion::sector_color(index, true)))
-                        .accessible_hidden(),
-                )
-                .child(note(caption)),
+                .child(kind_dot(kind))
+                .child(note(kind_name(kind, language))),
         );
     }
     card()
@@ -662,6 +648,22 @@ pub(crate) fn settings_view(
         );
     }
     let mut starts = cluster();
+    // Home can be the start page. It can't be hidden, so it is only here.
+    let home = localized_module_label(wcleaner_core::settings::HOME_PAGE_ID, language);
+    let pending = trf(language, "settings.start-module-set", &[&home]);
+    let (ui, state) = (settings_ui.clone(), status.clone());
+    starts = starts.child(
+        choice(
+            &home,
+            current.start_module == wcleaner_core::settings::HOME_PAGE_ID,
+        )
+        .accessible_label(trf(language, "settings.start-module-option", &[&home]))
+        .on_click(move || {
+            save(&ui, &state, pending.clone(), |s| {
+                s.start_module = wcleaner_core::settings::HOME_PAGE_ID.into()
+            });
+        }),
+    );
     let mut visibility = cluster();
     for &id in KNOWN_MODULE_IDS {
         let hidden = current.hidden_modules.iter().any(|value| value == id);
@@ -875,7 +877,6 @@ pub(crate) fn settings_view(
             panels.diagnostics,
         ));
     page(
-        tr(language, "nav.settings"),
         copy(
             language,
             "Adjust how WCleaner displays your files and moves between views.",

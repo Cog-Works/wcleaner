@@ -1090,7 +1090,7 @@ impl Panel<'_> {
                     .w_full()
                     .gap(space::TIGHT)
                     .p(space::GROUP)
-                    .bg(rgb(c.canvas))
+                    .bg(rgb(c.panel))
                     .rounded(space::RELATED)
                     .child(caption(label, 11., c.caution))
                     .child(mono(value, 12., c.primary).w_full().text_wrap(true)),
@@ -1157,7 +1157,7 @@ impl Panel<'_> {
                     .gap(space::TIGHT)
                     .border(1.)
                     .border_color(rgb(c.border))
-                    .bg(rgb(c.canvas))
+                    .bg(rgb(c.panel))
                     .rounded(space::RELATED)
                     .child(
                         mono(identity(item), 12., c.primary)
