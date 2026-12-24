@@ -1976,6 +1976,18 @@ pub fn assess_candidate_normalized(
     shared_dependency: bool,
     normalized_exclusions: &[String],
 ) -> CandidateAssessment {
+    assess_path_normalized(normalized, normalized_exclusions, || {
+        assess_ownership(evidence, intensity, similar_name_only, shared_dependency)
+    })
+}
+
+/// [`assess_candidate_normalized`] with the answer of [`assess_ownership`]
+/// already known, for scans that ask about many paths below one root.
+pub fn assess_path_normalized(
+    normalized: &str,
+    normalized_exclusions: &[String],
+    ownership: impl FnOnce() -> CandidateAssessment,
+) -> CandidateAssessment {
     if let PathDisposition::ReviewOnly(reason) =
         evaluate_path_normalized(normalized, normalized_exclusions)
     {
@@ -1997,7 +2009,17 @@ pub fn assess_candidate_normalized(
             reasons: vec![reason],
         };
     }
+    ownership()
+}
 
+/// The part of an assessment that doesn't depend on the path. It is the same
+/// for everything below one scan root whose path isn't protected or excluded.
+pub fn assess_ownership(
+    evidence: &[OwnershipEvidence],
+    intensity: &ScanIntensity,
+    similar_name_only: bool,
+    shared_dependency: bool,
+) -> CandidateAssessment {
     if shared_dependency {
         return CandidateAssessment {
             disposition: CandidateDisposition::ManualReview,

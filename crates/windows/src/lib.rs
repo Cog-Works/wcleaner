@@ -10142,14 +10142,11 @@ pub fn system_prefers_dark_theme() -> bool {
 
 /// Watch the per-user personalization key for OS light/dark theme changes.
 /// Runs indefinitely on the calling thread: opens the key, waits for change
-/// notifications, and re-reads the preference into `dark` after each one,
-/// setting `dirty` so a UI poller can apply it. Best-effort cosmetic watching:
+/// notifications, and calls `changed` with whether apps should be dark after
+/// each one. Best-effort cosmetic watching:
 /// if the key cannot be opened or the wait fails, the thread simply stops,
 /// leaving the last known preference in place.
-pub fn watch_system_theme_changes(
-    dark: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+pub fn watch_system_theme_changes(changed: impl Fn(bool)) {
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RegNotifyChangeKeyValue,
         RegOpenKeyExW,
@@ -10179,11 +10176,7 @@ pub fn watch_system_theme_changes(
             if WaitForSingleObject(event, INFINITE) != 0 {
                 break;
             }
-            dark.store(
-                system_prefers_dark_theme(),
-                std::sync::atomic::Ordering::Release,
-            );
-            dirty.store(true, std::sync::atomic::Ordering::Release);
+            changed(system_prefers_dark_theme());
         }
         windows_sys::Win32::Foundation::CloseHandle(event);
         windows_sys::Win32::System::Registry::RegCloseKey(key);

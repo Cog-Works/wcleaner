@@ -16,14 +16,14 @@ permissions:
   contents: read
 
 env:
-  WC_BASELINE: 8c8b912cb4fdcb4a3ec374324aaffb3cd94b0c4a
+  WC_BASELINE: 6d7dfea9099ba9616f022d00d9c8acb7093f2bac
   CARGO_TERM_COLOR: always
 
 jobs:
   measure:
     name: x64 release CLI, catalog and fixture desktop
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Check out the benchmark harness
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 resolved on the original green Windows run
@@ -65,7 +65,9 @@ jobs:
           $candidateSha = (git rev-parse HEAD).Trim()
           New-Item -ItemType Directory -Force -Path perf-results | Out-Null
           python -B validation/performance/windows_baseline.py --bin-dir target/x86_64-pc-windows-msvc/release --catalog-cases catalog/benchmark-cases-ci.json --baseline-sha $candidateSha --output perf-results/windows-candidate.json
+          if ($LASTEXITCODE) { throw 'The candidate was not measured' }
           python -B validation/performance/windows_baseline.py --bin-dir baseline/target/x86_64-pc-windows-msvc/release --catalog-cases baseline/catalog/benchmark-cases-ci.json --baseline-sha $env:WC_BASELINE --output perf-results/windows-baseline.json
+          if ($LASTEXITCODE) { throw 'The baseline was not measured' }
       - name: Attach raw samples and summaries
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4 resolved on the original green Windows run

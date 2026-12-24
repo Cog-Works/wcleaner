@@ -1205,25 +1205,24 @@ struct ViewStateWriterState {
     pending: Option<InventoryViewState>,
     writing: bool,
     closed: bool,
-    last_error: Option<String>,
 }
 
 /// One coalescing background writer for cosmetic view-state saves. Submitting
 /// while a write is in flight replaces any queued state with the newest one;
-/// every file replacement is atomic, and errors remain readable for the shell.
+/// every file replacement is atomic, and the shell is told about errors.
 pub struct InventoryViewStateWriter {
     shared: Arc<ViewStateWriterShared>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl InventoryViewStateWriter {
-    pub fn spawn(path: PathBuf) -> Result<Self, String> {
+    /// `failed` is called on the writer's thread.
+    pub fn spawn(path: PathBuf, failed: impl Fn(String) + Send + 'static) -> Result<Self, String> {
         let shared = Arc::new(ViewStateWriterShared {
             state: Mutex::new(ViewStateWriterState {
                 pending: None,
                 writing: false,
                 closed: false,
-                last_error: None,
             }),
             ready: Condvar::new(),
         });
@@ -1245,12 +1244,11 @@ impl InventoryViewStateWriter {
                     guard.writing = true;
                     drop(guard);
                     let outcome = save_inventory_view_state_to(&path, &next);
+                    if let Err(error) = outcome {
+                        failed(error);
+                    }
                     guard = worker_shared.state.lock().unwrap();
                     guard.writing = false;
-                    match outcome {
-                        Ok(()) => guard.last_error = None,
-                        Err(error) => guard.last_error = Some(error),
-                    }
                     worker_shared.ready.notify_all();
                 }
             })
@@ -1268,10 +1266,6 @@ impl InventoryViewStateWriter {
         }
         guard.pending = Some(state);
         self.shared.ready.notify_all();
-    }
-
-    pub fn take_error(&self) -> Option<String> {
-        self.shared.state.lock().unwrap().last_error.take()
     }
 
     pub fn wait_idle(&self) {
@@ -1319,7 +1313,12 @@ mod tests {
         assert!(save_inventory_view_state_to(&path, &invalid).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
-        let writer = InventoryViewStateWriter::spawn(path.clone()).unwrap();
+        let (failed, failures) = std::sync::mpsc::channel();
+        let report = move |error| failed.send(error).unwrap();
+        let writer = InventoryViewStateWriter::spawn(path.clone(), report).unwrap();
+        writer.submit(invalid);
+        writer.wait_idle();
+        assert!(failures.try_recv().is_ok());
         let mut last = initial;
         for index in 0..200u32 {
             last.sort_column = if index % 2 == 0 {
@@ -1333,6 +1332,7 @@ mod tests {
         }
         writer.wait_idle();
         assert_eq!(load_inventory_view_state_from(&path).unwrap(), last);
+        assert!(failures.try_recv().is_err());
         drop(writer);
         let leftovers = std::fs::read_dir(path.parent().unwrap())
             .unwrap()

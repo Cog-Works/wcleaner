@@ -1,9 +1,10 @@
 # Windows synthetic performance snapshot
 
-This diagnostic runs the **release** x64 binaries from immutable main
-`8c8b912cb4fdcb4a3ec374324aaffb3cd94b0c4a` on one Windows runner. It does
-not run an installer, elevate, enumerate actual installed apps or registry
-entries, or clean any real data. It exercises:
+This diagnostic runs the **release** x64 binaries of a pull request and of
+main at `6d7dfea9099ba9616f022d00d9c8acb7093f2bac` (the last commit before
+the performance work of December 2026) on one Windows runner. It does not run
+an installer, elevate, enumerate actual installed apps or registry entries, or
+clean any real data. It exercises:
 
 - `wcleaner-cli junk scan` on fresh 1,024- and 8,192-file synthetic trees.
   Exactly one fourth of each tree matches `*.tmp`. It checks the reported

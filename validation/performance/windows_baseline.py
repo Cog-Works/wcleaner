@@ -270,11 +270,18 @@ def run(args, report):
             )
 
 
+def commit(value):
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError("expected a full commit SHA")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--catalog-cases", type=Path, required=True)
-    parser.add_argument("--baseline-sha", required=True, choices=["8c8b912cb4fdcb4a3ec374324aaffb3cd94b0c4a"])
+    parser.add_argument("--baseline-sha", required=True, type=commit,
+                        help="the commit that --bin-dir was built from")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--warm-repeats", type=int, default=20, choices=range(20, 41))
     args = parser.parse_args()

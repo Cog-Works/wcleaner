@@ -33,7 +33,10 @@ CloseApplications=no
 RestartApplications=no
 OutputDir={#Drop}
 OutputBaseFilename=WCleaner-{#AppVersion}-Setup-x64-UNSIGNED
-Compression=lzma2
+; The three programs share most of their code. This window is large enough to
+; find it again in the next one.
+Compression=lzma2/ultra64
+LZMAUseSeparateProcess=yes
 SolidCompression=yes
 
 [Files]
