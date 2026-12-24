@@ -1,10 +1,14 @@
 #![cfg(windows)]
 
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TEST_HOME: AtomicU64 = AtomicU64::new(0);
 
 fn test_home() -> std::path::PathBuf {
+    let sequence = NEXT_TEST_HOME.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "wc-update-compat-{}-{}",
+        "wc-update-compat-{}-{}-{sequence}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

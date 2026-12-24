@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest as _, Sha256};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -12,6 +15,10 @@ pub const MAX_TRACE_RECORDS: usize = 100_000;
 pub const TRACE_LOG_EXTENSION: &str = "wctrace.json";
 pub const MAX_TRACE_ICON_BYTES: usize = 256 * 1024;
 pub const TRACE_ZIP_SCHEMA_VERSION: u32 = 1;
+
+const TRACE_SUMMARY_INDEX_FILE: &str = ".summary-index.json";
+const TRACE_SUMMARY_INDEX_SCHEMA_VERSION: u32 = 1;
+const MAX_TRACE_SUMMARY_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -31,6 +38,34 @@ struct TraceZipManifest {
     schema_version: u32,
     trace_file: String,
     icon_file: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct TraceSummaryIndex {
+    schema_version: u32,
+    entries: BTreeMap<String, TraceSummaryIndexEntry>,
+}
+
+impl TraceSummaryIndex {
+    fn empty() -> Self {
+        Self {
+            schema_version: TRACE_SUMMARY_INDEX_SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct TraceSummaryIndexEntry {
+    source_len: u64,
+    source_sha256: String,
+    summary: TraceLogSummary,
+}
+
+enum SummaryIndexState {
+    Missing,
+    Corrupt,
+    Valid(TraceSummaryIndex),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -89,21 +124,42 @@ impl TraceLibrary {
 
     pub fn import_archive(&self, bytes: &[u8]) -> Result<TraceLogSummary, TraceLibraryError> {
         let log = decode_trace_log(bytes)?;
-        let path = self.log_path(&log.log_id)?;
-        if path.exists() {
-            let existing = decode_trace_log(&read_file_bounded(&path)?)?;
-            if existing != log {
-                return Err(TraceLibraryError::ImmutableConflict(log.log_id));
-            }
-            return Ok(summary(&log));
-        }
-        write_bytes(&path, bytes)?;
-        Ok(summary(&log))
+        self.import_validated_log(&log, bytes)
     }
 
     pub fn install_log(&self, log: &TraceLog) -> Result<TraceLogSummary, TraceLibraryError> {
         let bytes = encode_trace_log(log)?;
-        self.import_archive(&bytes)
+        self.import_validated_log(log, &bytes)
+    }
+
+    fn import_validated_log(
+        &self,
+        log: &TraceLog,
+        bytes: &[u8],
+    ) -> Result<TraceLogSummary, TraceLibraryError> {
+        if bytes.len() as u64 > MAX_TRACE_ARCHIVE_BYTES {
+            return Err(TraceLibraryError::InvalidArchive(format!(
+                "archive exceeds {} bytes",
+                MAX_TRACE_ARCHIVE_BYTES
+            )));
+        }
+        if let Some(icon) = &log.icon {
+            validate_log_icon(icon)?;
+        }
+        let summary = summary(log);
+        let path = self.log_path(&log.log_id)?;
+        if path.exists() {
+            let existing_bytes = read_file_bounded(&path)?;
+            let existing = decode_trace_log(&existing_bytes)?;
+            if existing != *log {
+                return Err(TraceLibraryError::ImmutableConflict(summary.log_id));
+            }
+            self.update_summary_index(&path, &existing_bytes, &summary);
+            return Ok(summary);
+        }
+        write_bytes(&path, bytes)?;
+        self.update_summary_index(&path, bytes, &summary);
+        Ok(summary)
     }
 
     pub fn list(&self) -> Result<Vec<TraceLogSummary>, TraceLibraryError> {
@@ -111,6 +167,15 @@ impl TraceLibrary {
         if !self.root.exists() {
             return Ok(summaries);
         }
+        let mut index_dirty = false;
+        let index = match self.load_summary_index() {
+            SummaryIndexState::Valid(index) => index,
+            SummaryIndexState::Missing | SummaryIndexState::Corrupt => {
+                index_dirty = true;
+                TraceSummaryIndex::empty()
+            }
+        };
+        let mut paths = Vec::new();
         for entry in std::fs::read_dir(&self.root)? {
             let path = entry?.path();
             if path
@@ -118,14 +183,53 @@ impl TraceLibrary {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.ends_with(TRACE_LOG_EXTENSION))
             {
-                summaries.push(decode_trace_log_summary(&read_file_bounded(&path)?)?);
+                paths.push(path);
             }
+        }
+        paths.sort();
+        let mut next_entries = BTreeMap::new();
+        for path in paths {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("archive path has a UTF-8 file name")
+                .to_string();
+            let bytes = read_file_bounded(&path)?;
+            let source_len = bytes.len() as u64;
+            let source_sha256 = sha256_hex(&bytes);
+            let summary = match index.entries.get(&file_name) {
+                Some(entry)
+                    if entry.source_len == source_len && entry.source_sha256 == source_sha256 =>
+                {
+                    entry.summary.clone()
+                }
+                _ => {
+                    index_dirty = true;
+                    decode_trace_log_summary(&bytes)?
+                }
+            };
+            next_entries.insert(
+                file_name,
+                TraceSummaryIndexEntry {
+                    source_len,
+                    source_sha256,
+                    summary: summary.clone(),
+                },
+            );
+            summaries.push(summary);
         }
         summaries.sort_by(|left, right| {
             left.display_name
                 .cmp(&right.display_name)
                 .then_with(|| left.log_id.cmp(&right.log_id))
         });
+        let rebuilt = TraceSummaryIndex {
+            schema_version: TRACE_SUMMARY_INDEX_SCHEMA_VERSION,
+            entries: next_entries,
+        };
+        if index_dirty || rebuilt != index {
+            let _ = self.write_summary_index(&rebuilt);
+        }
         Ok(summaries)
     }
 
@@ -167,8 +271,11 @@ impl TraceLibrary {
         let mut log = self.read_log(log_id)?;
         log.display_name = display_name.into();
         let bytes = encode_trace_log(&log)?;
-        write_bytes(&self.log_path(log_id)?, &bytes)?;
-        Ok(summary(&log))
+        let path = self.log_path(log_id)?;
+        write_bytes(&path, &bytes)?;
+        let summary = summary(&log);
+        self.update_summary_index(&path, &bytes, &summary);
+        Ok(summary)
     }
 
     pub fn set_icon(
@@ -184,16 +291,22 @@ impl TraceLibrary {
             data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         });
         let encoded = encode_trace_log(&log)?;
-        write_bytes(&self.log_path(log_id)?, &encoded)?;
-        Ok(summary(&log))
+        let path = self.log_path(log_id)?;
+        write_bytes(&path, &encoded)?;
+        let summary = summary(&log);
+        self.update_summary_index(&path, &encoded, &summary);
+        Ok(summary)
     }
 
     pub fn clear_icon(&self, log_id: &str) -> Result<TraceLogSummary, TraceLibraryError> {
         let mut log = self.read_log(log_id)?;
         log.icon = None;
         let encoded = encode_trace_log(&log)?;
-        write_bytes(&self.log_path(log_id)?, &encoded)?;
-        Ok(summary(&log))
+        let path = self.log_path(log_id)?;
+        write_bytes(&path, &encoded)?;
+        let summary = summary(&log);
+        self.update_summary_index(&path, &encoded, &summary);
+        Ok(summary)
     }
 
     pub fn delete(&self, log_id: &str) -> Result<bool, TraceLibraryError> {
@@ -201,7 +314,8 @@ impl TraceLibrary {
         if !path.exists() {
             return Ok(false);
         }
-        std::fs::remove_file(path)?;
+        std::fs::remove_file(&path)?;
+        self.remove_summary_index_entry(&path);
         Ok(true)
     }
 
@@ -215,8 +329,8 @@ impl TraceLibrary {
 
     pub fn import_zip_archive(&self, bytes: &[u8]) -> Result<TraceLogSummary, TraceLibraryError> {
         let log = decode_zip_trace_log(bytes)?;
-        let canonical = encode_trace_log(&log)?;
-        self.import_archive(&canonical)
+        let canonical = encode_validated_trace_log(&log)?;
+        self.import_validated_log(&log, &canonical)
     }
 
     pub fn export_text(&self, log_id: &str) -> Result<String, TraceLibraryError> {
@@ -285,10 +399,83 @@ impl TraceLibrary {
         validate_log_id(log_id)?;
         Ok(self.root.join(format!("{log_id}.{TRACE_LOG_EXTENSION}")))
     }
+
+    fn load_summary_index(&self) -> SummaryIndexState {
+        let path = self.root.join(TRACE_SUMMARY_INDEX_FILE);
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return SummaryIndexState::Missing;
+            }
+            Err(_) => return SummaryIndexState::Corrupt,
+        };
+        if metadata.len() > MAX_TRACE_SUMMARY_INDEX_BYTES {
+            return SummaryIndexState::Corrupt;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return SummaryIndexState::Missing;
+            }
+            Err(_) => return SummaryIndexState::Corrupt,
+        };
+        if bytes.len() as u64 > MAX_TRACE_SUMMARY_INDEX_BYTES {
+            return SummaryIndexState::Corrupt;
+        }
+        match serde_json::from_slice::<TraceSummaryIndex>(&bytes) {
+            Ok(index) if valid_summary_index(&index) => SummaryIndexState::Valid(index),
+            _ => SummaryIndexState::Corrupt,
+        }
+    }
+
+    fn write_summary_index(&self, index: &TraceSummaryIndex) -> Result<(), TraceLibraryError> {
+        let bytes = serde_json::to_vec_pretty(index)?;
+        if bytes.len() as u64 > MAX_TRACE_SUMMARY_INDEX_BYTES {
+            return Err(TraceLibraryError::InvalidArchive(format!(
+                "summary index exceeds {MAX_TRACE_SUMMARY_INDEX_BYTES} bytes"
+            )));
+        }
+        write_bytes(&self.root.join(TRACE_SUMMARY_INDEX_FILE), &bytes)
+    }
+
+    fn update_summary_index(&self, path: &Path, bytes: &[u8], summary: &TraceLogSummary) {
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let mut index = match self.load_summary_index() {
+            SummaryIndexState::Valid(index) => index,
+            SummaryIndexState::Missing | SummaryIndexState::Corrupt => TraceSummaryIndex::empty(),
+        };
+        index.entries.insert(
+            file_name.to_string(),
+            TraceSummaryIndexEntry {
+                source_len: bytes.len() as u64,
+                source_sha256: sha256_hex(bytes),
+                summary: summary.clone(),
+            },
+        );
+        let _ = self.write_summary_index(&index);
+    }
+
+    fn remove_summary_index_entry(&self, path: &Path) {
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let SummaryIndexState::Valid(mut index) = self.load_summary_index() else {
+            return;
+        };
+        if index.entries.remove(file_name).is_some() {
+            let _ = self.write_summary_index(&index);
+        }
+    }
 }
 
 pub fn encode_trace_log(log: &TraceLog) -> Result<Vec<u8>, TraceLibraryError> {
     validate_trace_log(log)?;
+    encode_validated_trace_log(log)
+}
+
+fn encode_validated_trace_log(log: &TraceLog) -> Result<Vec<u8>, TraceLibraryError> {
     let bytes = serde_json::to_vec_pretty(log)?;
     if bytes.len() as u64 > MAX_TRACE_ARCHIVE_BYTES {
         return Err(TraceLibraryError::InvalidArchive(format!(
@@ -535,10 +722,7 @@ pub fn validate_trace_log(log: &TraceLog) -> Result<(), TraceLibraryError> {
     validate_normalized_trace(trace, MAX_TRACE_RECORDS)
         .map_err(|error| invalid(&error.to_string()))?;
     if let Some(icon) = &log.icon {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&icon.data_base64)
-            .map_err(|_| invalid("trace icon is not valid base64"))?;
-        validate_icon_bytes(icon.format, &bytes)?;
+        validate_log_icon(icon)?;
     }
     if contains_unredacted_identity_text(&log.log_id)
         || contains_unredacted_identity_text(&log.display_name)
@@ -560,6 +744,13 @@ pub fn validate_trace_log(log: &TraceLog) -> Result<(), TraceLibraryError> {
         ));
     }
     Ok(())
+}
+
+fn validate_log_icon(icon: &TraceLogIcon) -> Result<(), TraceLibraryError> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&icon.data_base64)
+        .map_err(|_| TraceLibraryError::InvalidArchive("trace icon is not valid base64".into()))?;
+    validate_icon_bytes(icon.format, &bytes)
 }
 
 #[derive(Deserialize)]
@@ -712,6 +903,47 @@ fn contains_unredacted_identity_text(text: &str) -> bool {
         || ascii_ci(bytes, b"s-1-5-21-")
         || ascii_ci(bytes, b"token=")
         || ascii_ci(bytes, b"password=")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+fn valid_summary_index(index: &TraceSummaryIndex) -> bool {
+    index.schema_version == TRACE_SUMMARY_INDEX_SCHEMA_VERSION
+        && index.entries.iter().all(|(file_name, entry)| {
+            !file_name.is_empty()
+                && file_name.ends_with(TRACE_LOG_EXTENSION)
+                && entry.source_len <= MAX_TRACE_ARCHIVE_BYTES
+                && entry.source_sha256.len() == 64
+                && entry
+                    .source_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && valid_summary(&entry.summary)
+        })
+}
+
+fn valid_summary(summary: &TraceLogSummary) -> bool {
+    validate_log_id(&summary.log_id).is_ok()
+        && !summary.display_name.trim().is_empty()
+        && summary.display_name.len() <= 256
+        && summary.record_count <= MAX_TRACE_RECORDS
+        && summary.automatic_records <= summary.record_count
+        && summary.review_records <= summary.record_count
+        && summary.blocked_records <= summary.record_count
+        && summary
+            .automatic_records
+            .saturating_add(summary.review_records)
+            .saturating_add(summary.blocked_records)
+            == summary.record_count
 }
 
 fn read_file_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -1286,6 +1518,125 @@ mod tests {
             first_library.export_archive("contoso-widget-1").unwrap(),
             second_library.export_archive("contoso-widget-1").unwrap()
         );
+    }
+
+    #[test]
+    fn summary_index_rebuilds_after_corruption_and_external_replacement() {
+        let directory = tempdir().unwrap();
+        let library = TraceLibrary::new(directory.path());
+        let installed = library.install_log(&log()).unwrap();
+        let index_path = directory.path().join(TRACE_SUMMARY_INDEX_FILE);
+        assert!(index_path.exists());
+        let listed = library.list().unwrap();
+        assert_eq!(listed, vec![installed]);
+
+        std::fs::write(&index_path, b"not a summary index").unwrap();
+        assert_eq!(library.list().unwrap(), listed);
+        let rebuilt: TraceSummaryIndex =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        assert!(valid_summary_index(&rebuilt));
+        assert_eq!(rebuilt.entries.len(), 1);
+
+        let mut changed = log();
+        changed.display_name = "Contoso Widget Updated".into();
+        changed.created_epoch_seconds = 200;
+        let archive_path = directory
+            .path()
+            .join(format!("contoso-widget-1.{TRACE_LOG_EXTENSION}"));
+        std::fs::write(&archive_path, encode_trace_log(&changed).unwrap()).unwrap();
+        let replaced = library.list().unwrap();
+        assert_eq!(replaced[0].display_name, "Contoso Widget Updated");
+        assert_eq!(library.search("updated").unwrap().len(), 1);
+
+        std::fs::write(&archive_path, b"not json").unwrap();
+        assert!(library.list().is_err());
+    }
+
+    #[test]
+    fn hundred_log_library_lists_and_searches_from_summary_index() {
+        let directory = tempdir().unwrap();
+        let library = TraceLibrary::new(directory.path());
+        for index in 0..100 {
+            let mut entry = log();
+            entry.log_id = format!("contoso-{index:03}");
+            entry.display_name = format!("Contoso {index:03}");
+            entry.product_id = Some(format!("product-{index:03}"));
+            entry.normalized_trace.trace_id = format!("trace-contoso-{index:03}");
+            let template = entry.normalized_trace.records[0].clone();
+            entry.normalized_trace.records = (1..=16)
+                .map(|sequence| {
+                    let mut record = template.clone();
+                    record.sequence = sequence;
+                    record.target = NormalizedTarget::RegistryKey {
+                        key_path: format!("HKCU\\Software\\Contoso\\Widget\\{sequence}"),
+                        view: RegistryView::X64,
+                    };
+                    record
+                })
+                .collect();
+            entry.normalized_trace.replay.automatic = 16;
+            entry.normalized_trace.replay.can_auto_apply = true;
+            library.install_log(&entry).unwrap();
+        }
+        let cold = library.list().unwrap();
+        assert_eq!(cold.len(), 100);
+        let warm = library.list().unwrap();
+        assert_eq!(warm, cold);
+        let search = library.search("contoso-042").unwrap();
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].record_count, 16);
+        let index: TraceSummaryIndex = serde_json::from_slice(
+            &std::fs::read(directory.path().join(TRACE_SUMMARY_INDEX_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(index.entries.len(), 100);
+    }
+
+    #[test]
+    fn validated_import_paths_enforce_final_size_icon_and_immutable_id() {
+        let directory = tempdir().unwrap();
+        let library = TraceLibrary::new(directory.path());
+        library.install_log(&log()).unwrap();
+
+        let mut changed = log();
+        changed.display_name = "Changed Widget".into();
+        let changed_zip = encode_zip_trace_log(&changed).unwrap();
+        assert!(matches!(
+            library.import_zip_archive(&changed_zip),
+            Err(TraceLibraryError::ImmutableConflict(_))
+        ));
+
+        let oversized = vec![b' '; MAX_TRACE_ARCHIVE_BYTES as usize + 1];
+        assert!(matches!(
+            library.import_archive(&oversized),
+            Err(TraceLibraryError::InvalidArchive(_))
+        ));
+        assert!(library.import_zip_archive(b"not a zip").is_err());
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("manifest.json", options).unwrap();
+        writer
+            .write_all(br#"{"schema_version":1,"trace_file":"trace.json","icon_file":"icon.png"}"#)
+            .unwrap();
+        writer.start_file("trace.json", options).unwrap();
+        let mut without_icon = log();
+        without_icon.log_id = "broken-icon".into();
+        writer
+            .write_all(&encode_trace_log(&without_icon).unwrap())
+            .unwrap();
+        writer.start_file("icon.png", options).unwrap();
+        writer.write_all(b"not a png").unwrap();
+        let bad_icon_zip = writer.finish().unwrap().into_inner();
+        assert!(matches!(
+            library.import_zip_archive(&bad_icon_zip),
+            Err(TraceLibraryError::InvalidArchive(_))
+        ));
+
+        let summaries = library.list().unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].log_id, "contoso-widget-1");
     }
 
     #[test]

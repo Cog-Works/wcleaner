@@ -37,7 +37,9 @@ pub use session::{
     inspect_capture_session_state, reconcile_interrupted_capture_session,
 };
 pub use time::normalized_capture_system_time;
-pub use tracerpt::{parse_tracerpt_xml, parse_tracerpt_xml_detailed};
+pub use tracerpt::{
+    parse_tracerpt_xml, parse_tracerpt_xml_detailed, parse_tracerpt_xml_detailed_with_limit,
+};
 pub use types::{
     CAPTURE_PROCESS_INCLUDE_METADATA_KEY, CAPTURE_SESSION_STATE_SCHEMA_VERSION, CaptureAttribution,
     CaptureBuffering, CaptureCompleteness, CaptureCompletenessState, CaptureEvent,

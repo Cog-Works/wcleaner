@@ -919,6 +919,160 @@ fn e2e_active_recovery_backup_survives_age_purge_until_operation_finishes() {
 }
 
 #[test]
+fn e2e_history_retention_keeps_unresolved_rollback_evidence_and_backups_across_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("history.db");
+    let vault = temp.path().join("vault");
+    let unresolved_file = temp.path().join("unresolved.txt");
+    let resolved_file = temp.path().join("resolved.txt");
+    let unrelated_file = temp.path().join("unrelated.txt");
+    for path in [&unresolved_file, &resolved_file, &unrelated_file] {
+        fs::write(path, "payload").unwrap();
+    }
+    let unresolved = record_file_cleanup_operation(
+        &database,
+        &vault,
+        "op-unresolved-rollback-retention",
+        std::slice::from_ref(&unresolved_file),
+        10,
+        true,
+    )
+    .remove(0);
+    let resolved = record_file_cleanup_operation(
+        &database,
+        &vault,
+        "op-resolved-rollback-retention",
+        std::slice::from_ref(&resolved_file),
+        10,
+        true,
+    )
+    .remove(0);
+    let unrelated = record_file_cleanup_operation(
+        &database,
+        &vault,
+        "op-unrelated-rollback-retention",
+        std::slice::from_ref(&unrelated_file),
+        10,
+        true,
+    )
+    .remove(0);
+    let evidence = |operation_id: &str, backup_id: &str, event: &str, at: u64| {
+        serde_json::json!({
+            "format_version": 1,
+            "event": event,
+            "operation_id": operation_id,
+            "backup_id": backup_id,
+            "backup_kind": "file",
+            "detail": null,
+            "created_epoch_seconds": at
+        })
+    };
+    {
+        let mut store = Store::open(&database).unwrap();
+        store
+            .record_operation_evidence(
+                "op-unresolved-rollback-retention",
+                "backup-rollback",
+                &evidence(
+                    "op-unresolved-rollback-retention",
+                    &unresolved.backup_id,
+                    "started",
+                    50,
+                ),
+                50,
+            )
+            .unwrap();
+        store
+            .record_operation_evidence(
+                "op-resolved-rollback-retention",
+                "backup-rollback",
+                &evidence(
+                    "op-resolved-rollback-retention",
+                    &resolved.backup_id,
+                    "started",
+                    50,
+                ),
+                50,
+            )
+            .unwrap();
+        store
+            .record_operation_evidence(
+                "op-resolved-rollback-retention",
+                "backup-rollback",
+                &evidence(
+                    "op-resolved-rollback-retention",
+                    &resolved.backup_id,
+                    "completed",
+                    60,
+                ),
+                60,
+            )
+            .unwrap();
+        let report = store.purge_operation_history_older_than(100).unwrap();
+        assert_eq!(
+            report.purged_operation_ids,
+            vec![
+                "op-resolved-rollback-retention".to_string(),
+                "op-unrelated-rollback-retention".to_string()
+            ]
+        );
+        assert_eq!(
+            report.retained_rollback_evidence_operation_ids,
+            vec!["op-unresolved-rollback-retention".to_string()]
+        );
+    }
+    // Reopen: unresolved rollback evidence and its backup remain protected.
+    let readonly = ReadOnlyStore::open_existing(&database).unwrap();
+    let active_ids = active_recovery_backup_ids(&readonly).unwrap();
+    assert!(active_ids.contains(&unresolved.backup_id));
+    assert!(!active_ids.contains(&resolved.backup_id));
+    assert!(!active_ids.contains(&unrelated.backup_id));
+    drop(readonly);
+    let report = purge_backups_older_than(&vault, 1, 100_000, &active_ids).unwrap();
+    assert_eq!(
+        report.active_file_backup_ids_retained,
+        vec![unresolved.backup_id.clone()]
+    );
+    assert!(report.purged_files.contains(&resolved.backup_id));
+    assert!(report.purged_files.contains(&unrelated.backup_id));
+    verify_backup(&vault, &unresolved.backup_id).unwrap();
+
+    // A malformed rollback evidence record fails closed for both retention paths.
+    let malformed_file = temp.path().join("malformed.txt");
+    fs::write(&malformed_file, "payload").unwrap();
+    let malformed = record_file_cleanup_operation(
+        &database,
+        &vault,
+        "op-malformed-rollback-retention",
+        std::slice::from_ref(&malformed_file),
+        10,
+        true,
+    )
+    .remove(0);
+    {
+        let mut store = Store::open(&database).unwrap();
+        store
+            .record_operation_evidence(
+                "op-malformed-rollback-retention",
+                "backup-rollback",
+                &serde_json::json!({"event": "started"}),
+                70,
+            )
+            .unwrap();
+        let report = store.purge_operation_history_older_than(100).unwrap();
+        assert!(
+            report
+                .retained_rollback_evidence_operation_ids
+                .contains(&"op-malformed-rollback-retention".to_string())
+        );
+    }
+    let readonly = ReadOnlyStore::open_existing(&database).unwrap();
+    assert!(active_recovery_backup_ids(&readonly).is_err());
+    drop(readonly);
+    verify_backup(&vault, &malformed.backup_id).unwrap();
+}
+
+#[test]
 fn e2e_full_registry_key_rollback_refuses_recreated_key_then_restores_when_absent() {
     use wcleaner_backup::registry::{
         RegistryBackupContext, RegistryBackupIo, RegistryKeySnapshot, RegistryValueSnapshot,

@@ -32,7 +32,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.2.3"
+version = "1.2.8"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/suryavamsi6/wcleaner"
@@ -84,6 +84,11 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 zgx = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 zgx-components = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
+
+[patch."https://github.com/zeronsh/zgx"]
+# Upstream zgx-taffy still requests grid ^0.18.0, which contains
+# CVE-2026-42199. This local copy is the pinned crate with grid 1.0.1.
+zgx-taffy = { path = "vendor/zgx-taffy" }
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }

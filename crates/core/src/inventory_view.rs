@@ -6,8 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::InstallEntry;
 
@@ -1134,13 +1136,193 @@ pub fn load_inventory_view_state() -> InventoryViewState {
 }
 
 pub fn save_inventory_view_state_to(path: &Path, state: &InventoryViewState) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    let document = serialize_inventory_view_state(state)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    std::fs::write(path, serialize_inventory_view_state(state)?).map_err(|error| error.to_string())
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("inventory view path has no file name")?;
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    let result = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|error| error.to_string())?;
+        file.write_all(document.as_bytes())
+            .map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        drop(file);
+        std::fs::rename(&temp_path, path).map_err(|error| error.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
 }
 
 pub fn save_inventory_view_state(state: &InventoryViewState) -> Result<(), String> {
     let path = inventory_view_state_path().ok_or("LOCALAPPDATA is unavailable")?;
     save_inventory_view_state_to(&path, state)
+}
+
+struct ViewStateWriterShared {
+    state: Mutex<ViewStateWriterState>,
+    ready: Condvar,
+}
+
+struct ViewStateWriterState {
+    pending: Option<InventoryViewState>,
+    writing: bool,
+    closed: bool,
+    last_error: Option<String>,
+}
+
+/// One coalescing background writer for cosmetic view-state saves. Submitting
+/// while a write is in flight replaces any queued state with the newest one;
+/// every file replacement is atomic, and errors remain readable for the shell.
+pub struct InventoryViewStateWriter {
+    shared: Arc<ViewStateWriterShared>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl InventoryViewStateWriter {
+    pub fn spawn(path: PathBuf) -> Result<Self, String> {
+        let shared = Arc::new(ViewStateWriterShared {
+            state: Mutex::new(ViewStateWriterState {
+                pending: None,
+                writing: false,
+                closed: false,
+                last_error: None,
+            }),
+            ready: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("wcleaner-view-prefs".into())
+            .spawn(move || {
+                let mut guard = worker_shared.state.lock().unwrap();
+                loop {
+                    while guard.pending.is_none() && !guard.closed {
+                        guard = worker_shared.ready.wait(guard).unwrap();
+                    }
+                    if guard.closed && guard.pending.is_none() {
+                        return;
+                    }
+                    let Some(next) = guard.pending.take() else {
+                        continue;
+                    };
+                    guard.writing = true;
+                    drop(guard);
+                    let outcome = save_inventory_view_state_to(&path, &next);
+                    guard = worker_shared.state.lock().unwrap();
+                    guard.writing = false;
+                    match outcome {
+                        Ok(()) => guard.last_error = None,
+                        Err(error) => guard.last_error = Some(error),
+                    }
+                    worker_shared.ready.notify_all();
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            shared,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    pub fn submit(&self, state: InventoryViewState) {
+        let mut guard = self.shared.state.lock().unwrap();
+        if guard.closed {
+            return;
+        }
+        guard.pending = Some(state);
+        self.shared.ready.notify_all();
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.shared.state.lock().unwrap().last_error.take()
+    }
+
+    pub fn wait_idle(&self) {
+        let mut guard = self.shared.state.lock().unwrap();
+        while guard.pending.is_some() || guard.writing {
+            guard = self.shared.ready.wait(guard).unwrap();
+        }
+    }
+}
+
+impl Drop for InventoryViewStateWriter {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.shared.state.lock().unwrap();
+            guard.closed = true;
+        }
+        self.shared.ready.notify_all();
+        if let Some(thread) = self.thread.lock().unwrap().take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_save_and_background_writer_keep_the_last_state() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary
+            .path()
+            .join("WCleaner")
+            .join("inventory-view.json");
+        let initial = InventoryViewState {
+            sort_column: InventoryColumn::Size,
+            ..Default::default()
+        };
+        save_inventory_view_state_to(&path, &initial).unwrap();
+        assert_eq!(load_inventory_view_state_from(&path).unwrap(), initial);
+
+        let mut invalid = initial.clone();
+        invalid.visible_columns.push(InventoryColumn::Name);
+        let before = std::fs::read(&path).unwrap();
+        assert!(save_inventory_view_state_to(&path, &invalid).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let writer = InventoryViewStateWriter::spawn(path.clone()).unwrap();
+        let mut last = initial;
+        for index in 0..200u32 {
+            last.sort_column = if index % 2 == 0 {
+                InventoryColumn::Version
+            } else {
+                InventoryColumn::Size
+            };
+            last.comments
+                .insert("marker".to_owned(), format!("value-{index}"));
+            writer.submit(last.clone());
+        }
+        writer.wait_idle();
+        assert_eq!(load_inventory_view_state_from(&path).unwrap(), last);
+        drop(writer);
+        let leftovers = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
 }

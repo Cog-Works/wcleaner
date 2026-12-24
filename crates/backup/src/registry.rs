@@ -472,13 +472,30 @@ fn verify_registry_backup_at(
     if !(1..=REGISTRY_BACKUP_FORMAT_VERSION).contains(&manifest.format_version) {
         return Err(RegistryBackupError::CorruptBackup);
     }
+    let snapshot = read_registry_snapshot_at(root, &manifest)?;
+    Ok((manifest, snapshot))
+}
+
+fn read_registry_snapshot_at(
+    root: &Path,
+    manifest: &RegistryBackupManifest,
+) -> Result<RegistryKeySnapshot, RegistryBackupError> {
     let snapshot_json = fs::read_to_string(root.join("snapshot.json"))?;
     if sha256_hex(snapshot_json.as_bytes()) != manifest.snapshot_sha256 {
         return Err(RegistryBackupError::CorruptBackup);
     }
     let snapshot: RegistryKeySnapshot = serde_json::from_str(&snapshot_json)?;
     validate_snapshot_identity(&snapshot, &manifest.view, &manifest.key_path)?;
-    Ok((manifest, snapshot))
+    Ok(snapshot)
+}
+
+/// Re-verify and load a snapshot for a manifest already returned by a verified
+/// catalog, avoiding a second manifest read during read-only previews.
+pub(crate) fn read_registry_backup_snapshot(
+    vault: &Path,
+    manifest: &RegistryBackupManifest,
+) -> Result<RegistryKeySnapshot, RegistryBackupError> {
+    read_registry_snapshot_at(&registry_backup_root(vault, &manifest.backup_id), manifest)
 }
 
 fn validate_snapshot_identity(

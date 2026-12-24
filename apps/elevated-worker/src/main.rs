@@ -3,8 +3,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use anyhow::Context;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::io::BufReader;
+use std::net::{TcpListener, TcpStream};
 use wcleaner_core::{
     CleanupTarget, PRIVILEGED_IPC_PROTOCOL_VERSION, PrivilegedOperation, PrivilegedRequest,
     PrivilegedSessionHello, validate_privileged_request,
@@ -125,6 +125,7 @@ struct JobProcessObservation {
     handle: windows::Win32::Foundation::HANDLE,
     active_processes: Option<u32>,
     mode: &'static str,
+    failed: bool,
 }
 
 impl Drop for JobProcessObservation {
@@ -135,37 +136,131 @@ impl Drop for JobProcessObservation {
     }
 }
 
-fn job_observation_for_child(pid: u32) -> Option<JobProcessObservation> {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+fn create_vendor_job() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
     use windows::core::PCWSTR;
 
+    // SAFETY: `CreateJobObjectW` returns an owned job handle or an error.
+    // The handle is either closed on the configuration error path below or
+    // transferred to the caller inside `JobProcessObservation`/job guard.
     unsafe {
         let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
-        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid).ok();
-        let Some(process) = process else {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if configured.is_err() {
             let _ = windows::Win32::Foundation::CloseHandle(job);
             return None;
-        };
-        let assigned = AssignProcessToJobObject(job, process).is_ok();
-        let _ = windows::Win32::Foundation::CloseHandle(HANDLE(process.0));
-        assigned.then_some(JobProcessObservation {
-            handle: job,
-            active_processes: None,
-            mode: "job-object",
-        })
+        }
+        Some(job)
     }
 }
 
+enum JobAttachOutcome {
+    Attached,
+    AssignmentFailed,
+}
+
+fn assign_child_to_job(
+    job: windows::Win32::Foundation::HANDLE,
+    pid: u32,
+) -> Result<JobAttachOutcome, String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME,
+        PROCESS_TERMINATE,
+    };
+
+    // SAFETY: the process handle is opened for the exact access rights used
+    // below and closed before returning; the suspended child remains owned by
+    // the caller's `Child` value.
+    unsafe {
+        let process = OpenProcess(
+            PROCESS_SET_QUOTA
+                | PROCESS_TERMINATE
+                | PROCESS_SUSPEND_RESUME
+                | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+        .map_err(|error| format!("OpenProcess failed: {error}"))?;
+        let assigned = AssignProcessToJobObject(job, process);
+        let resumed = resume_suspended_process(process);
+        let _ = CloseHandle(process);
+        resumed?;
+        match assigned {
+            Ok(()) => Ok(JobAttachOutcome::Attached),
+            Err(_) => Ok(JobAttachOutcome::AssignmentFailed),
+        }
+    }
+}
+
+fn resume_suspended_process(process: windows::Win32::Foundation::HANDLE) -> Result<(), String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(module_name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            proc_name: *const u8,
+        ) -> *mut core::ffi::c_void;
+    }
+    type NtResumeProcess = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> i32;
+
+    let module_name = "ntdll.dll\0".encode_utf16().collect::<Vec<_>>();
+    // SAFETY: both names are static null-terminated strings; GetModuleHandleW
+    // returns the loaded module base without transferring ownership, and the
+    // resolved entry point matches NtResumeProcess(HANDLE) -> NTSTATUS.
+    unsafe {
+        let module = GetModuleHandleW(module_name.as_ptr());
+        if module.is_null() {
+            return Err("ntdll.dll is unavailable".into());
+        }
+        let symbol = GetProcAddress(module, c"NtResumeProcess".as_ptr().cast());
+        if symbol.is_null() {
+            return Err("NtResumeProcess is unavailable".into());
+        }
+        let resume: NtResumeProcess = std::mem::transmute(symbol);
+        let status = resume(process);
+        if status != 0 {
+            return Err(format!("NtResumeProcess failed with NTSTATUS {status:#x}"));
+        }
+    }
+    Ok(())
+}
+
 impl JobProcessObservation {
+    fn new(handle: windows::Win32::Foundation::HANDLE) -> Self {
+        Self {
+            handle,
+            active_processes: None,
+            mode: "job-object",
+            failed: false,
+        }
+    }
+
     fn refresh_active_processes(&mut self) {
         use windows::Win32::System::JobObjects::{
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
             QueryInformationJobObject,
         };
 
+        if self.failed {
+            self.active_processes = None;
+            return;
+        }
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: `self.handle` is an open job handle owned by this
+        // observation and `info` is valid writable storage of the exact size
+        // passed to the query.
         let result = unsafe {
             QueryInformationJobObject(
                 Some(self.handle),
@@ -175,7 +270,91 @@ impl JobProcessObservation {
                 None,
             )
         };
-        self.active_processes = result.ok().map(|_| info.ActiveProcesses);
+        match result {
+            Ok(()) => self.active_processes = Some(info.ActiveProcesses),
+            Err(_) => {
+                // A single failed accounting query makes the observation
+                // incomplete for the rest of this invocation. Never fall back
+                // to the root exit code alone.
+                self.failed = true;
+                self.active_processes = None;
+            }
+        }
+    }
+
+    fn terminate(&self) {
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: `self.handle` owns the job until drop and termination is a
+        // best-effort stop of all processes assigned to that job.
+        let _ = unsafe { TerminateJobObject(self.handle, 1) };
+    }
+}
+
+fn spawn_vendor_child(
+    invocation: &wcleaner_windows::VendorUninstallInvocation,
+    observe_process_tree: bool,
+) -> Result<(std::process::Child, Option<JobProcessObservation>), String> {
+    use std::os::windows::process::CommandExt as _;
+
+    // Unit tests launch the host PowerShell as a synthetic vendor executable;
+    // some CI images only expose a catalog-signed host binary that the embedded
+    // Authenticode check rejects. Production (non-test) worker builds always
+    // revalidate the exact approved executable and publisher signature.
+    #[cfg(not(test))]
+    wcleaner_windows::revalidate_vendor_uninstall_invocation(invocation)?;
+    let job = observe_process_tree.then(create_vendor_job).flatten();
+    let mut command = std::process::Command::new(&invocation.program);
+    command
+        .args(&invocation.arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    if job.is_some() {
+        command.creation_flags(CREATE_SUSPENDED);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(job_handle) = job {
+                // SAFETY: the job handle was created above and has not yet
+                // been transferred into an observation wrapper.
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(job_handle);
+                }
+            }
+            return Err(format!("failed to start vendor uninstaller: {error}"));
+        }
+    };
+    let Some(job_handle) = job else {
+        return Ok((child, None));
+    };
+    match assign_child_to_job(job_handle, child.id()) {
+        Ok(JobAttachOutcome::Attached) => Ok((child, Some(JobProcessObservation::new(job_handle)))),
+        Ok(JobAttachOutcome::AssignmentFailed) => {
+            // The child was resumed without an effective job assignment; it
+            // may run, but completion cannot be observed and will be reported
+            // as an explicit unknown outcome.
+            // SAFETY: the job handle is owned here and is not used after this
+            // close; the child was not assigned to the job.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(job_handle);
+            }
+            Ok((child, None))
+        }
+        Err(error) => {
+            // The suspended child could not be resumed; never leave it alive.
+            // SAFETY: the job handle is owned here; closing it cannot kill an
+            // unassigned child, which is terminated immediately below.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(job_handle);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!(
+                "failed to establish vendor process-tree observation before launch: {error}"
+            ))
+        }
     }
 }
 
@@ -281,61 +460,165 @@ fn validate_forced_msi_installation_context(
     }
 }
 
+#[derive(Clone, Copy)]
+struct VendorObservationPolicy {
+    observe_process_tree: bool,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+}
+
+impl Default for VendorObservationPolicy {
+    fn default() -> Self {
+        Self {
+            observe_process_tree: true,
+            timeout: std::time::Duration::from_secs(30 * 60),
+            poll_interval: std::time::Duration::from_millis(500),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessTreeState {
+    Complete,
+    Active(u32),
+    Unavailable,
+}
+
+fn process_tree_state(observation: Option<&JobProcessObservation>) -> ProcessTreeState {
+    match observation {
+        Some(job) if !job.failed => match job.active_processes {
+            Some(0) => ProcessTreeState::Complete,
+            Some(active) => ProcessTreeState::Active(active),
+            None => ProcessTreeState::Unavailable,
+        },
+        _ => ProcessTreeState::Unavailable,
+    }
+}
+
+fn vendor_result_json(
+    invocation: &wcleaner_windows::VendorUninstallInvocation,
+    status: std::process::ExitStatus,
+    observation: Option<&JobProcessObservation>,
+    outcome: &str,
+    success: Option<bool>,
+    unknown_reason: Option<&str>,
+) -> serde_json::Value {
+    let exit_code = status.code();
+    let installer_detail = invocation
+        .windows_installer
+        .then(|| windows_installer_exit_detail(exit_code))
+        .flatten();
+    let mut result = serde_json::json!({
+        "stable_id": invocation.stable_id,
+        "display_name": invocation.display_name,
+        "exit_code": exit_code,
+        "success": success,
+        "outcome": outcome,
+        "windows_installer": invocation.windows_installer,
+        "windows_installer_error": installer_detail.map(|detail| detail.0),
+        "windows_installer_recovery": installer_detail.map(|detail| detail.1),
+        "quiet_command": invocation.quiet_command,
+        "process_tree_observation": observation.map(|job| job.mode).unwrap_or("unavailable"),
+        "process_tree_complete": outcome != "unknown",
+        "active_processes_remaining": observation.and_then(|job| job.active_processes),
+    });
+    if let Some(reason) = unknown_reason
+        && let Some(object) = result.as_object_mut()
+    {
+        object.insert("unknown_reason".into(), serde_json::json!(reason));
+    }
+    result
+}
+
+fn observed_vendor_result(
+    invocation: &wcleaner_windows::VendorUninstallInvocation,
+    status: std::process::ExitStatus,
+    observation: Option<&JobProcessObservation>,
+) -> serde_json::Value {
+    let exit_code = status.code();
+    let reboot_required = matches!(exit_code, Some(1641) | Some(3010));
+    let cancelled = matches!(exit_code, Some(1602) | Some(1223));
+    let outcome = if reboot_required {
+        "reboot_required"
+    } else if cancelled {
+        "cancelled"
+    } else if status.success() {
+        "completed"
+    } else {
+        "failed"
+    };
+    vendor_result_json(
+        invocation,
+        status,
+        observation,
+        outcome,
+        Some(status.success() || reboot_required),
+        None,
+    )
+}
+
 fn run_vendor_invocation(
     invocation: &wcleaner_windows::VendorUninstallInvocation,
 ) -> Result<serde_json::Value, String> {
-    let mut child = std::process::Command::new(&invocation.program)
-        .args(&invocation.arguments)
-        .spawn()
-        .map_err(|error| format!("failed to start vendor uninstaller: {error}"))?;
-    let mut job = job_observation_for_child(child.id());
-    for _ in 0..3600 {
+    run_vendor_invocation_with_policy(invocation, VendorObservationPolicy::default())
+}
+
+fn run_vendor_invocation_with_policy(
+    invocation: &wcleaner_windows::VendorUninstallInvocation,
+    policy: VendorObservationPolicy,
+) -> Result<serde_json::Value, String> {
+    let (mut child, mut job) = spawn_vendor_child(invocation, policy.observe_process_tree)?;
+    let deadline = std::time::Instant::now() + policy.timeout;
+    loop {
         if let Some(job) = &mut job {
             job.refresh_active_processes();
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let active_processes = job.as_ref().and_then(|job| job.active_processes);
-                if active_processes == Some(0) || active_processes.is_none() {
-                    let exit_code = status.code();
-                    let reboot_required = matches!(exit_code, Some(1641) | Some(3010));
-                    let cancelled = matches!(exit_code, Some(1602) | Some(1223));
-                    let installer_detail = invocation
-                        .windows_installer
-                        .then(|| windows_installer_exit_detail(exit_code))
-                        .flatten();
-                    return Ok(serde_json::json!({
-                        "stable_id": invocation.stable_id,
-                        "display_name": invocation.display_name,
-                        "exit_code": exit_code,
-                        "success": status.success() || reboot_required,
-                        "outcome": if reboot_required {
-                            "reboot_required"
-                        } else if cancelled {
-                            "cancelled"
-                        } else if status.success() {
-                            "completed"
-                        } else {
-                            "failed"
-                        },
-                        "windows_installer": invocation.windows_installer,
-                        "windows_installer_error": installer_detail.map(|detail| detail.0),
-                        "windows_installer_recovery": installer_detail.map(|detail| detail.1),
-                        "quiet_command": invocation.quiet_command,
-                        "process_tree_observation": job.as_ref().map(|job| job.mode).unwrap_or("unavailable"),
-                        "active_processes_remaining": active_processes
-                    }));
+                if let Some(job) = &mut job {
+                    job.refresh_active_processes();
                 }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                continue;
+                match process_tree_state(job.as_ref()) {
+                    ProcessTreeState::Complete => {
+                        return Ok(observed_vendor_result(invocation, status, job.as_ref()));
+                    }
+                    ProcessTreeState::Active(_) => {
+                        // The root launcher exited but descendants are still
+                        // alive in the observed tree. Keep waiting until the
+                        // whole tree exits or the timeout fires.
+                    }
+                    ProcessTreeState::Unavailable => {
+                        return Ok(vendor_result_json(
+                            invocation,
+                            status,
+                            job.as_ref(),
+                            "unknown",
+                            None,
+                            Some(
+                                "process-tree completion could not be observed; the launcher exit code alone is not completion evidence",
+                            ),
+                        ));
+                    }
+                }
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(500)),
-            Err(error) => return Err(format!("failed while waiting for uninstaller: {error}")),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(format!("failed while waiting for uninstaller: {error}"));
+            }
         }
+        if std::time::Instant::now() >= deadline {
+            if let Some(job) = &job {
+                job.terminate();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "vendor uninstaller process tree timed out after {} seconds; termination was requested and completion is unknown",
+                policy.timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(policy.poll_interval);
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err("vendor uninstaller process tree timed out after 30 minutes".into())
 }
 
 fn mark_vendor_uninstall_not_removed(result: &mut serde_json::Value, detail: String) {
@@ -507,6 +790,15 @@ fn run_monitored_installer_capture(
     }))
 }
 
+fn reviewed_leftover_owner_is_current(
+    plan: &wcleaner_core::OperationPlan,
+    target: &CleanupTarget,
+    discovery: &wcleaner_windows::DesktopInstallDiscovery,
+) -> bool {
+    discovery.is_complete()
+        && wcleaner_core::reviewed_owner_matches(plan, target, &discovery.entries)
+}
+
 fn apply_reviewed_leftover(
     request: &PrivilegedRequest,
     index: usize,
@@ -527,9 +819,12 @@ fn apply_reviewed_leftover(
         Ok::<_, String>(now)
     };
     let now = validate()?;
+    // Both the pre-backup ownership check and the revalidation immediately
+    // before deletion perform a fresh discovery. Incomplete enumeration is
+    // treated as no proof of exclusive ownership, never as a cached answer.
     let owned = || {
-        wcleaner_windows::discover_desktop_installs().is_ok_and(|entries| {
-            wcleaner_core::reviewed_owner_matches(&request.plan, target, &entries)
+        wcleaner_windows::discover_desktop_installs_with_evidence().is_ok_and(|discovery| {
+            reviewed_leftover_owner_is_current(&request.plan, target, &discovery)
         })
     };
     let outcome = if owned() {
@@ -2251,12 +2546,14 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     }
                     let mut result = run_vendor_invocation(&invocation)?;
                     confirm_vendor_uninstall_removed(&mut result, &invocation.stable_id);
-                    let failed = result
+                    let succeeded = result
                         .get("success")
                         .and_then(serde_json::Value::as_bool)
-                        == Some(false);
+                        == Some(true);
                     results.push(result);
-                    if failed {
+                    if !succeeded {
+                        // Failure, cancellation, restart, and unknown all stop
+                        // the batch; only an observed success may continue.
                         stopped_after_failure = true;
                         break;
                     }
@@ -2286,6 +2583,44 @@ struct IpcSessionBinding {
     operation_id: String,
     plan_fingerprint: String,
     requesting_user_sid: String,
+    bound_plan: Option<wcleaner_core::OperationPlan>,
+    bound_approval: Option<wcleaner_core::Approval>,
+}
+
+struct BoundPrivilegedRequest {
+    operation: PrivilegedOperation,
+    executing_user_sid: String,
+    now_epoch_seconds: u64,
+}
+
+fn parse_bound_privileged_request(
+    value: serde_json::Value,
+) -> Result<BoundPrivilegedRequest, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "bound request must be a JSON object".to_string())?;
+    let operation: PrivilegedOperation = serde_json::from_value(
+        object
+            .get("operation")
+            .cloned()
+            .ok_or_else(|| "bound request is missing operation".to_string())?,
+    )
+    .map_err(|error| format!("invalid bound operation: {error}"))?;
+    let executing_user_sid = object
+        .get("executing_user_sid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|sid| !sid.is_empty())
+        .ok_or_else(|| "bound request is missing executing_user_sid".to_string())?
+        .to_string();
+    let now_epoch_seconds = object
+        .get("now_epoch_seconds")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "bound request is missing now_epoch_seconds".to_string())?;
+    Ok(BoundPrivilegedRequest {
+        operation,
+        executing_user_sid,
+        now_epoch_seconds,
+    })
 }
 
 fn validate_worker_execution_context(request: &PrivilegedRequest) -> Result<(), String> {
@@ -2304,39 +2639,241 @@ fn validate_worker_execution_context(request: &PrivilegedRequest) -> Result<(), 
         .map_err(|error| format!("execution-time approval validation failed: {error:?}"))
 }
 
-fn response_for_line(line: &str, binding: &IpcSessionBinding) -> serde_json::Value {
-    match serde_json::from_str::<PrivilegedRequest>(line) {
-        Ok(request) => {
-            if binding.operation_id != request.operation.operation_id()
-                || binding.operation_id != request.plan.id
-                || binding.plan_fingerprint != request.approval.plan_fingerprint
-                || binding.plan_fingerprint != request.plan.fingerprint()
-                || binding.requesting_user_sid != request.executing_user_sid
-                || binding.requesting_user_sid != request.plan.requested_by_sid
-            {
+fn response_for_line(line: &str, binding: &mut IpcSessionBinding) -> serde_json::Value {
+    let value = match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(value) => value,
+        Err(error) => {
+            return serde_json::json!({
+                "status": "rejected",
+                "detail": format!("invalid typed privileged request: {error}")
+            });
+        }
+    };
+    let has_plan = value.get("plan").is_some();
+    let has_approval = value.get("approval").is_some();
+    let request = if has_plan && has_approval {
+        let request = match serde_json::from_value::<PrivilegedRequest>(value) {
+            Ok(request) => request,
+            Err(error) => {
                 return serde_json::json!({
                     "status": "rejected",
-                    "detail": "privileged operation is outside this authenticated session"
+                    "detail": format!("invalid typed privileged request: {error}")
                 });
             }
-            match validate_privileged_request(&request) {
-                Ok(()) => match validate_worker_execution_context(&request) {
-                    Ok(()) => execute_typed_operation(&request),
-                    Err(error) => serde_json::json!({
-                        "status": "rejected",
-                        "detail": format!("privileged request failed execution-time validation: {error}")
-                    }),
-                },
-                Err(error) => serde_json::json!({
-                    "status": "rejected",
-                    "detail": format!("privileged request failed validation: {error:?}")
-                }),
-            }
+        };
+        if binding.operation_id != request.operation.operation_id()
+            || binding.operation_id != request.plan.id
+            || binding.plan_fingerprint != request.approval.plan_fingerprint
+            || binding.plan_fingerprint != request.plan.fingerprint()
+            || binding.requesting_user_sid != request.executing_user_sid
+            || binding.requesting_user_sid != request.plan.requested_by_sid
+        {
+            return serde_json::json!({
+                "status": "rejected",
+                "detail": "privileged operation is outside this authenticated session"
+            });
         }
+        if let (Some(bound_plan), Some(bound_approval)) =
+            (&binding.bound_plan, &binding.bound_approval)
+            && (&request.plan != bound_plan || &request.approval != bound_approval)
+        {
+            return serde_json::json!({
+                "status": "rejected",
+                "detail": "privileged request changed the immutable session plan binding"
+            });
+        }
+        request
+    } else if !has_plan && !has_approval {
+        let (Some(plan), Some(approval)) = (&binding.bound_plan, &binding.bound_approval) else {
+            return serde_json::json!({
+                "status": "rejected",
+                "detail": "privileged request omitted the plan before the session was bound"
+            });
+        };
+        let bound = match parse_bound_privileged_request(value) {
+            Ok(bound) => bound,
+            Err(error) => {
+                return serde_json::json!({
+                    "status": "rejected",
+                    "detail": format!("invalid bound privileged request: {error}")
+                });
+            }
+        };
+        if binding.operation_id != bound.operation.operation_id()
+            || binding.requesting_user_sid != bound.executing_user_sid
+        {
+            return serde_json::json!({
+                "status": "rejected",
+                "detail": "privileged operation is outside this authenticated session"
+            });
+        }
+        PrivilegedRequest {
+            plan: plan.clone(),
+            approval: approval.clone(),
+            operation: bound.operation,
+            executing_user_sid: bound.executing_user_sid,
+            now_epoch_seconds: bound.now_epoch_seconds,
+        }
+    } else {
+        return serde_json::json!({
+            "status": "rejected",
+            "detail": "privileged request must carry both plan and approval or bind to an existing session plan"
+        });
+    };
+    match validate_privileged_request(&request) {
+        Ok(()) => match validate_worker_execution_context(&request) {
+            Ok(()) => {
+                if binding.bound_plan.is_none() {
+                    binding.bound_plan = Some(request.plan.clone());
+                    binding.bound_approval = Some(request.approval.clone());
+                }
+                execute_typed_operation(&request)
+            }
+            Err(error) => serde_json::json!({
+                "status": "rejected",
+                "detail": format!("privileged request failed execution-time validation: {error}")
+            }),
+        },
         Err(error) => serde_json::json!({
             "status": "rejected",
-            "detail": format!("invalid typed privileged request: {error}")
+            "detail": format!("privileged request failed validation: {error:?}")
         }),
+    }
+}
+
+const IPC_HANDSHAKE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const IPC_REQUEST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const IPC_RESPONSE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn write_ipc_response(
+    writer: &mut TcpStream,
+    value: &serde_json::Value,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    let mut line = serde_json::to_string(value).context("failed to encode IPC response")?;
+    if line.len() > wcleaner_windows::IPC_MAX_FRAME_BYTES {
+        line = serde_json::json!({
+            "status": "rejected",
+            "detail": "IPC response exceeded the bounded frame limit"
+        })
+        .to_string();
+    }
+    wcleaner_windows::write_bounded_ipc_line(
+        writer,
+        &line,
+        wcleaner_windows::IPC_MAX_FRAME_BYTES,
+        deadline,
+    )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))
+}
+
+fn handle_ipc_connection(stream: TcpStream, expected_secret: &str) -> anyhow::Result<()> {
+    use wcleaner_windows::ElevatedIpcFrameError;
+
+    stream
+        .set_nonblocking(false)
+        .context("failed to configure IPC stream")?;
+    let peer = stream
+        .peer_addr()
+        .context("failed to identify IPC client")?;
+    if !peer.ip().is_loopback() {
+        anyhow::bail!("IPC client was not loopback");
+    }
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+
+    let hello_deadline = std::time::Instant::now() + IPC_HANDSHAKE_FRAME_TIMEOUT;
+    let hello_line = match wcleaner_windows::read_bounded_ipc_line(
+        &mut reader,
+        wcleaner_windows::IPC_MAX_FRAME_BYTES,
+        hello_deadline,
+    ) {
+        Ok(Some(line)) => line,
+        Ok(None) => anyhow::bail!("IPC client disconnected before the session hello"),
+        Err(error) => {
+            let _ = write_ipc_response(
+                &mut writer,
+                &serde_json::json!({
+                    "status": "rejected",
+                    "detail": "IPC session hello was incomplete or exceeded bounds"
+                }),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            );
+            anyhow::bail!("failed to read IPC session hello: {error}");
+        }
+    };
+    let hello = serde_json::from_str::<PrivilegedSessionHello>(&hello_line).ok();
+    let worker_user_sid = wcleaner_windows::current_user_sid();
+    let authenticated = hello.as_ref().is_some_and(|hello| {
+        hello.protocol_version == PRIVILEGED_IPC_PROTOCOL_VERSION
+            && !hello.operation_id.is_empty()
+            && hello.plan_fingerprint.len() == 64
+            && hello
+                .plan_fingerprint
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+            && !hello.requesting_user_sid.is_empty()
+            && worker_user_sid.as_deref() == Some(hello.requesting_user_sid.as_str())
+            && hello.session_secret == expected_secret
+    });
+    if !authenticated {
+        write_ipc_response(
+            &mut writer,
+            &serde_json::json!({
+                "status": "rejected",
+                "detail": "IPC session authentication failed"
+            }),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )?;
+        anyhow::bail!("IPC session authentication failed");
+    }
+    let hello = hello.expect("authenticated hello was present");
+    let mut binding = IpcSessionBinding {
+        operation_id: hello.operation_id,
+        plan_fingerprint: hello.plan_fingerprint,
+        requesting_user_sid: hello.requesting_user_sid,
+        bound_plan: None,
+        bound_approval: None,
+    };
+    write_ipc_response(
+        &mut writer,
+        &serde_json::json!({"status":"ready"}),
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )?;
+
+    loop {
+        let deadline = std::time::Instant::now() + IPC_REQUEST_FRAME_TIMEOUT;
+        let line = match wcleaner_windows::read_bounded_ipc_line(
+            &mut reader,
+            wcleaner_windows::IPC_MAX_FRAME_BYTES,
+            deadline,
+        ) {
+            Ok(Some(line)) => line,
+            Ok(None) => return Ok(()),
+            Err(ElevatedIpcFrameError::Truncated) => {
+                anyhow::bail!("IPC request frame was truncated before its line terminator");
+            }
+            Err(error) => {
+                let _ = write_ipc_response(
+                    &mut writer,
+                    &serde_json::json!({
+                        "status": "rejected",
+                        "detail": format!("IPC request frame rejected: {error}")
+                    }),
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                );
+                return Err(anyhow::anyhow!("IPC request frame rejected: {error}"));
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = response_for_line(&line, &mut binding);
+        write_ipc_response(
+            &mut writer,
+            &response,
+            std::time::Instant::now() + IPC_RESPONSE_FRAME_TIMEOUT,
+        )?;
     }
 }
 
@@ -2368,71 +2905,24 @@ fn serve_authenticated_ipc(secret_path: &std::path::Path) -> anyhow::Result<()> 
             Ok(accepted) => break accepted,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() >= accept_deadline {
+                    let _ = std::fs::remove_file(secret_path);
                     anyhow::bail!("timed out waiting for IPC client");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(error) => return Err(error).context("failed to accept loopback IPC client"),
+            Err(error) => {
+                let _ = std::fs::remove_file(secret_path);
+                return Err(error).context("failed to accept loopback IPC client");
+            }
         }
     };
-    stream
-        .set_nonblocking(false)
-        .context("failed to configure IPC stream")?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(120)))
-        .context("failed to configure IPC read timeout")?;
     if !peer.ip().is_loopback() {
+        let _ = std::fs::remove_file(secret_path);
         anyhow::bail!("IPC client was not loopback");
     }
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    let mut hello_line = String::new();
-    reader
-        .read_line(&mut hello_line)
-        .context("failed to read IPC session hello")?;
-    let hello = serde_json::from_str::<PrivilegedSessionHello>(&hello_line).ok();
-    let worker_user_sid = wcleaner_windows::current_user_sid();
-    let authenticated = hello.as_ref().is_some_and(|hello| {
-        hello.protocol_version == PRIVILEGED_IPC_PROTOCOL_VERSION
-            && !hello.operation_id.is_empty()
-            && hello.plan_fingerprint.len() == 64
-            && hello
-                .plan_fingerprint
-                .chars()
-                .all(|character| character.is_ascii_hexdigit())
-            && !hello.requesting_user_sid.is_empty()
-            && worker_user_sid.as_deref() == Some(hello.requesting_user_sid.as_str())
-            && hello.session_secret == expected_secret
-    });
-    if !authenticated {
-        writeln!(
-            writer,
-            "{}",
-            serde_json::json!({"status":"rejected","detail":"IPC session authentication failed"})
-        )?;
-        writer.flush()?;
-        anyhow::bail!("IPC session authentication failed");
-    }
-    let hello = hello.expect("authenticated hello was present");
-    let binding = IpcSessionBinding {
-        operation_id: hello.operation_id,
-        plan_fingerprint: hello.plan_fingerprint,
-        requesting_user_sid: hello.requesting_user_sid,
-    };
-    writeln!(writer, "{}", serde_json::json!({"status":"ready"}))?;
-    writer.flush()?;
+    let result = handle_ipc_connection(stream, &expected_secret);
     let _ = std::fs::remove_file(secret_path);
-
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let response = response_for_line(&line, &binding);
-        writeln!(writer, "{response}")?;
-        writer.flush()?;
-    }
-    Ok(())
+    result
 }
 
 fn main() -> anyhow::Result<()> {
@@ -2484,7 +2974,7 @@ fn sqlite_table_names(
     };
     let mut statement = connection.prepare(&sql).map_err(|error| {
         format!(
-            "{} schema read failed: {error}",
+            "{} schema read failed; no rows mutated: {error}",
             if schema.is_some() {
                 "favicons.sqlite"
             } else {
@@ -2496,7 +2986,7 @@ fn sqlite_table_names(
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|error| {
             format!(
-                "{} schema query failed: {error}",
+                "{} schema query failed; no rows mutated: {error}",
                 if schema.is_some() {
                     "favicons.sqlite"
                 } else {
@@ -2506,7 +2996,7 @@ fn sqlite_table_names(
         })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|error| {
         format!(
-            "{} schema row failed: {error}",
+            "{} schema row failed; no rows mutated: {error}",
             if schema.is_some() {
                 "favicons.sqlite"
             } else {
@@ -2528,7 +3018,7 @@ fn places_table_columns(
     };
     let mut statement = connection.prepare(&pragma).map_err(|error| {
         format!(
-            "{} schema read failed: {error}",
+            "{} schema read failed; no rows mutated: {error}",
             if schema.is_some() {
                 "favicons.sqlite"
             } else {
@@ -2540,7 +3030,7 @@ fn places_table_columns(
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(|error| {
             format!(
-                "{} schema query failed: {error}",
+                "{} schema query failed; no rows mutated: {error}",
                 if schema.is_some() {
                     "favicons.sqlite"
                 } else {
@@ -2552,7 +3042,7 @@ fn places_table_columns(
     for row in rows {
         columns.insert(row.map_err(|error| {
             format!(
-                "{} schema row failed: {error}",
+                "{} schema row failed; no rows mutated: {error}",
                 if schema.is_some() {
                     "favicons.sqlite"
                 } else {
@@ -2665,6 +3155,48 @@ fn execute_places_count(
         .execute(sql, [])
         .map(|count| count as u64)
         .map_err(|error| format!("{label} failed; transaction rolled back: {error}"))
+}
+
+fn sqlite_companion_sidecar_exists(path: &std::path::Path) -> bool {
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    let Some(file_name) = file_name else {
+        return false;
+    };
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    ["-wal", "-journal"]
+        .iter()
+        .any(|suffix| parent.join(format!("{file_name}{suffix}")).exists())
+}
+
+fn require_multifile_crash_atomic_journal(
+    connection: &rusqlite::Connection,
+    places_path: &std::path::Path,
+    favicons_path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let Some(favicons_path) = favicons_path else {
+        return Ok(());
+    };
+    if sqlite_companion_sidecar_exists(places_path)
+        || sqlite_companion_sidecar_exists(favicons_path)
+    {
+        return Err(
+            "Firefox multi-file cleanup refused: a SQLite WAL/journal sidecar exists beside places.sqlite or favicons.sqlite; close Firefox and reconcile the database pair before retrying"
+                .into(),
+        );
+    }
+    let places_mode: String = connection
+        .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
+        .map_err(|error| format!("places.sqlite journal mode unavailable: {error}"))?;
+    let favicons_mode: String = connection
+        .query_row("PRAGMA favicons.journal_mode", [], |row| row.get(0))
+        .map_err(|error| format!("favicons.sqlite journal mode unavailable: {error}"))?;
+    if places_mode.eq_ignore_ascii_case("wal") || favicons_mode.eq_ignore_ascii_case("wal") {
+        return Err(
+            "Firefox multi-file cleanup refused: places.sqlite and favicons.sqlite use SQLite WAL, where one transaction cannot guarantee crash consistency across both files; close Firefox and use single-file recovery rather than cross-file row deletion"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn clean_firefox_places_history_rows(
@@ -2792,6 +3324,7 @@ fn clean_firefox_places_history_rows(
         None
     };
     let favicons_enabled = favicons_columns_by_table.is_some();
+    require_multifile_crash_atomic_journal(&connection, database_path, favicons_database_path)?;
 
     let transaction = connection.unchecked_transaction().map_err(|error| {
         format!("Firefox database transaction failed; no rows mutated: {error}")
@@ -3114,16 +3647,19 @@ mod tests {
         let root = std::env::var_os("SystemRoot")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let program = root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
+            .display()
+            .to_string();
+        let executable = wcleaner_windows::bind_vendor_executable(&program)
+            .expect("test fixture powershell should satisfy vendor trust policy");
         wcleaner_windows::VendorUninstallInvocation {
             stable_id: "fixture-vendor".into(),
             display_name: "Fixture Vendor".into(),
-            program: root
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe")
-                .display()
-                .to_string(),
+            program,
             arguments: vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -3133,6 +3669,7 @@ mod tests {
             windows_installer: false,
             msi_product_code: None,
             quiet_command: false,
+            executable,
         }
     }
 
@@ -3154,10 +3691,249 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("job-object")
         );
+        assert_eq!(
+            result
+                .get("process_tree_complete")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            result
+                .get("active_processes_remaining")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
         assert!(
             elapsed >= std::time::Duration::from_millis(2400),
             "detached process tree was not awaited: elapsed {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn vendor_invocation_without_observation_reports_unknown_not_success() {
+        let policy = VendorObservationPolicy {
+            observe_process_tree: false,
+            timeout: std::time::Duration::from_secs(10),
+            poll_interval: std::time::Duration::from_millis(50),
+        };
+        let result =
+            run_vendor_invocation_with_policy(&powershell_invocation("exit 0"), policy).unwrap();
+        assert_eq!(
+            result.get("outcome").and_then(serde_json::Value::as_str),
+            Some("unknown")
+        );
+        assert_eq!(
+            result.get("success").and_then(serde_json::Value::as_bool),
+            None,
+            "unavailable observation must not claim success: {result}"
+        );
+        assert_eq!(
+            result
+                .get("process_tree_complete")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            result
+                .get("process_tree_observation")
+                .and_then(serde_json::Value::as_str),
+            Some("unavailable")
+        );
+
+        let mut reboot = powershell_invocation("exit 3010");
+        reboot.windows_installer = true;
+        let reboot_result = run_vendor_invocation_with_policy(&reboot, policy).unwrap();
+        assert_eq!(
+            reboot_result
+                .get("outcome")
+                .and_then(serde_json::Value::as_str),
+            Some("unknown")
+        );
+        assert_eq!(
+            reboot_result
+                .get("success")
+                .and_then(serde_json::Value::as_bool),
+            None
+        );
+    }
+
+    #[test]
+    fn vendor_invocation_timeout_reports_unknown_and_terminates_tree() {
+        let policy = VendorObservationPolicy {
+            observe_process_tree: true,
+            timeout: std::time::Duration::from_millis(500),
+            poll_interval: std::time::Duration::from_millis(50),
+        };
+        let invocation = powershell_invocation("Start-Sleep -Seconds 30; exit 0");
+        let started = std::time::Instant::now();
+        let error = run_vendor_invocation_with_policy(&invocation, policy).unwrap_err();
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+        assert!(
+            error.contains("completion is unknown"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "timeout did not bound the wait: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn reviewed_leftover_ownership_requires_complete_discovery() {
+        let sid = "S-1-5-21-review-fixture";
+        let install_root = r"C:\Program Files\FixtureApp";
+        let entry = wcleaner_core::InstallEntry {
+            stable_id: "fixture-owner".into(),
+            display_name: "Fixture App".into(),
+            version: Some("1.0".into()),
+            publisher: Some("Fixture Corp".into()),
+            install_location: Some(install_root.into()),
+            uninstall_command: None,
+            quiet_uninstall_command: None,
+            registry_key: None,
+            product_id: None,
+            owner_sid: None,
+            registry_view: None,
+            account_scope: wcleaner_core::AccountScope::Machine,
+            kind: wcleaner_core::InstallKind::Exe,
+            size_bytes: None,
+            system_component: false,
+            hidden: false,
+        };
+        let target = CleanupTarget::ReviewedLeftover {
+            owner_sha256: wcleaner_core::install_entry_identity_hash(&entry),
+            source: wcleaner_core::ReviewedSource::File {
+                path: format!(r"{install_root}\leftover.dat"),
+                file_id: "fixture-file-id".into(),
+                sha256: "0".repeat(64),
+            },
+        };
+        let plan = wcleaner_core::OperationPlan {
+            id: "fixture-operation".into(),
+            module: wcleaner_core::Module::DesktopUninstall,
+            account_scope: wcleaner_core::AccountScope::Machine,
+            scan_intensity: None,
+            targets: vec![target.clone()],
+            requested_by_sid: sid.into(),
+            created_epoch_seconds: 1,
+        };
+        let complete = wcleaner_windows::DesktopInstallDiscovery {
+            entries: vec![entry.clone()],
+            issues: Vec::new(),
+        };
+        assert!(reviewed_leftover_owner_is_current(
+            &plan, &target, &complete
+        ));
+
+        let incomplete = wcleaner_windows::DesktopInstallDiscovery {
+            entries: vec![entry.clone()],
+            issues: vec!["uninstall registry view unavailable".into()],
+        };
+        assert!(
+            !reviewed_leftover_owner_is_current(&plan, &target, &incomplete),
+            "incomplete discovery must not prove exclusive ownership"
+        );
+
+        let competing = wcleaner_windows::DesktopInstallDiscovery {
+            entries: vec![entry.clone(), entry],
+            issues: Vec::new(),
+        };
+        assert!(
+            !reviewed_leftover_owner_is_current(&plan, &target, &competing),
+            "multiple matching owners must fail closed"
+        );
+    }
+
+    fn ipc_test_server(secret: &str) -> (TcpStream, std::thread::JoinHandle<anyhow::Result<()>>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_secret = secret.to_string();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept()?;
+            handle_ipc_connection(stream, &expected_secret)
+        });
+        let stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        (stream, handle)
+    }
+
+    fn ipc_test_hello(secret: &str) -> wcleaner_core::PrivilegedSessionHello {
+        wcleaner_core::PrivilegedSessionHello {
+            protocol_version: PRIVILEGED_IPC_PROTOCOL_VERSION,
+            operation_id: "ipc-fixture-operation".into(),
+            plan_fingerprint: "a".repeat(64),
+            requesting_user_sid: wcleaner_windows::current_user_sid().unwrap(),
+            session_secret: secret.into(),
+        }
+    }
+
+    #[test]
+    fn ipc_server_rejects_bad_secret_and_malformed_requests() {
+        use std::io::{BufReader, Write as _};
+
+        let secret = "f".repeat(64);
+        let (mut stream, handle) = ipc_test_server(&secret);
+        let wrong_hello = ipc_test_hello(&"0".repeat(64));
+        wcleaner_windows::write_bounded_ipc_line(
+            &mut stream,
+            &serde_json::to_string(&wrong_hello).unwrap(),
+            wcleaner_windows::IPC_MAX_FRAME_BYTES,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let rejection = wcleaner_windows::read_bounded_ipc_line(
+            &mut reader,
+            wcleaner_windows::IPC_MAX_FRAME_BYTES,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap();
+        let rejection: serde_json::Value = serde_json::from_str(&rejection).unwrap();
+        assert_eq!(rejection["status"], "rejected");
+        let error = handle.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("authentication failed"), "{error}");
+
+        let (mut stream, handle) = ipc_test_server(&secret);
+        let hello = ipc_test_hello(&secret);
+        wcleaner_windows::write_bounded_ipc_line(
+            &mut stream,
+            &serde_json::to_string(&hello).unwrap(),
+            wcleaner_windows::IPC_MAX_FRAME_BYTES,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let ready = wcleaner_windows::read_bounded_ipc_line(
+            &mut reader,
+            wcleaner_windows::IPC_MAX_FRAME_BYTES,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&ready).unwrap()["status"],
+            "ready"
+        );
+        stream.write_all(b"not-json\n").unwrap();
+        stream.flush().unwrap();
+        let response = wcleaner_windows::read_bounded_ipc_line(
+            &mut reader,
+            wcleaner_windows::IPC_MAX_FRAME_BYTES,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["status"], "rejected");
+        stream.write_all(br#"{"plan":"#).unwrap();
+        stream.flush().unwrap();
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let error = handle.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("truncated"), "{error}");
     }
 
     #[test]
@@ -3233,6 +4009,57 @@ mod tests {
                 started.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn firefox_multifile_wal_and_sidecars_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let places = temp.path().join("places.sqlite");
+        let favicons = temp.path().join("favicons.sqlite");
+        {
+            let connection = rusqlite::Connection::open(&places).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode=WAL;")
+                .unwrap();
+            let connection = rusqlite::Connection::open(&favicons).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode=WAL;")
+                .unwrap();
+        }
+        let connection = rusqlite::Connection::open(&places).unwrap();
+        let escaped = favicons.display().to_string().replace('\'', "''");
+        connection
+            .execute_batch(&format!("ATTACH DATABASE '{escaped}' AS favicons"))
+            .unwrap();
+        let error = require_multifile_crash_atomic_journal(&connection, &places, Some(&favicons))
+            .unwrap_err();
+        assert!(
+            error.contains("WAL") || error.contains("sidecar"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn firefox_multifile_rollback_journal_is_accepted() {
+        let temp = tempfile::tempdir().unwrap();
+        let places = temp.path().join("places.sqlite");
+        let favicons = temp.path().join("favicons.sqlite");
+        {
+            let connection = rusqlite::Connection::open(&places).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode=DELETE;")
+                .unwrap();
+            let connection = rusqlite::Connection::open(&favicons).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode=DELETE;")
+                .unwrap();
+        }
+        let connection = rusqlite::Connection::open(&places).unwrap();
+        let escaped = favicons.display().to_string().replace('\'', "''");
+        connection
+            .execute_batch(&format!("ATTACH DATABASE '{escaped}' AS favicons"))
+            .unwrap();
+        require_multifile_crash_atomic_journal(&connection, &places, Some(&favicons)).unwrap();
     }
 
     #[test]

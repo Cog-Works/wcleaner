@@ -163,6 +163,8 @@ struct DesktopData {
 
     operation_history: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
 
+    operation_history_error: Option<String>,
+
     trace_logs: Rc<Vec<wcleaner_trace_library::TraceLogSummary>>,
 
     trace_logs_error: Option<String>,
@@ -211,6 +213,8 @@ impl DesktopData {
 
             operation_history: Rc::new(Vec::new()),
 
+            operation_history_error: None,
+
             trace_logs: Rc::new(Vec::new()),
 
             trace_logs_error: None,
@@ -248,6 +252,8 @@ struct DesktopDataLoad {
 
     operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
 
+    operation_history_error: Option<String>,
+
     trace_logs: Vec<wcleaner_trace_library::TraceLogSummary>,
 
     trace_logs_error: Option<String>,
@@ -278,6 +284,8 @@ struct DesktopSecondaryLoad {
     windows_apps: Vec<wcleaner_windows::StoreAppEntry>,
 
     operation_history: Vec<wcleaner_storage::OperationHistoryRecord>,
+
+    operation_history_error: Option<String>,
 
     trace_logs: Vec<wcleaner_trace_library::TraceLogSummary>,
 
@@ -376,14 +384,14 @@ fn inventory_entries_metadata(
         if cancel.load(Ordering::Acquire) {
             return None;
         }
-        let details = wcleaner_windows::program_details_metadata(entry);
+        let details = wcleaner_windows::program_inventory_metadata(entry);
         metadata.insert(
             entry.stable_id.clone(),
             wcleaner_core::inventory_view::InventoryEntryMetadata {
                 display_icon: details.display_icon,
                 install_date: details.install_date,
-                website: details.url_info_about,
-                update_link: details.url_update_info,
+                website: details.website,
+                update_link: details.update_link,
                 help_link: details.help_link,
             },
         );
@@ -479,7 +487,7 @@ fn load_secondary_live_desktop_data(cancel: Arc<AtomicBool>) -> Option<DesktopSe
         return None;
     }
 
-    let operation_history = load_operation_history();
+    let (operation_history, operation_history_error) = load_operation_history();
 
     if cancel.load(Ordering::Acquire) {
         return None;
@@ -506,6 +514,7 @@ fn load_secondary_live_desktop_data(cancel: Arc<AtomicBool>) -> Option<DesktopSe
         junk_inventory,
         windows_apps,
         operation_history,
+        operation_history_error,
         trace_logs,
         trace_logs_error,
         privacy_rows,
@@ -572,6 +581,8 @@ impl DesktopData {
 
             operation_history: Rc::new(loaded.operation_history),
 
+            operation_history_error: loaded.operation_history_error,
+
             trace_logs: Rc::new(loaded.trace_logs),
 
             trace_logs_error: loaded.trace_logs_error,
@@ -597,6 +608,7 @@ impl DesktopData {
             windows_apps: Rc::new(secondary.windows_apps),
             privacy_rows: Rc::new(secondary.privacy_rows),
             operation_history: Rc::new(secondary.operation_history),
+            operation_history_error: secondary.operation_history_error,
             trace_logs: Rc::new(secondary.trace_logs),
             trace_logs_error: secondary.trace_logs_error,
         }
@@ -744,9 +756,7 @@ fn start_desktop_inventory_load_with_operation_status(
                             if changed && fixture::current().is_none() {
                                 view_save_error = view_state_result
                                     .with_untracked(|state| {
-                                        wcleaner_core::inventory_view::save_inventory_view_state(
-                                            state,
-                                        )
+                                        programs::queue_inventory_view_state_save(state.clone())
                                     })
                                     .err();
                             }
@@ -1387,25 +1397,19 @@ pub(crate) fn forced_scan_targets(
     wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report)
 }
 
-/// Read-only progress of the newest picker forced-removal operation:
-/// completed-or-failed items versus total, straight from the journal.
-/// Progress of one exact operation: completed, failed, or interrupted
-/// terminal rows versus total — keyed by the operation id the executing
-/// thread published, never by recency guessing.
-pub(crate) fn forced_removal_progress(operation_id: &str) -> Option<(usize, usize)> {
-    let store = wcleaner_storage::ReadOnlyStore::open_existing(desktop_history_database()).ok()?;
-    let history = store.operation_history(8).ok()?;
-    let record = history
-        .iter()
-        .find(|record| record.operation_id == operation_id)?;
-    let done = record
-        .items
-        .iter()
-        .filter(|item| {
-            item.state == "completed" || item.state == "failed" || item.state == "interrupted"
-        })
-        .count();
-    Some((done, record.items.len()))
+/// Open one read-only history snapshot for a background poll task.
+pub(crate) fn open_history_read_only() -> Result<wcleaner_storage::ReadOnlyStore, String> {
+    wcleaner_storage::ReadOnlyStore::open_existing(desktop_history_database())
+        .map_err(|error| error.to_string())
+}
+
+/// Progress of one exact operation: terminal rows versus total, keyed by the
+/// operation id the executing thread published. Never inferred from recency.
+pub(crate) fn forced_removal_progress_with_store(
+    store: &wcleaner_storage::ReadOnlyStore,
+    operation_id: &str,
+) -> Option<(usize, usize)> {
+    store.operation_progress(operation_id).ok().flatten()
 }
 
 /// Confirmed execution of a previously reviewed forced-removal target set:
@@ -3392,6 +3396,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inventory_view_state = cx.ui.signal(programs::initial_state(fixture::live(
                 wcleaner_core::inventory_view::load_inventory_view_state,
             )));
+            if fixture::current().is_none() {
+                let save_status = inventory_status.clone();
+                cx.tasks.spawn(async move {
+                    loop {
+                        zgx::timer::sleep(Duration::from_millis(500)).await;
+                        if let Some(error) = programs::take_inventory_view_state_save_error() {
+                            save_status
+                                .set(format!("Inventory view preference was not saved: {error}"));
+                        }
+                    }
+                });
+            }
             let focused_program = cx.ui.signal(None::<String>);
             let inspector_scroll = cx.ui.signal(0.0_f32);
             let search_handle = precision::ViewRef::default();
@@ -3472,7 +3488,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shortcut_handles.replace((pool.clone(), cx.tasks.clone()));
                     let pool_retained = pool.clone();
 
-                    cx.on_closed(move || drop(pool_retained));
+                    cx.on_closed(move || {
+                        programs::flush_inventory_view_state_save();
+                        drop(pool_retained);
+                    });
 
                     start_desktop_inventory_load(
                         &pool,
@@ -4095,6 +4114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                         DesktopModule::OperationHistory => operation_history_list(
                                             data.operation_history.clone(),
+                                            data.operation_history_error.clone(),
                                             &search,
                                             &language,
                                             history_offset.clone(),
@@ -5010,22 +5030,34 @@ fn spawn_tool_launch(
     });
 }
 
-fn load_operation_history() -> Vec<wcleaner_storage::OperationHistoryRecord> {
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return Vec::new();
-    };
+fn load_operation_history_from_path(
+    path: &std::path::Path,
+) -> (
+    Vec<wcleaner_storage::OperationHistoryRecord>,
+    Option<String>,
+) {
+    if !path.is_file() {
+        return (Vec::new(), None);
+    }
+    match wcleaner_storage::ReadOnlyStore::open_existing(path)
+        .and_then(|store| store.operation_history(200))
+    {
+        Ok(history) => (history, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    }
+}
 
+fn load_operation_history() -> (
+    Vec<wcleaner_storage::OperationHistoryRecord>,
+    Option<String>,
+) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return (Vec::new(), Some("LOCALAPPDATA is unavailable".into()));
+    };
     let path = std::path::PathBuf::from(base)
         .join("WCleaner")
         .join("history.db");
-
-    if !path.exists() {
-        return Vec::new();
-    }
-
-    wcleaner_storage::ReadOnlyStore::open_existing(path)
-        .and_then(|store| store.operation_history(200))
-        .unwrap_or_default()
+    load_operation_history_from_path(&path)
 }
 
 /// Localize a journaled operation/item state when it is a known terminal or
@@ -5046,4 +5078,107 @@ fn localized_state(language: &str, state: &str) -> String {
         Some(key) => tr(language, key),
         None => state.to_string(),
     }
+}
+
+#[cfg(test)]
+fn temporary_history_database(label: &str) -> std::path::PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "wcleaner-desktop-{label}-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    path
+}
+
+#[cfg(test)]
+fn remove_temporary_history_database(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[test]
+fn operation_history_distinguishes_missing_from_corrupt_and_valid() {
+    let missing = temporary_history_database("history-missing");
+    let (history, error) = load_operation_history_from_path(&missing);
+    assert!(history.is_empty());
+    assert!(error.is_none());
+
+    let corrupt = temporary_history_database("history-corrupt");
+    std::fs::write(&corrupt, b"not a sqlite database").unwrap();
+    let (history, error) = load_operation_history_from_path(&corrupt);
+    assert!(history.is_empty());
+    assert!(
+        error.is_some(),
+        "a corrupt journal must not be presented as an empty history"
+    );
+    remove_temporary_history_database(&corrupt);
+
+    let valid = temporary_history_database("history-valid");
+    let store = wcleaner_storage::Store::open(&valid).unwrap();
+    drop(store);
+    let (history, error) = load_operation_history_from_path(&valid);
+    assert!(history.is_empty());
+    assert!(error.is_none());
+    remove_temporary_history_database(&valid);
+}
+
+#[test]
+fn forced_removal_progress_finds_older_operation_with_one_snapshot() {
+    let path = temporary_history_database("progress");
+    let mut store = wcleaner_storage::Store::open(&path).unwrap();
+    let plan = |id: &str, created: u64| wcleaner_core::OperationPlan {
+        id: id.to_owned(),
+        module: wcleaner_core::Module::ForcedRemoval,
+        account_scope: wcleaner_core::AccountScope::CurrentUser,
+        scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
+        targets: vec![wcleaner_core::CleanupTarget::File {
+            path: r"C:\Program Files\Fixture\file.dll".into(),
+        }],
+        requested_by_sid: "S-1-5-user".into(),
+        created_epoch_seconds: created,
+    };
+    let older = plan("op-older", 1);
+    store
+        .record_operation(&older, wcleaner_storage::OperationState::Running, 1)
+        .unwrap();
+    store
+        .record_item_checkpoint(
+            "op-older",
+            &older.targets[0],
+            wcleaner_storage::OperationItemState::Completed,
+            &serde_json::json!({ "done": true }),
+            2,
+        )
+        .unwrap();
+    for index in 0..12u64 {
+        let newer = plan(&format!("op-newer-{index}"), 10 + index);
+        store
+            .record_operation(
+                &newer,
+                wcleaner_storage::OperationState::Completed,
+                10 + index,
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    let readonly = wcleaner_storage::ReadOnlyStore::open_existing(&path).unwrap();
+    for _ in 0..20 {
+        assert_eq!(
+            forced_removal_progress_with_store(&readonly, "op-older"),
+            Some((1, 1)),
+            "progress must use the exact operation id even when newer operations exist"
+        );
+    }
+    assert_eq!(
+        forced_removal_progress_with_store(&readonly, "op-missing"),
+        None
+    );
+    drop(readonly);
+    remove_temporary_history_database(&path);
 }

@@ -1,9 +1,4 @@
 """Offline checks: these fixtures contain headers only, never runnable programs."""
-from contextlib import redirect_stdout
-from io import StringIO
-from pathlib import Path
-from unittest import TestCase, main
-from unittest.mock import patch
 import hashlib
 import json
 import os
@@ -13,6 +8,11 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest import TestCase, main
+from unittest.mock import patch
 
 import store_candidate as pack
 from release_version import view
@@ -23,14 +23,14 @@ class StorePackageTests(TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.source = Path(temp.name).resolve()
-        self.target = self.source / "WCleaner-1.2.3.0-x64.msix"
+        self.target = self.source / "WCleaner-1.2.8.0-x64.msix"
         self.git("init", "-b", "main", "-q")
         self.git("config", "core.autocrlf", "false")
         hooks = self.source / "unused-hooks"
         hooks.mkdir()
         self.git("config", "core.hooksPath", str(hooks))
-        (self.source / "Cargo.toml").write_bytes(b'[workspace.package]\nversion = "1.2.3"\n')
-        (self.source / "Cargo.lock").write_bytes(b'version = 4\n[[package]]\nname = "wcleaner-core"\nversion = "1.2.3"\n')
+        (self.source / "Cargo.toml").write_bytes(b'[workspace.package]\nversion = "1.2.8"\n')
+        (self.source / "Cargo.lock").write_bytes(b'version = 4\n[[package]]\nname = "wcleaner-core"\nversion = "1.2.8"\n')
         (self.source / pack.LAB_MANIFEST.parent).mkdir(parents=True)
         shutil.copyfile(pack.ROOT / pack.LAB_MANIFEST, self.source / pack.LAB_MANIFEST)
         shutil.copytree(pack.ROOT / pack.STORE, self.source / pack.STORE)
@@ -43,7 +43,7 @@ class StorePackageTests(TestCase):
             "PRODUCT_SOURCE_LANE": "protected-main", "GITHUB_SHA": sha,
             "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "suryavamsi6/wcleaner",
             "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true",
-            "RELEASE_TAG": "v1.2.3", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+            "RELEASE_TAG": "v1.2.8", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
         }
         self.enterContext(patch.dict(os.environ, settings))
         self.enterContext(patch.object(pack, "ROOT", self.source))
@@ -86,7 +86,7 @@ class StorePackageTests(TestCase):
 
     def test_known_release_produces_verified_provenance_and_brand(self):
         files, _ = pack.payload(self.source, "store")
-        self.assertEqual(self.invoke("version"), "1.2.3.0")
+        self.assertEqual(self.invoke("version"), "1.2.8.0")
         directory = self.source / "store-payload"
         self.invoke("stage", directory)
         self.assertEqual(sorted(str(p.relative_to(directory).as_posix())
@@ -102,7 +102,7 @@ class StorePackageTests(TestCase):
         self.assertEqual(receipt["source_ref"], "refs/heads/main")
         self.assertEqual(receipt["source_lane"], "protected-main")
         self.assertEqual(receipt["package_kind"], "store-draft")
-        self.assertEqual(receipt["package_version"], "1.2.3.0")
+        self.assertEqual(receipt["package_version"], "1.2.8.0")
         self.assertEqual(receipt["package_identity"], "CogWorks.WCleaner")
         self.assertEqual(receipt["workflow_run_id"], "123")
         self.assertEqual(receipt["sha256"], hashlib.sha256(self.target.read_bytes()).hexdigest())
@@ -128,14 +128,14 @@ class StorePackageTests(TestCase):
             self.invoke("version")
 
     def test_tag_push_stamps_the_exact_dynamic_release_version(self):
-        for path, content in view("v1.2.4", self.source).items():
+        for path, content in view("v1.2.9", self.source).items():
             (self.source / path).write_bytes(content)
-        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/tags/v1.2.4",
-                                     "RELEASE_TAG": "v1.2.4", "GITHUB_REF_PROTECTED": "false"}):
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/tags/v1.2.9",
+                                     "RELEASE_TAG": "v1.2.9", "GITHUB_REF_PROTECTED": "false"}):
             raw, receipt = pack.info(self.source, "store")
-        self.assertIn(b'Version="1.2.4.0"', raw)
-        self.assertIn(b'WCleaner 1.2.4 (MSIX 1.2.4.0)', raw)
-        self.assertEqual(receipt["release_tag"], "v1.2.4")
+        self.assertIn(b'Version="1.2.9.0"', raw)
+        self.assertIn(b'WCleaner 1.2.9 (MSIX 1.2.9.0)', raw)
+        self.assertEqual(receipt["release_tag"], "v1.2.9")
         self.assertEqual(receipt["source_sha"], self.git("rev-parse", "HEAD"))
 
     def test_lab_lane_keeps_its_old_version_logos_and_status(self):

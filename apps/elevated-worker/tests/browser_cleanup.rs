@@ -113,7 +113,9 @@ fn fixture_roots() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
 
 fn write_firefox_places(path: &Path) {
     let connection = rusqlite::Connection::open(path).unwrap();
-    connection.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    connection
+        .execute_batch("PRAGMA journal_mode=DELETE")
+        .unwrap();
     connection
         .execute_batch(
             r#"
@@ -158,7 +160,9 @@ INSERT INTO moz_newtab_story_impression VALUES (96,'topic',1,100);
 
 fn write_firefox_favicons(path: &Path) {
     let connection = rusqlite::Connection::open(path).unwrap();
-    connection.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    connection
+        .execute_batch("PRAGMA journal_mode=DELETE")
+        .unwrap();
     connection
         .execute_batch(
             r#"

@@ -6,6 +6,13 @@ pub fn parse_tracerpt_xml(xml: &str) -> Result<Vec<CaptureEvent>, CaptureError> 
 }
 
 pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedCaptureTrace, CaptureError> {
+    parse_tracerpt_xml_detailed_with_limit(xml, usize::MAX)
+}
+
+pub fn parse_tracerpt_xml_detailed_with_limit(
+    xml: &str,
+    maximum_events: usize,
+) -> Result<ParsedCaptureTrace, CaptureError> {
     let document =
         roxmltree::Document::parse(xml).map_err(|error| CaptureError::Xml(error.to_string()))?;
     let mut parsed = ParsedCaptureTrace::default();
@@ -16,6 +23,11 @@ pub fn parse_tracerpt_xml_detailed(xml: &str) -> Result<ParsedCaptureTrace, Capt
         let Some(system) = child_element(event_node, "System") else {
             continue;
         };
+        if parsed.events.len() >= maximum_events {
+            return Err(CaptureError::ResourceLimit(format!(
+                "tracerpt XML contains more than {maximum_events} events, exceeding the configured limit of {maximum_events}"
+            )));
+        }
         let event_id = child_text(system, "EventID")
             .and_then(|text| text.parse::<u32>().ok())
             .unwrap_or(0);
@@ -226,6 +238,35 @@ mod tests {
                 .as_deref()
                 .is_some_and(|path| path.ends_with("new.txt"))
         );
+    }
+
+    #[test]
+    fn event_limit_is_enforced_before_retaining_excess_events() {
+        fn xml(events: usize) -> String {
+            let mut xml = String::from("<Events>");
+            for index in 0..events {
+                xml.push_str(&format!(
+                    r#"<Event><System><Provider Name="Microsoft-Windows-Kernel-File"/><EventID>16</EventID><Execution ProcessID="{index}"/></System></Event>"#
+                ));
+            }
+            xml.push_str("</Events>");
+            xml
+        }
+
+        let at_limit = xml(2);
+        let parsed = parse_tracerpt_xml_detailed_with_limit(&at_limit, 2).unwrap();
+        assert_eq!(parsed.events.len(), 2);
+        let over_limit = xml(3);
+        assert!(over_limit.len() < 1024);
+        let error = parse_tracerpt_xml_detailed_with_limit(&over_limit, 2).unwrap_err();
+        assert!(matches!(
+            error,
+            CaptureError::ResourceLimit(message) if message.contains("more than 2 events")
+        ));
+        let malformed = parse_tracerpt_xml_detailed_with_limit("<Events><Event>", 2).unwrap_err();
+        assert!(matches!(malformed, CaptureError::Xml(_)));
+        let zero_limit = parse_tracerpt_xml_detailed_with_limit(&at_limit, 0).unwrap_err();
+        assert!(matches!(zero_limit, CaptureError::ResourceLimit(_)));
     }
 
     #[test]

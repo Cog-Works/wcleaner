@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 use wcleaner_core::resources::tr;
@@ -17,8 +17,8 @@ use wcleaner_core::{
     inventory_view::{
         InventoryColumn, InventoryEntryMetadata, InventoryGroupMode, InventoryListRow,
         InventoryMergeSummary, InventoryProjection, InventoryRow, InventorySortDirection,
-        InventoryViewMode, InventoryViewState, InventoryVisualRow, inventory_empty_state_message,
-        project_inventory_shared, save_inventory_view_state, visual_inventory_rows,
+        InventoryViewMode, InventoryViewState, InventoryViewStateWriter, InventoryVisualRow,
+        inventory_empty_state_message, project_inventory_shared, visual_inventory_rows,
     },
 };
 use zgx::{compose::prelude::*, container_query::Query, reactive::Signal, semantics::Role};
@@ -58,6 +58,42 @@ fn now_epoch_seconds() -> u64 {
         .as_secs()
 }
 
+static VIEW_STATE_WRITER: OnceLock<Result<InventoryViewStateWriter, String>> = OnceLock::new();
+
+fn view_state_writer() -> Result<&'static InventoryViewStateWriter, String> {
+    VIEW_STATE_WRITER
+        .get_or_init(|| {
+            let path = wcleaner_core::inventory_view::inventory_view_state_path()
+                .ok_or_else(|| "LOCALAPPDATA is unavailable".to_string())?;
+            InventoryViewStateWriter::spawn(path)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+pub(super) fn queue_inventory_view_state_save(state: InventoryViewState) -> Result<(), String> {
+    view_state_writer()?.submit(state);
+    Ok(())
+}
+
+pub(super) fn take_inventory_view_state_save_error() -> Option<String> {
+    VIEW_STATE_WRITER.get()?.as_ref().ok()?.take_error()
+}
+
+/// Finish any coalesced preference write before the window closes so the last
+/// choice survives a restart.
+pub(super) fn flush_inventory_view_state_save() {
+    if let Some(Ok(writer)) = VIEW_STATE_WRITER.get() {
+        writer.wait_idle();
+    }
+}
+
+fn persist_view_state(state: InventoryViewState, status: &Signal<String>) {
+    if let Err(error) = queue_inventory_view_state_save(state) {
+        status.set(format!("Inventory view preference was not saved: {error}"));
+    }
+}
+
 fn mutate_view_state(
     view_state: &Signal<InventoryViewState>,
     status: &Signal<String>,
@@ -67,11 +103,14 @@ fn mutate_view_state(
     let current = view_state.with_untracked(Clone::clone);
     let mut next = current.clone();
     mutate(&mut next);
-    let save_result = (persist && next != current && crate::fixture::current().is_none())
-        .then(|| save_inventory_view_state(&next));
+    let saved = if persist && crate::fixture::current().is_none() && next != current {
+        Some(next.clone())
+    } else {
+        None
+    };
     view_state.set(next);
-    if let Some(Err(error)) = save_result {
-        status.set(format!("Inventory view preference was not saved: {error}"));
+    if let Some(state) = saved {
+        persist_view_state(state, status);
     }
 }
 
@@ -86,11 +125,14 @@ fn try_mutate_view_state(
         status.set(error);
         return false;
     }
-    let save_result = (next != current && crate::fixture::current().is_none())
-        .then(|| save_inventory_view_state(&next));
+    let saved = if crate::fixture::current().is_none() && next != current {
+        Some(next.clone())
+    } else {
+        None
+    };
     view_state.set(next);
-    if let Some(Err(error)) = save_result {
-        status.set(format!("Inventory view preference was not saved: {error}"));
+    if let Some(state) = saved {
+        persist_view_state(state, status);
     }
     true
 }

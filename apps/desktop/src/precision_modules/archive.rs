@@ -186,6 +186,7 @@ fn state_badge(language: &str, state: &str) -> View {
 
 pub(crate) fn operation_history_list(
     entries: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
+    load_error: Option<String>,
     search: &str,
     language: &str,
     offset: Signal<f32>,
@@ -342,6 +343,33 @@ pub(crate) fn operation_history_list(
         ));
     }
     let policy = trf(language, "history.counts-note", &[&rows.len().to_string()]);
+    let entries = timeline(
+        copy(language, "Recent activity", "Letzte Aktivitäten"),
+        seal(
+            copy(language, "Read only", "Schreibgeschützt"),
+            "lock-keyhole",
+            c.secondary,
+            c.elevated,
+        ),
+        rows,
+        search,
+        language,
+        &policy,
+    );
+    let content = if let Some(error) = load_error {
+        column()
+            .w_full()
+            .gap(space::RELATED)
+            .child(
+                note(format!(
+                    "Operation history unavailable: {error}. The journal was not treated as empty."
+                ))
+                .text_color(rgb(c.danger)),
+            )
+            .child(entries)
+    } else {
+        entries
+    };
     page(
         copy(language, "Operation History", "Operationsverlauf"),
         copy(
@@ -351,19 +379,7 @@ pub(crate) fn operation_history_list(
         ),
         Some(refresh(&exec, language)),
         offset,
-        timeline(
-            copy(language, "Recent activity", "Letzte Aktivitäten"),
-            seal(
-                copy(language, "Read only", "Schreibgeschützt"),
-                "lock-keyhole",
-                c.secondary,
-                c.elevated,
-            ),
-            rows,
-            search,
-            language,
-            &policy,
-        ),
+        content,
     )
 }
 

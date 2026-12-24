@@ -672,7 +672,33 @@ fn cli_fixture_export_and_hidden_filter_are_read_only() {
     assert_eq!(operation["entries"].as_u64(), Some(8));
     let exported: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&export_path).unwrap()).unwrap();
-    assert_eq!(exported.as_array().map(Vec::len), Some(8));
+    assert_eq!(exported["kind"], "wcleaner.inventory.shareable");
+    assert_eq!(exported["shareable"], true);
+    assert_eq!(exported["entries"].as_array().map(Vec::len), Some(8));
+    for entry in exported["entries"].as_array().unwrap() {
+        assert!(entry.get("install_location").is_none());
+        assert!(entry.get("uninstall_command").is_none());
+        assert!(entry.get("registry_key").is_none());
+        assert!(entry.get("owner_sid").is_none());
+    }
+    let full_export_path = temp.path().join("inventory-export-full.json");
+    let full_operation = cli_json(&[
+        "inventory",
+        "export",
+        "--include-hidden",
+        "--include-private-details",
+        "--format",
+        "json",
+        "--output",
+        &full_export_path.display().to_string(),
+        "--inventory-fixture",
+        &fixture.display().to_string(),
+    ]);
+    assert_eq!(full_operation["json_profile"].as_str(), Some("machine-use"));
+    assert!(full_operation["warning"].as_str().is_some());
+    let full_exported: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&full_export_path).unwrap()).unwrap();
+    assert_eq!(full_exported.as_array().map(Vec::len), Some(8));
     assert_eq!(
         std::fs::read(&fixture).unwrap(),
         before,
@@ -2038,9 +2064,16 @@ fn cli_forced_scan_unregistered_exact_name_discovers_unique_orphan_read_only() {
     );
     assert_eq!(
         report["automatic_cleanup"]["candidate_count"].as_u64(),
-        Some(1),
-        "{report}"
+        Some(2),
+        "the recursive-looking orphan directory must project to its exact eligible leaves: {report}"
     );
+    let orphan_targets = report["automatic_cleanup"]["targets"]
+        .as_array()
+        .expect("automatic cleanup targets");
+    assert_eq!(orphan_targets.len(), 2);
+    let orphan_target_text = serde_json::to_string(orphan_targets).unwrap();
+    assert!(orphan_target_text.contains("data.dat"), "{report}");
+    assert!(orphan_target_text.contains("orphan.exe"), "{report}");
     assert_eq!(
         report["automatic_cleanup"]["approval_fingerprint"]
             .as_str()
@@ -2463,7 +2496,14 @@ fn cli_forced_scan_exact_folder_and_executable_paths_are_contained_read_only() {
     );
     assert_eq!(
         exe_report["automatic_cleanup"]["candidate_count"].as_u64(),
-        Some(1),
+        Some(2),
+        "the inferred executable parent must project to exact eligible leaves: {exe_report}"
+    );
+    let exe_target_text =
+        serde_json::to_string(&exe_report["automatic_cleanup"]["targets"]).unwrap();
+    assert!(exe_target_text.contains("helper.dat"), "{exe_report}");
+    assert!(
+        exe_target_text.contains("wcleaner exe fixture.exe"),
         "{exe_report}"
     );
     let exe_text = forced_report_text(&exe_report);

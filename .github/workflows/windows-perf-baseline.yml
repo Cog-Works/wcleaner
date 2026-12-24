@@ -6,6 +6,10 @@ on:
     paths:
       - '.github/workflows/windows-perf-baseline.yml'
       - 'validation/performance/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'apps/**'
+      - 'crates/**'
   workflow_dispatch:
 
 permissions:
@@ -40,23 +44,35 @@ jobs:
           python-version: '3.12'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 resolved on the original green Windows run
         with:
-          workspaces: 'baseline -> target'
+          workspaces: |
+            . -> target
+            baseline -> target
           key: windows-perf-release
-      - name: Build native release binaries, without installer
-        working-directory: baseline
+      - name: Build candidate and immutable baseline release binaries, without installer
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD).Trim() -ne $env:WC_BASELINE) { throw "wrong baseline source" }
+          if ((git -C baseline rev-parse HEAD).Trim() -ne $env:WC_BASELINE) { throw "wrong baseline source" }
           cargo build --locked --release --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-catalog-benchmark
-      - name: Measure only generated fixtures
+          Push-Location baseline
+          try {
+            cargo build --locked --release --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-catalog-benchmark
+          } finally {
+            Pop-Location
+          }
+      - name: Measure candidate and baseline on generated fixtures
         shell: pwsh
         run: |
+          $candidateSha = (git rev-parse HEAD).Trim()
+          New-Item -ItemType Directory -Force -Path perf-results | Out-Null
+          python -B validation/performance/windows_baseline.py --bin-dir target/x86_64-pc-windows-msvc/release --catalog-cases catalog/benchmark-cases-ci.json --baseline-sha $candidateSha --output perf-results/windows-candidate.json
           python -B validation/performance/windows_baseline.py --bin-dir baseline/target/x86_64-pc-windows-msvc/release --catalog-cases baseline/catalog/benchmark-cases-ci.json --baseline-sha $env:WC_BASELINE --output perf-results/windows-baseline.json
-      - name: Attach raw samples and summary
+      - name: Attach raw samples and summaries
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4 resolved on the original green Windows run
         with:
-          name: wcleaner-windows-perf-baseline
-          path: perf-results/windows-baseline.json
+          name: wcleaner-windows-perf-comparison
+          path: |
+            perf-results/windows-candidate.json
+            perf-results/windows-baseline.json
           if-no-files-found: warn
           retention-days: 14

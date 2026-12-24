@@ -1442,6 +1442,22 @@ pub fn execute_plan(
     run_plan_items(store, plan, executor, should_cancel, now_epoch_seconds, &[])
 }
 
+fn is_irreversible_erasure_target(target: &CleanupTarget) -> bool {
+    matches!(
+        target,
+        CleanupTarget::SecureErasure { .. } | CleanupTarget::FreeSpaceWipe { .. }
+    )
+}
+
+fn result_reports_cancellation(result: &serde_json::Value) -> bool {
+    result.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true)
+        || result
+            .get("result")
+            .and_then(|nested| nested.get("cancelled"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
 fn is_app_removal_batch(plan: &OperationPlan) -> bool {
     plan.module == wcleaner_core::Module::WindowsApps
         && plan.targets.len() > 1
@@ -1551,14 +1567,7 @@ fn run_plan_items(
         )?;
         match executor.execute(target) {
             Ok(result) => {
-                let target_cancelled = result.get("cancelled").and_then(serde_json::Value::as_bool)
-                    == Some(true)
-                    || result
-                        .get("result")
-                        .and_then(|nested| nested.get("cancelled"))
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true);
-                if target_cancelled {
+                if result_reports_cancellation(&result) {
                     store.record_item_checkpoint(
                         &plan.id,
                         target,
@@ -1974,6 +1983,12 @@ pub fn resume_interrupted_operation(
     if state != "interrupted" && state != "pending_restart" {
         return Err(EngineError::InvalidResumeState(state));
     }
+    if plan.targets.iter().any(is_irreversible_erasure_target) {
+        return Err(EngineError::InvalidResumeState(
+            "irreversible erasure cannot be resumed automatically; start a new explicit operation with fresh confirmation"
+                .into(),
+        ));
+    }
     approval
         .validate(&plan, &plan.requested_by_sid, now_epoch_seconds)
         .map_err(EngineError::Approval)?;
@@ -2074,6 +2089,23 @@ pub fn resume_interrupted_operation(
         )?;
         match executor.execute(target) {
             Ok(result) => {
+                if result_reports_cancellation(&result) {
+                    store.record_item_checkpoint(
+                        operation_id,
+                        target,
+                        OperationItemState::Interrupted,
+                        &serde_json::json!({"cancellation": result, "resumed": true}),
+                        now_epoch_seconds + 2,
+                    )?;
+                    store.update_operation_state(
+                        operation_id,
+                        OperationState::Cancelled,
+                        &serde_json::json!({"reason": "target reported cancellation during resume"}),
+                        now_epoch_seconds + 3,
+                    )?;
+                    report.cancelled = true;
+                    return Ok(report);
+                }
                 store.record_item_checkpoint(
                     operation_id,
                     target,
@@ -3060,6 +3092,104 @@ mod tests {
             store.operation_state(&plan.id).unwrap().as_deref(),
             Some("completed")
         );
+    }
+
+    #[test]
+    fn resume_refuses_irreversible_erasure_without_dispatch() {
+        let mut store = Store::in_memory().unwrap();
+        let mut wipe_plan = plan("op-resume-wipe");
+        wipe_plan.targets = vec![CleanupTarget::FreeSpaceWipe {
+            drive: r"C:\".into(),
+            passes: 1,
+            max_fill_bytes: None,
+            min_free_bytes: 1024,
+            allow_removable: false,
+        }];
+        store
+            .record_operation(&wipe_plan, OperationState::Running, 2)
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &wipe_plan.id,
+                &wipe_plan.targets[0],
+                OperationItemState::InProgress,
+                &serde_json::json!({}),
+                3,
+            )
+            .unwrap();
+        reconcile_startup(&mut store, 4).unwrap();
+        let mut executor = RecordingExecutor {
+            executed: vec![],
+            fail_on: None,
+        };
+        let error = resume_interrupted_operation(
+            &mut store,
+            &wipe_plan.id,
+            &approval(&wipe_plan),
+            &mut executor,
+            &mut || false,
+            5,
+        )
+        .unwrap_err();
+        assert!(matches!(error, EngineError::InvalidResumeState(_)));
+        assert!(executor.executed.is_empty());
+        assert_eq!(
+            store.operation_state(&wipe_plan.id).unwrap().as_deref(),
+            Some("interrupted")
+        );
+    }
+
+    #[test]
+    fn resume_treats_nested_cancellation_as_interrupted_not_completed() {
+        struct CancelExecutor {
+            calls: usize,
+        }
+        impl ItemExecutor for CancelExecutor {
+            fn execute(&mut self, _target: &CleanupTarget) -> Result<serde_json::Value, String> {
+                self.calls += 1;
+                Ok(serde_json::json!({"result": {"cancelled": true}}))
+            }
+        }
+        let mut store = Store::in_memory().unwrap();
+        let plan = plan("op-resume-cancel");
+        store
+            .record_operation(&plan, OperationState::Running, 2)
+            .unwrap();
+        store
+            .record_item_checkpoint(
+                &plan.id,
+                &plan.targets[0],
+                OperationItemState::InProgress,
+                &serde_json::json!({}),
+                3,
+            )
+            .unwrap();
+        reconcile_startup(&mut store, 4).unwrap();
+        let mut executor = CancelExecutor { calls: 0 };
+        let report = resume_interrupted_operation(
+            &mut store,
+            &plan.id,
+            &approval(&plan),
+            &mut executor,
+            &mut || false,
+            5,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.completed_items, 0);
+        assert_eq!(executor.calls, 1);
+        assert_eq!(
+            store.operation_state(&plan.id).unwrap().as_deref(),
+            Some("cancelled")
+        );
+        let items = store.all_operation_items(&plan.id).unwrap();
+        let candidate_item = items
+            .iter()
+            .find(|item| {
+                item.item_key == wcleaner_storage::operation_item_key(&plan.targets[0]).unwrap()
+            })
+            .unwrap();
+        assert_eq!(candidate_item.state, "interrupted");
     }
 
     #[test]

@@ -639,13 +639,25 @@ fn revo_regular_uninstall_scan_and_reviewed_cleanup_execute_only_fixtures() {
         "both reviewed cleanup roots did not complete: {execution}"
     );
     assert!(
-        !app.exists(),
-        "reviewed install-root fixture survived cleanup"
+        !app.join("payload.dat").exists(),
+        "reviewed install-root file survived cleanup"
     );
     assert!(
-        !profile_leftover.exists(),
-        "reviewed exact profile leftover survived cleanup"
+        !profile_leftover.join("settings.dat").exists(),
+        "reviewed exact profile leftover file survived cleanup"
     );
+    // Recursive parent targets are intentionally not selected (R0): removal is
+    // limited to reviewed exact leaves, so an emptied parent may remain. If it
+    // does, it must not retain any unreviewed content.
+    for directory in [&app, &profile_leftover] {
+        if directory.exists() {
+            assert!(
+                std::fs::read_dir(directory).unwrap().next().is_none(),
+                "reviewed leftover directory retained unreviewed content: {}",
+                directory.display()
+            );
+        }
+    }
     assert_eq!(
         std::fs::read(unrelated_profile.join("negative-control.txt")).unwrap(),
         b"must survive"
