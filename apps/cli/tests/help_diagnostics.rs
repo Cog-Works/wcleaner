@@ -67,6 +67,7 @@ fn install_target() -> CleanupTarget {
     CleanupTarget::InstallEntry {
         stable_id: "wc76-support-fixture".into(),
         expected_identity_sha256: "fixture-identity".into(),
+        approved_unsigned_sha256: None,
     }
 }
 

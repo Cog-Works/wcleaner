@@ -47,8 +47,8 @@ pub(super) fn initial_state(state: InventoryViewState) -> InventoryViewState {
 }
 
 use super::{
-    DesktopExec, execute_vendor_uninstall_entry, match_catalog_entry, scaled_font,
-    spawn_desktop_operation,
+    DesktopExec, VendorUninstallOutcome, execute_vendor_uninstall_entry, match_catalog_entry,
+    scaled_font, spawn_desktop_report,
 };
 
 fn now_epoch_seconds() -> u64 {
@@ -343,6 +343,49 @@ pub(super) fn uninstall_shortcut(event: &zgx::input::InputEvent) -> bool {
     )
 }
 
+/// An unsigned uninstaller that the user has been told about. The next
+/// uninstall confirmation for this program shows the warning and approves
+/// only a file with this content.
+#[derive(Clone, PartialEq)]
+pub(super) struct UnsignedUninstall {
+    key: String,
+    sha256: String,
+}
+
+/// The unsigned uninstaller the user has been told about for this program.
+pub(super) fn unsigned_uninstall(exec: &DesktopExec, entry: &InstallEntry) -> Option<String> {
+    let key = vendor_key(entry);
+    exec.unsigned_uninstall.with_untracked(|notice| {
+        notice
+            .as_ref()
+            .filter(|notice| notice.key == key)
+            .map(|notice| notice.sha256.clone())
+    })
+}
+
+/// Split an uninstall outcome into its status text and, when nothing was
+/// started, the unsigned uninstaller to ask about.
+pub(super) fn vendor_uninstall_report(
+    entry: &InstallEntry,
+    language: &str,
+    outcome: VendorUninstallOutcome,
+) -> (String, Option<UnsignedUninstall>) {
+    match outcome {
+        VendorUninstallOutcome::Completed(message) => (message, None),
+        VendorUninstallOutcome::UnsignedNeedsApproval { sha256 } => (
+            wcleaner_core::resources::trf(
+                language,
+                "programs.unsigned-found",
+                &[&entry.display_name],
+            ),
+            Some(UnsignedUninstall {
+                key: vendor_key(entry),
+                sha256,
+            }),
+        ),
+    }
+}
+
 fn vendor_key(entry: &InstallEntry) -> String {
     format!(
         "vendor:{}",
@@ -406,13 +449,25 @@ fn execute_confirmed_vendor_uninstall(
         &[&entry.display_name],
     );
     let operation = entry.clone();
+    let operation_language = language.to_owned();
+    let approved_unsigned = unsigned_uninstall(exec, entry);
     let review_entry = entry.clone();
     let review_armed = armed.clone();
-    spawn_desktop_operation(
+    spawn_desktop_report(
         exec,
         in_progress,
-        move || execute_vendor_uninstall_entry(&operation),
-        move |exec| {
+        move || {
+            execute_vendor_uninstall_entry(&operation, approved_unsigned.as_deref())
+                .map(|outcome| vendor_uninstall_report(&operation, &operation_language, outcome))
+        },
+        move |exec, unsigned| {
+            let nothing_started = unsigned.is_some();
+            exec.unsigned_uninstall.set(unsigned);
+            if nothing_started {
+                // A confirmation armed before the warning must not approve it.
+                review_armed.set(None);
+                return;
+            }
             exec.running.set(false);
             if !exec.review.is_open() {
                 exec.open_review(review_entry, &review_armed);
@@ -626,7 +681,15 @@ pub(super) fn inventory_list_filtered(
         center = center.child(
             text(wcleaner_core::resources::trf(
                 language,
-                "programs.uninstall-armed",
+                if ctx
+                    .exec
+                    .as_ref()
+                    .is_some_and(|exec| unsigned_uninstall(exec, &active.entry).is_some())
+                {
+                    "programs.unsigned-armed"
+                } else {
+                    "programs.uninstall-armed"
+                },
                 &[&active.entry.display_name],
             ))
             .w_full()

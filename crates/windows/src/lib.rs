@@ -8350,6 +8350,19 @@ pub struct VendorUninstallInvocation {
     pub msi_product_code: Option<String>,
     pub quiet_command: bool,
     pub executable: VendorExecutableBinding,
+    /// Taken from the approved plan: the unsigned uninstaller the user chose
+    /// to run after a warning. Resolution never sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_unsigned_sha256: Option<String>,
+}
+
+impl VendorUninstallInvocation {
+    /// The SHA-256 to ask the user about when the uninstaller has no
+    /// signature. A changed, revoked or untrusted signature returns `None`,
+    /// because the user cannot approve those.
+    pub fn unsigned_sha256(&self) -> Option<&str> {
+        (self.executable.signature_status == "NotSigned").then_some(self.executable.sha256.as_str())
+    }
 }
 
 fn normalized_program_path_text(path: &std::path::Path) -> String {
@@ -8549,10 +8562,19 @@ pub fn bind_vendor_executable(program: &str) -> Result<VendorExecutableBinding, 
             "vendor executable changed during identity verification; launch refused".into(),
         );
     }
+    // Windows can also report "no signature" for a signature it cannot read.
+    // Only a program that carries no signature data counts as unsigned.
+    let signature_status = if signature.status == "NotSigned"
+        && pe_has_signature_data(&mut file).ok().flatten() != Some(false)
+    {
+        "Invalid".to_string()
+    } else {
+        signature.status
+    };
     Ok(VendorExecutableBinding {
         canonical_path: canonical_text,
         sha256: hash_after,
-        signature_status: signature.status,
+        signature_status,
         signer_thumbprint: signature.signer_thumbprint,
         volume_serial_number: identity_before.0,
         file_index_high: identity_before.1,
@@ -8561,9 +8583,64 @@ pub fn bind_vendor_executable(program: &str) -> Result<VendorExecutableBinding, 
     })
 }
 
+/// Whether a Windows program carries embedded signature data, valid or not.
+/// `None` means the file is not a readable PE image.
+fn pe_has_signature_data(
+    file: &mut (impl std::io::Read + std::io::Seek),
+) -> std::io::Result<Option<bool>> {
+    use std::io::SeekFrom;
+
+    let mut dos_header = [0_u8; 64];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut dos_header)?;
+    if &dos_header[..2] != b"MZ" {
+        return Ok(None);
+    }
+    let pe_offset = u32::from_le_bytes([
+        dos_header[60],
+        dos_header[61],
+        dos_header[62],
+        dos_header[63],
+    ]);
+    // PE signature (4), file header (20), then the optional header's magic.
+    let mut headers = [0_u8; 26];
+    file.seek(SeekFrom::Start(u64::from(pe_offset)))?;
+    file.read_exact(&mut headers)?;
+    if &headers[..4] != b"PE\0\0" {
+        return Ok(None);
+    }
+    let directories = match u16::from_le_bytes([headers[24], headers[25]]) {
+        0x010b => 96_u64,
+        0x020b => 112,
+        _ => return Ok(None),
+    };
+    let directories = u64::from(pe_offset) + 24 + directories;
+    let mut count = [0_u8; 4];
+    file.seek(SeekFrom::Start(directories - 4))?;
+    file.read_exact(&mut count)?;
+    // Directory 4 is the certificate table.
+    if u32::from_le_bytes(count) <= 4 {
+        return Ok(Some(false));
+    }
+    let mut certificate_table = [0_u8; 8];
+    file.seek(SeekFrom::Start(directories + 4 * 8))?;
+    file.read_exact(&mut certificate_table)?;
+    Ok(Some(certificate_table != [0; 8]))
+}
+
 /// Elevated launch policy: the exact bound executable must have a valid
-/// Authenticode signature and a signer certificate thumbprint.
-pub fn validate_vendor_executable_trust(binding: &VendorExecutableBinding) -> Result<(), String> {
+/// Authenticode signature and a signer certificate thumbprint. The one
+/// exception is a file with no signature at all whose content the user
+/// approved after a warning.
+pub fn validate_vendor_executable_trust(
+    binding: &VendorExecutableBinding,
+    approved_unsigned_sha256: Option<&str>,
+) -> Result<(), String> {
+    if binding.signature_status == "NotSigned"
+        && approved_unsigned_sha256 == Some(binding.sha256.as_str())
+    {
+        return Ok(());
+    }
     if !binding.signature_status.eq_ignore_ascii_case("Valid") {
         return Err(format!(
             "elevated vendor executable is not signed by a trusted publisher (Authenticode status {}); unsigned or untrusted vendor launch is refused",
@@ -8594,7 +8671,7 @@ pub fn revalidate_vendor_uninstall_invocation(
                 .into(),
         );
     }
-    validate_vendor_executable_trust(&current)
+    validate_vendor_executable_trust(&current, invocation.approved_unsigned_sha256.as_deref())
         .map_err(|error| format!("vendor executable failed pre-launch trust revalidation: {error}"))
 }
 
@@ -8676,7 +8753,7 @@ pub fn launch_vendor_maintenance_program(
     let binding = bind_vendor_executable(&executable).map_err(|error| {
         format!("maintenance program failed pre-launch trust validation: {error}")
     })?;
-    validate_vendor_executable_trust(&binding).map_err(|error| {
+    validate_vendor_executable_trust(&binding, None).map_err(|error| {
         format!("maintenance program failed pre-launch trust validation: {error}")
     })?;
     let child = std::process::Command::new(&executable)
@@ -8779,6 +8856,7 @@ fn resolve_vendor_uninstall_invocation_with_mode(
         msi_product_code: None,
         quiet_command,
         executable,
+        approved_unsigned_sha256: None,
     })
 }
 
@@ -8848,6 +8926,7 @@ pub fn resolve_forced_msi_uninstall_invocation(
         msi_product_code: Some(product_code),
         quiet_command: true,
         executable,
+        approved_unsigned_sha256: None,
     })
 }
 
@@ -14961,6 +15040,93 @@ name"
     }
 
     #[test]
+    fn unsigned_uninstaller_runs_only_with_approval_of_its_exact_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("unsigned-uninstall.exe");
+        // The test binary itself is a real program without a signature.
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let entry = vendor_fixture_entry(format!("\"{}\" /uninstall", program.display()));
+        let resolve = || {
+            resolve_vendor_uninstall_invocation(std::slice::from_ref(&entry), "fixture").unwrap()
+        };
+        let mut invocation = resolve();
+        assert_eq!(invocation.executable.signature_status, "NotSigned");
+        let sha256 = invocation.unsigned_sha256().unwrap().to_string();
+        assert!(revalidate_vendor_uninstall_invocation(&invocation).is_err());
+        invocation.approved_unsigned_sha256 = Some("0".repeat(64));
+        assert!(revalidate_vendor_uninstall_invocation(&invocation).is_err());
+        invocation.approved_unsigned_sha256 = Some(sha256.clone());
+        revalidate_vendor_uninstall_invocation(&invocation).unwrap();
+
+        // The same approval does not cover the file after it changes, even
+        // when the changed file is resolved again.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&program)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"changed").unwrap();
+        drop(file);
+        assert!(revalidate_vendor_uninstall_invocation(&invocation).is_err());
+        let mut changed = resolve();
+        changed.approved_unsigned_sha256 = Some(sha256);
+        assert!(revalidate_vendor_uninstall_invocation(&changed).is_err());
+    }
+
+    #[test]
+    fn approval_never_covers_a_bad_signature() {
+        for status in [
+            "HashMismatch",
+            "Distrusted",
+            "Revoked",
+            "NotTrusted",
+            "Invalid",
+        ] {
+            let sha256 = "a".repeat(64);
+            let binding = VendorExecutableBinding {
+                canonical_path: r"C:\Fixture\uninstall.exe".into(),
+                sha256: sha256.clone(),
+                signature_status: status.into(),
+                signer_thumbprint: None,
+                volume_serial_number: 1,
+                file_index_high: 0,
+                file_index_low: 1,
+                size_bytes: 1,
+            };
+            assert!(
+                validate_vendor_executable_trust(&binding, Some(&sha256)).is_err(),
+                "{status} must stay refused"
+            );
+        }
+    }
+
+    #[test]
+    fn signature_data_is_found_in_the_program_header() {
+        let image = |magic: u16, directories: usize, certificate_size: u32| {
+            let mut bytes = vec![0_u8; 512];
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[60] = 64;
+            bytes[64..68].copy_from_slice(b"PE\0\0");
+            bytes[88..90].copy_from_slice(&magic.to_le_bytes());
+            let start = 88 + directories;
+            bytes[start - 4] = 16;
+            bytes[start + 36..start + 40].copy_from_slice(&certificate_size.to_le_bytes());
+            std::io::Cursor::new(bytes)
+        };
+        for (magic, directories) in [(0x010b, 96), (0x020b, 112)] {
+            assert_eq!(
+                pe_has_signature_data(&mut image(magic, directories, 0)).unwrap(),
+                Some(false)
+            );
+            assert_eq!(
+                pe_has_signature_data(&mut image(magic, directories, 8)).unwrap(),
+                Some(true)
+            );
+        }
+        let mut other = std::io::Cursor::new(vec![0_u8; 128]);
+        assert_eq!(pe_has_signature_data(&mut other).unwrap(), None);
+    }
+
+    #[test]
     fn vendor_binding_binds_review_targets_and_rejects_untrusted_or_redirected_launches() {
         let temp = tempfile::tempdir().unwrap();
         let source = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
@@ -15010,6 +15176,11 @@ name"
         assert!(
             error.contains("trusted publisher"),
             "unexpected unsigned launch error: {error}"
+        );
+        assert_eq!(
+            unsigned_invocation.unsigned_sha256(),
+            None,
+            "a file that is not a readable program cannot be approved as unsigned"
         );
 
         let real = temp.path().join("real-target");

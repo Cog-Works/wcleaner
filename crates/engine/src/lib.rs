@@ -2384,6 +2384,7 @@ mod tests {
             targets: vec![CleanupTarget::InstallEntry {
                 stable_id: "stable-fixture".into(),
                 expected_identity_sha256: "identity".into(),
+                approved_unsigned_sha256: None,
             }],
             requested_by_sid: "S-1-5-user".into(),
             created_epoch_seconds: 1,
@@ -2476,6 +2477,7 @@ mod tests {
         plan.targets.push(CleanupTarget::InstallEntry {
             stable_id: "second-fixture".into(),
             expected_identity_sha256: "second-identity".into(),
+            approved_unsigned_sha256: None,
         });
         let mut executor = RecordingVendorExecutor {
             calls: 0,
@@ -2515,6 +2517,7 @@ mod tests {
         plan.targets.push(CleanupTarget::InstallEntry {
             stable_id: "second-fixture".into(),
             expected_identity_sha256: "second-identity".into(),
+            approved_unsigned_sha256: None,
         });
         let mut executor = RecordingVendorExecutor {
             calls: 0,
@@ -2558,6 +2561,7 @@ mod tests {
         plan.targets.push(CleanupTarget::InstallEntry {
             stable_id: "second-fixture".into(),
             expected_identity_sha256: "second-identity".into(),
+            approved_unsigned_sha256: None,
         });
         let mut executor = RecordingVendorExecutor {
             calls: 0,
@@ -2804,6 +2808,7 @@ mod tests {
         plan.targets.push(CleanupTarget::InstallEntry {
             stable_id: "second-fixture".into(),
             expected_identity_sha256: "second-identity".into(),
+            approved_unsigned_sha256: None,
         });
         let mut executor = RecordingVendorExecutor {
             calls: 0,
@@ -2866,10 +2871,12 @@ mod tests {
         plan.targets.push(CleanupTarget::InstallEntry {
             stable_id: "cancelled-fixture".into(),
             expected_identity_sha256: "cancelled-identity".into(),
+            approved_unsigned_sha256: None,
         });
         plan.targets.push(CleanupTarget::InstallEntry {
             stable_id: "unfinished-fixture".into(),
             expected_identity_sha256: "unfinished-identity".into(),
+            approved_unsigned_sha256: None,
         });
         store
             .record_operation(&plan, OperationState::Running, 1)
@@ -2937,6 +2944,7 @@ mod tests {
         plan.targets.push(CleanupTarget::InstallEntry {
             stable_id: "second-fixture".into(),
             expected_identity_sha256: "second-identity".into(),
+            approved_unsigned_sha256: None,
         });
         let mut executor = RecordingVendorExecutor {
             calls: 0,
@@ -3199,6 +3207,7 @@ mod tests {
         vendor_plan.targets = vec![CleanupTarget::InstallEntry {
             stable_id: "fixture-install".into(),
             expected_identity_sha256: "fixture-identity".into(),
+            approved_unsigned_sha256: None,
         }];
         store
             .record_operation(&vendor_plan, OperationState::Running, 2)
@@ -3535,6 +3544,7 @@ mod tests {
         let install = CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),
             expected_identity_sha256: "test-identity".into(),
+            approved_unsigned_sha256: None,
         };
         assert!(privileged_delete_operation_for_target("op", &install, false).is_err());
     }

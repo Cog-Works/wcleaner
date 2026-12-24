@@ -68,6 +68,8 @@ enum PickerState {
     UninstallArmed {
         stable_id: String,
         label: String,
+        /// Set after the warning that this uninstaller has no signature.
+        unsigned_sha256: Option<String>,
     },
     /// A forced removal was armed after the read-only remnant scan: the
     /// next invocation confirms and executes through the journaled engine.
@@ -250,9 +252,19 @@ fn picker_view(cx: &mut zgx::compose::Context, window: zgx_desktop::WindowHandle
                 PickerState::CloseArmed { label, .. } => {
                     wcleaner_core::resources::trf(&language, "picker.confirm-close", &[&label])
                 }
-                PickerState::UninstallArmed { label, .. } => {
-                    wcleaner_core::resources::trf(&language, "picker.confirm-uninstall", &[&label])
-                }
+                PickerState::UninstallArmed {
+                    label,
+                    unsigned_sha256,
+                    ..
+                } => wcleaner_core::resources::trf(
+                    &language,
+                    if unsigned_sha256.is_some() {
+                        "picker.confirm-unsigned-uninstall"
+                    } else {
+                        "picker.confirm-uninstall"
+                    },
+                    &[&label],
+                ),
                 PickerState::ForcedArmed {
                     label,
                     remnant_summary,
@@ -1232,18 +1244,28 @@ fn perform_action(
             state.set(PickerState::UninstallArmed {
                 stable_id: id,
                 label: title.clone(),
+                unsigned_sha256: None,
             });
         }
-        ("uninstall", PickerState::UninstallArmed { stable_id, label }) => {
+        (
+            "uninstall",
+            PickerState::UninstallArmed {
+                stable_id,
+                label,
+                unsigned_sha256,
+            },
+        ) => {
             log_action("uninstall_confirm", &stable_id);
             // Discovery and stale re-verification run off the UI thread;
             // pointer-down and state changes cancel before any execution.
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             *scan_cancel.borrow_mut() = Some(cancel.clone());
-            let outcome: SharedOutcome<String> = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let outcome: SharedOutcome<crate::VendorUninstallOutcome> =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
             let outcome_worker = outcome.clone();
             let cancel_worker = cancel.clone();
             let stable_id_worker = stable_id.clone();
+            let label_poll = label.clone();
             std::thread::spawn(move || {
                 let result = match wcleaner_windows::discover_desktop_installs() {
                     Err(error) => Err(format!("inventory discovery unavailable: {error}")),
@@ -1266,7 +1288,10 @@ fn perform_action(
                                                 .into(),
                                         )
                                     } else {
-                                        crate::execute_vendor_uninstall_entry(&entry)
+                                        crate::execute_vendor_uninstall_entry(
+                                            &entry,
+                                            unsigned_sha256.as_deref(),
+                                        )
                                     }
                                 }
                             }
@@ -1294,7 +1319,15 @@ fn perform_action(
                     let result = outcome_poll.lock().unwrap().clone();
                     if let Some(result) = result {
                         match result {
-                            Ok(message) => {
+                            Ok(crate::VendorUninstallOutcome::UnsignedNeedsApproval { sha256 }) => {
+                                log_action("uninstall_unsigned_armed", &stable_id);
+                                state_poll.set(PickerState::UninstallArmed {
+                                    stable_id: stable_id.clone(),
+                                    label: label_poll.clone(),
+                                    unsigned_sha256: Some(sha256),
+                                });
+                            }
+                            Ok(crate::VendorUninstallOutcome::Completed(message)) => {
                                 log_action("uninstall_completed", &message);
                                 state_poll.set(PickerState::ActionOutcome { text: message });
                             }

@@ -893,6 +893,7 @@ struct DesktopExec {
     inventory_view: Signal<wcleaner_core::inventory_view::InventoryViewState>,
     status: Signal<String>,
     running: Signal<bool>,
+    unsigned_uninstall: Signal<Option<programs::UnsignedUninstall>>,
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
 }
 
@@ -1508,9 +1509,36 @@ pub(crate) fn execute_journaled_forced_removal(
     ))
 }
 
-fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String> {
+#[derive(Clone)]
+enum VendorUninstallOutcome {
+    Completed(String),
+    /// Nothing was started: the uninstaller has no digital signature and the
+    /// user has not yet approved this exact file.
+    UnsignedNeedsApproval {
+        sha256: String,
+    },
+}
+
+fn execute_vendor_uninstall_entry(
+    entry: &InstallEntry,
+    approved_unsigned_sha256: Option<&str>,
+) -> Result<VendorUninstallOutcome, String> {
     if entry.uninstall_command.is_none() && entry.quiet_uninstall_command.is_none() {
         return Err("entry has no uninstall command; use forced removal analysis instead".into());
+    }
+    let unsigned_sha256 = wcleaner_windows::resolve_vendor_uninstall_invocation(
+        std::slice::from_ref(entry),
+        &entry.stable_id,
+    )
+    .map_err(|error| error.to_string())?
+    .unsigned_sha256()
+    .map(str::to_owned);
+    if let Some(sha256) = &unsigned_sha256
+        && approved_unsigned_sha256 != Some(sha256.as_str())
+    {
+        return Ok(VendorUninstallOutcome::UnsignedNeedsApproval {
+            sha256: sha256.clone(),
+        });
     }
     let user_sid = wcleaner_windows::current_user_sid()
         .ok_or_else(|| "current user SID unavailable".to_string())?;
@@ -1518,7 +1546,7 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
         .as_secs();
-    let target = wcleaner_core::install_entry_cleanup_target(entry);
+    let target = wcleaner_core::install_entry_target_allowing_unsigned(entry, unsigned_sha256);
     let plan = wcleaner_core::OperationPlan {
         id: format!(
             "desktop-vendor-uninstall-{}",
@@ -1576,10 +1604,10 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
             report.failed_items
         ));
     }
-    Ok(format!(
+    Ok(VendorUninstallOutcome::Completed(format!(
         "vendor uninstaller completed for {}",
         entry.display_name
-    ))
+    )))
 }
 
 fn completed_operation_detail(
@@ -2922,7 +2950,8 @@ fn execute_hunter_uninstall(
     pid: u32,
     creation_filetime: u64,
     expected_id: String,
-) -> Result<String, String> {
+    approved_unsigned_sha256: Option<&str>,
+) -> Result<VendorUninstallOutcome, String> {
     let entries =
         wcleaner_windows::discover_desktop_installs().map_err(|error| error.to_string())?;
     let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
@@ -2950,7 +2979,7 @@ fn execute_hunter_uninstall(
         ));
     }
     let entry = matches[0].clone();
-    execute_vendor_uninstall_entry(&entry)
+    execute_vendor_uninstall_entry(&entry, approved_unsigned_sha256)
 }
 
 thread_local! {
@@ -3455,6 +3484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     inventory_view: inventory_view_state.clone(),
                     status: inventory_status.clone(),
                     running: scan_running.clone(),
+                    unsigned_uninstall: cx.ui.signal(None),
                     cancel_state: cancel_state.clone(),
                 })
             });

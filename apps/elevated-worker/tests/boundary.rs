@@ -898,6 +898,7 @@ fn forced_msi_fixture_output(
         targets: vec![CleanupTarget::InstallEntry {
             stable_id: entry.stable_id.clone(),
             expected_identity_sha256: wcleaner_core::install_entry_identity_hash(entry),
+            approved_unsigned_sha256: None,
         }],
         requested_by_sid: user_sid.clone(),
         created_epoch_seconds: now,
@@ -947,6 +948,7 @@ fn worker_rejects_forced_msi_removal_for_missing_product_before_execution() {
         targets: vec![CleanupTarget::InstallEntry {
             stable_id: "definitely-missing-msi-product".into(),
             expected_identity_sha256: "missing-identity".into(),
+            approved_unsigned_sha256: None,
         }],
         requested_by_sid: ipc::current_user_sid(),
         created_epoch_seconds: ipc::now_epoch_seconds(),

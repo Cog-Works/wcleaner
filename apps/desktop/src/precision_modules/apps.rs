@@ -291,34 +291,73 @@ pub(crate) fn hunter_windows_list(
         };
         // A recycled PID must never redirect an approval to another process.
         let proof = match_id.zip(window.creation_filetime.filter(|stamp| *stamp != 0));
+        let unsigned = exec
+            .as_ref()
+            .zip(resolved.as_ref())
+            .and_then(|(exec, entry)| crate::programs::unsigned_uninstall(exec, entry));
+        let unsigned_warning = resolved
+            .as_ref()
+            .filter(|_| unsigned.is_some())
+            .map(|entry| {
+                wcleaner_core::resources::trf(
+                    language,
+                    "programs.unsigned-armed",
+                    &[&entry.display_name],
+                )
+            });
+        let operation_language = language.to_owned();
         let uninstall = guarded(
             &exec,
             &armed_uninstall,
-            format!("hunter:{}:{proof:?}", window_key(window)),
+            // The approved file is part of the key, so a confirmation armed
+            // before the unsigned warning cannot approve it.
+            format!("hunter:{}:{proof:?}:{unsigned:?}", window_key(window)),
             [
                 tr(language, "action.uninstall"),
-                tr(language, "action.confirm-uninstall"),
+                tr(
+                    language,
+                    if unsigned.is_some() {
+                        "action.confirm-unsigned-uninstall"
+                    } else {
+                        "action.confirm-uninstall"
+                    },
+                ),
             ],
             proof.is_some() && resolved.is_some(),
             move |exec| {
-                if !resolved
-                    .as_ref()
-                    .is_some_and(|entry| crate::programs::is_current(exec, entry))
-                {
+                let Some(entry) = resolved
+                    .clone()
+                    .filter(|entry| crate::programs::is_current(exec, entry))
+                else {
                     return;
-                }
+                };
                 let Some((stable_id, created)) = proof.clone() else {
                     return;
                 };
-                spawn_autoruns_operation(
+                let approved_unsigned = unsigned.clone();
+                let language = operation_language.clone();
+                spawn_desktop_report(
                     exec,
                     format!("Running hunter uninstall for pid {pid}..."),
-                    move || execute_hunter_uninstall(pid, created, stable_id),
+                    move || {
+                        execute_hunter_uninstall(
+                            pid,
+                            created,
+                            stable_id,
+                            approved_unsigned.as_deref(),
+                        )
+                        .map(|outcome| {
+                            crate::programs::vendor_uninstall_report(&entry, &language, outcome)
+                        })
+                    },
+                    |exec, unsigned| {
+                        exec.unsigned_uninstall.set(unsigned);
+                    },
                 )
             },
         );
 
-        let details = column()
+        let mut details = column()
             .w_full()
             .gap(space::PANEL)
             .child(line())
@@ -335,6 +374,9 @@ pub(crate) fn hunter_windows_list(
                     .tooltip(path),
             )
             .child(cluster().w_full().child(inspect).child(uninstall));
+        if let Some(warning) = unsigned_warning {
+            details = details.child(note(warning).text_color(rgb(c.danger)));
+        }
         picker = picker.child(details);
     } else {
         picker = picker.child(records(cards, search, language));

@@ -1652,6 +1652,7 @@ fn pending_restart_resume_fails_before_elevation_until_boot_time_changes() {
     let target = wcleaner_core::CleanupTarget::InstallEntry {
         stable_id: "restart-fixture-stable-id".into(),
         expected_identity_sha256: "a".repeat(64),
+        approved_unsigned_sha256: None,
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
