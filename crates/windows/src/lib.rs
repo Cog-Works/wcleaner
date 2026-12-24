@@ -8260,7 +8260,11 @@ pub fn launch_bundled_elevated_worker(
     secret_path: &std::path::Path,
     needs_admin: bool,
 ) -> Result<ElevatedWorkerLaunch, ElevatedLaunchError> {
-    if needs_admin && standby::asks_once() {
+    if needs_admin
+        && standby::asks_once()
+        && bundled_elevated_worker_path()
+            .is_ok_and(|helper| elevation::helper_is_protected(&helper))
+    {
         return launch_worker_from_standby(secret_path, true);
     }
     shell_launch_worker(
