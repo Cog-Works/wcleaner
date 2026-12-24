@@ -2745,19 +2745,68 @@ const IPC_HANDSHAKE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::fr
 const IPC_REQUEST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const IPC_RESPONSE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Shortens long lists and strings so a finished operation's outcome still
+/// fits in one frame. Object keys and scalar values, including `status`,
+/// backup ids and `cancelled`, are kept.
+fn shorten_ipc_value(value: &serde_json::Value, max_items: usize) -> serde_json::Value {
+    const MAX_STRING_CHARS: usize = 4096;
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .take(max_items)
+            .map(|item| shorten_ipc_value(item, max_items))
+            .collect(),
+        serde_json::Value::Object(object) => object
+            .iter()
+            .map(|(key, item)| (key.clone(), shorten_ipc_value(item, max_items)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        serde_json::Value::String(text) => text
+            .chars()
+            .take(MAX_STRING_CHARS)
+            .collect::<String>()
+            .into(),
+        other => other.clone(),
+    }
+}
+
+/// Encodes a response within the frame limit. The operation has already run by
+/// now, so an oversized report must keep its real status: answering "rejected"
+/// would record completed changes as if nothing had happened.
+fn bounded_ipc_response(value: &serde_json::Value, max_bytes: usize) -> anyhow::Result<String> {
+    let line = serde_json::to_string(value).context("failed to encode IPC response")?;
+    if line.len() <= max_bytes {
+        return Ok(line);
+    }
+    for max_items in [1000, 100, 10, 0] {
+        let mut shortened = shorten_ipc_value(value, max_items);
+        if let Some(object) = shortened.as_object_mut() {
+            object.insert("response_shortened".into(), true.into());
+        }
+        let line = serde_json::to_string(&shortened).context("failed to encode IPC response")?;
+        if line.len() <= max_bytes {
+            return Ok(line);
+        }
+    }
+    let mut minimal = serde_json::json!({
+        "status": value.get("status").cloned().unwrap_or(serde_json::Value::Null),
+        "detail": "the operation finished, but its report exceeded the IPC frame limit and was omitted",
+        "response_shortened": true,
+    });
+    for pointer in ["/cancelled", "/result/cancelled"] {
+        if value.pointer(pointer) == Some(&serde_json::Value::Bool(true)) {
+            minimal["cancelled"] = true.into();
+        }
+    }
+    Ok(minimal.to_string())
+}
+
 fn write_ipc_response(
     writer: &mut TcpStream,
     value: &serde_json::Value,
     deadline: std::time::Instant,
 ) -> anyhow::Result<()> {
-    let mut line = serde_json::to_string(value).context("failed to encode IPC response")?;
-    if line.len() > wcleaner_windows::IPC_MAX_FRAME_BYTES {
-        line = serde_json::json!({
-            "status": "rejected",
-            "detail": "IPC response exceeded the bounded frame limit"
-        })
-        .to_string();
-    }
+    let line = bounded_ipc_response(value, wcleaner_windows::IPC_MAX_FRAME_BYTES)?;
     wcleaner_windows::write_bounded_ipc_line(
         writer,
         &line,
@@ -3868,6 +3917,41 @@ mod tests {
             requesting_user_sid: wcleaner_windows::current_user_sid().unwrap(),
             session_secret: secret.into(),
         }
+    }
+
+    #[test]
+    fn oversized_ipc_response_keeps_the_finished_outcome() {
+        let small = serde_json::json!({"status": "completed", "result": {"items": [1, 2]}});
+        assert_eq!(
+            bounded_ipc_response(&small, 4096).unwrap(),
+            small.to_string()
+        );
+
+        let entries = (0..5000)
+            .map(|index| serde_json::json!({"path": format!("C:/fixture/{index}")}))
+            .collect::<Vec<_>>();
+        let large = serde_json::json!({
+            "status": "completed",
+            "result": {"file_backup": {"backup_id": "backup-1", "entries": entries}},
+        });
+        let line = bounded_ipc_response(&large, 4096).unwrap();
+        assert!(line.len() <= 4096);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["status"], "completed");
+        assert_eq!(value["response_shortened"], true);
+        assert_eq!(value["result"]["file_backup"]["backup_id"], "backup-1");
+
+        let wide = (0..500)
+            .map(|index| (format!("key-{index}"), serde_json::json!("x".repeat(50))))
+            .collect::<serde_json::Map<_, _>>();
+        let failed = serde_json::json!({
+            "status": "failed", "result": {"cancelled": true, "wide": wide},
+        });
+        let line = bounded_ipc_response(&failed, 1024).unwrap();
+        assert!(line.len() <= 1024);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["status"], "failed");
+        assert_eq!(value["cancelled"], true);
     }
 
     #[test]
