@@ -709,6 +709,7 @@ impl Panel<'_> {
         } else {
             self.tr("This user", "Mein Profil")
         };
+        let count = |name: &str, tree| format!("{name}  {}", s.review.items(tree).len());
         let group = || {
             row()
                 .p(space::TIGHT)
@@ -734,12 +735,12 @@ impl Panel<'_> {
                     .role(Role::TabList)
                     .accessible_label(self.tr("Leftover tree", "Rückstände"))
                     .child(
-                        self.segment(self.tr("Registry keys", "Registrierung"), registry, Command::Tree)
+                        self.segment(&count(self.tr("Registry keys", "Registrierung"), Tree::Registry), registry, Command::Tree)
                             .shortcut("F3")
                             .id("review-registry"),
                     )
                     .child(
-                        self.segment(self.tr("Files", "Dateien"), !registry, Command::Tree)
+                        self.segment(&count(self.tr("Files", "Dateien"), Tree::Files), !registry, Command::Tree)
                             .shortcut("F3")
                             .id("review-files"),
                     )
@@ -800,13 +801,22 @@ impl Panel<'_> {
         }
         if items.is_empty() {
             if s.status.is_empty() {
+                let (other, tab) = match s.tree {
+                    Tree::Registry => (Tree::Files, self.tr("Files", "Dateien")),
+                    Tree::Files => (Tree::Registry, self.tr("Registry keys", "Registrierung")),
+                };
+                let others = s.review.items(other).len();
+                let elsewhere = match others {
+                    0 => String::new(),
+                    n => format!(" · {n} {} {tab}", self.tr("found under", "gefunden unter")),
+                };
                 list = list.child(caption(
                     format!(
-                        "{} · {}",
-                        self.tr("No items in this tree", "Keine Einträge in dieser Ansicht"),
+                        "{} · {}{elsewhere}",
+                        self.tr("Nothing found here", "Hier nichts gefunden"),
                         self.intensity()
                     ),
-                    12.,
+                    14.,
                     c.secondary,
                 ));
             }

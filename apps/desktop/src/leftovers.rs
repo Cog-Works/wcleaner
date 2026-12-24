@@ -164,11 +164,52 @@ impl ReviewUi {
     }
 }
 
+/// Other people's profiles and Windows' own accounts produce one line for each
+/// folder. One line for each account says the same.
+fn shorten(notices: Vec<String>) -> Vec<String> {
+    let mut short = Vec::new();
+    for notice in notices {
+        let lower = notice.to_lowercase();
+        let line = if lower.contains("outside local non-shared users profile roots") {
+            "Windows' own service accounts were not searched.".into()
+        } else if let Some(rest) = notice.get(3..)
+            && lower
+                .get(1..)
+                .is_some_and(|text| text.starts_with(r":\users\"))
+            && let Some(account) = rest.split('\\').nth(1)
+            && lower.contains("(os error 5)")
+        {
+            format!(
+                "The profile {account} was not searched. Windows doesn't let this user read it."
+            )
+        } else if lower.contains("(os error 2)") || lower.contains("(os error 3)") {
+            // A standard folder that this account doesn't have.
+            continue;
+        } else {
+            notice
+        };
+        if !short.contains(&line) {
+            short.push(line);
+        }
+    }
+    short
+}
+
 fn scan(
     entry: InstallEntry,
     options: ReviewOptions,
+    first: bool,
     token: Arc<AtomicBool>,
 ) -> (Review, Vec<String>) {
+    // The entry can be older than the uninstall that just finished.
+    if let Ok(installed) = wcleaner_windows::discover_desktop_installs_with_evidence()
+        && !installed
+            .entries
+            .iter()
+            .any(|now| now.stable_id == entry.stable_id)
+    {
+        return scan_uninstalled(entry, options, first, installed, token);
+    }
     let (locations, mut notices) = if options.scope == AccountScope::AllUsers {
         let report = wcleaner_windows::all_user_profile_search_locations();
         (report.locations, report.skipped)
@@ -182,7 +223,7 @@ fn scan(
     let mut review = Review::new(options);
     review.scan(
         roots.roots,
-        wcleaner_windows::registry_scan_roots_for_install(&entry),
+        present(wcleaner_windows::registry_scan_roots_for_install(&entry)),
         &wcleaner_windows::WindowsRegistryProvider,
         token.clone(),
     );
@@ -197,6 +238,70 @@ fn scan(
                 && entry.account_scope != wcleaner_core::AccountScope::Machine
             {
                 return Err("File removal requires machine registration".into());
+            }
+            wcleaner_backup::reviewed::preview(target, &registry)
+        },
+    );
+    (review, shorten(notices))
+}
+
+/// A key that doesn't exist has nothing to review. It is no scan problem.
+fn present(
+    mut roots: Vec<wcleaner_scanner::RegistryScanRoot>,
+) -> Vec<wcleaner_scanner::RegistryScanRoot> {
+    roots.retain(|root| {
+        wcleaner_windows::registry_key_exists(&root.view, &root.key_path) != Ok(false)
+    });
+    roots
+}
+
+/// The uninstaller removed the program's registration. What is left is found by
+/// the program's exact name, so the first scan uses Moderate. Safe only accepts
+/// the registered folder and product ID.
+fn scan_uninstalled(
+    entry: InstallEntry,
+    mut options: ReviewOptions,
+    first: bool,
+    installed: wcleaner_windows::DesktopInstallDiscovery,
+    token: Arc<AtomicBool>,
+) -> (Review, Vec<String>) {
+    if first {
+        options.intensity = ScanIntensity::Moderate;
+    }
+    let places = wcleaner_windows::uninstalled_search_locations(&options.scope);
+    let mut found = wcleaner_windows::leftovers_after_uninstall(
+        &entry,
+        &installed.entries,
+        &places.locations,
+        &wcleaner_windows::WindowsRegistryProvider,
+    );
+    let roots = found.roots();
+    let mut notices = shorten(places.skipped);
+    notices.append(&mut found.notices);
+    let complete = installed.is_complete();
+    if !complete {
+        notices.push(
+            "Some installed programs could not be read, so nothing can be selected. Another program could own these items."
+                .into(),
+        );
+    }
+    let mut review = Review::new(options);
+    review.scan(
+        found.files,
+        present(found.registry),
+        &wcleaner_windows::WindowsRegistryProvider,
+        token.clone(),
+    );
+    review.set_uninstalled_roots(roots);
+    let registry = wcleaner_windows::WindowsRegistryBackupIo::default();
+    review.capture_identities(
+        &wcleaner_core::install_entry_identity_hash(&entry),
+        |target| {
+            if token.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            if !complete {
+                return Err("The owner could not be checked".into());
             }
             wcleaner_backup::reviewed::preview(target, &registry)
         },
@@ -239,10 +344,14 @@ impl DesktopExec {
             summary_start: 0,
             status: String::new(),
         });
-        self.rescan();
+        self.start_scan(true);
     }
 
     fn rescan(&self) {
+        self.start_scan(false);
+    }
+
+    fn start_scan(&self, first: bool) {
         let mut state = self.review.screen.borrow_mut();
         let Some(screen) = state.as_mut() else { return };
         screen.token.store(true, Ordering::Release);
@@ -262,7 +371,7 @@ impl DesktopExec {
         let token = screen.token.clone();
         let worker = token.clone();
         let ui = self.review.clone();
-        match self.pool.spawn(move || scan(entry, options, worker)) {
+        match self.pool.spawn(move || scan(entry, options, first, worker)) {
             Ok(job) => self.tasks.spawn(async move {
                 let result = job.await;
                 let mut state = ui.screen.borrow_mut();
@@ -273,6 +382,13 @@ impl DesktopExec {
                 screen.scanning = false;
                 match result {
                     Ok((review, notices)) => {
+                        // Open on the list that has something in it.
+                        if first
+                            && review.items(Tree::Registry).is_empty()
+                            && !review.items(Tree::Files).is_empty()
+                        {
+                            screen.tree = Tree::Files;
+                        }
                         screen.review = review;
                         screen.notices = notices;
                         screen.status.clear();

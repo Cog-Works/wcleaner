@@ -29,6 +29,7 @@ use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 mod background_powershell;
 mod elevation;
 mod icons;
+mod leftovers;
 mod recycle_bin;
 mod restore_point;
 mod store_app_inventory;
@@ -40,6 +41,10 @@ pub use elevation::{
 pub use icons::{
     PROGRAM_ICON_SIZE, apply_window_icons, has_program_icon_fallback, program_icon,
     program_icon_for_entry,
+};
+pub use leftovers::{
+    UninstalledLeftovers, delete_empty_registry_parents, leftovers_after_uninstall,
+    uninstalled_search_locations,
 };
 pub use recycle_bin::WindowsRecycleBinIo;
 pub use restore_point::*;
@@ -1080,7 +1085,13 @@ fn scan_uninstall_view(
         RegistryView::X64 => options.wow64_64(),
         RegistryView::X86 => options.wow64_32(),
     };
-    let uninstall = options.open(UNINSTALL_KEY)?;
+    let uninstall = match options.open(UNINSTALL_KEY) {
+        Ok(key) => key,
+        // Nothing is installed for this user or in this view. That is a
+        // complete answer, not a gap in the inventory.
+        Err(error) if registry_error_is_not_found(&error) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
     for child_name in uninstall.keys()? {
         let child = match uninstall.open(&child_name) {
             Ok(child) => child,
@@ -7197,6 +7208,30 @@ pub fn delete_reviewed_registry_leaf(
     };
     if approval_fingerprint(&serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?)
         != *sha256
+    {
+        return Ok(false);
+    }
+    drop(key);
+    delete_registry_key_transacted(root, &relative, registry_view_access(view), &transaction)?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Delete one key that has neither values nor subkeys. `false` means that it
+/// holds something and stays.
+fn delete_registry_key_if_empty(view: &RegistryView, key_path: &str) -> Result<bool, String> {
+    validate_registry_delete_path(key_path).map_err(|e| e.to_string())?;
+    let (root, relative) = registry_root_parts(key_path)?;
+    let transaction = windows_registry::Transaction::new().map_err(|e| e.to_string())?;
+    let mut options = root.options();
+    options.read().transaction(&transaction);
+    match view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    let key = options.open(&relative).map_err(|e| e.to_string())?;
+    if key.keys().map_err(|e| e.to_string())?.next().is_some()
+        || key.values().map_err(|e| e.to_string())?.next().is_some()
     {
         return Ok(false);
     }

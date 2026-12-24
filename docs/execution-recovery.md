@@ -47,6 +47,6 @@ Vendor batch restart resume now has a typed path: after boot-time validation, `r
 
 ## Reviewed leftovers
 
-Desktop approval binds each eligible file or registry leaf to its preview and owner. The worker requires one matching live installation, checks identity again after verified backup and skips ambiguous or changed items. Shared values and items without a verifiable identity stay out of the plan. Restoring a backup cannot reverse a vendor uninstall.
+Desktop approval binds each eligible file or registry leaf to its preview and owner. The worker requires one matching live installation, or for a program that is already uninstalled the rules in [ownership-policy.md](ownership-policy.md#leftovers-of-an-uninstalled-program). It checks identity again after verified backup and skips ambiguous or changed items. Shared values and items without a verifiable identity stay out of the plan. Restoring a backup cannot reverse a vendor uninstall.
 
 A sharing violation pauses the batch at the locked file. After restarting, inspect `recover plan --operation-id <id>` and use `recover resume --operation-id <id> --approve` for one retry. A second lock or backup failure stops the operation. Cancellation stops after the active item. After crash reconciliation, resume skips completed and skipped items and flags uncertain in-flight outcomes as skipped for manual inspection of the vault.

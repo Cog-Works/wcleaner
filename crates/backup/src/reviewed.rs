@@ -6,7 +6,9 @@ use super::{
 use crate::registry::{RegistryBackupContext, RegistryBackupIo, backup_registry_key};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
-use wcleaner_core::{CleanupTarget, ReviewedSource, approval_fingerprint};
+use wcleaner_core::{
+    CleanupTarget, ReviewedSource, approval_fingerprint, normalize_path, path_is_within_normalized,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Outcome {
@@ -166,6 +168,21 @@ fn remove_leaf(_file: fs::File, path: &Path) -> std::io::Result<()> {
     fs::remove_file(path)
 }
 
+/// An uninstalled program does not need its folders. Windows refuses to remove
+/// a folder that still holds something, and restoring a file creates the
+/// folders again. Failing here leaves an empty folder and nothing else.
+fn remove_empty_folders(file: &Path, root: &str) {
+    let root = normalize_path(root);
+    for folder in file.ancestors().skip(1) {
+        if !path_is_within_normalized(&normalize_path(&folder.to_string_lossy()), &root)
+            || !fs::symlink_metadata(folder).is_ok_and(|data| !is_reparse_point(&data))
+            || fs::remove_dir(folder).is_err()
+        {
+            break;
+        }
+    }
+}
+
 /// Reserve the deterministic vault ID before dispatch, even if the worker
 /// disconnects after deletion and never returns its receipt.
 pub fn backup_id(
@@ -223,7 +240,12 @@ impl Recovery<'_> {
         revalidate: impl FnOnce() -> Result<bool, String>,
         delete_registry: impl FnOnce(&ReviewedSource) -> Result<bool, String>,
     ) -> Result<Outcome, String> {
-        let CleanupTarget::ReviewedLeftover { source, .. } = target else {
+        let CleanupTarget::ReviewedLeftover {
+            source,
+            uninstalled_root,
+            ..
+        } = target
+        else {
             return Err("missing review".into());
         };
         let ReviewedSource::RegistryKey {
@@ -232,7 +254,13 @@ impl Recovery<'_> {
             sha256: hash,
         } = source
         else {
-            return self.file(target, source, revalidate);
+            let outcome = self.file(target, source, revalidate)?;
+            if let (Outcome::Applied { .. }, ReviewedSource::File { path, .. }, Some(root)) =
+                (&outcome, source, uninstalled_root)
+            {
+                remove_empty_folders(Path::new(path), root);
+            }
+            return Ok(outcome);
         };
         let plain = CleanupTarget::RegistryKey {
             path: path.clone(),

@@ -1,5 +1,6 @@
 pub mod inventory_view;
 pub mod junk;
+pub mod leftovers;
 pub mod resources;
 pub mod restore_point;
 pub mod settings;
@@ -77,7 +78,8 @@ pub fn install_entry_identity_hash(entry: &InstallEntry) -> String {
     )
 }
 
-/// Require an exclusive live registration, even for items selected in Advanced mode.
+/// Require an exclusive live registration, or for a program that is already
+/// uninstalled the rules in [`leftovers::uninstalled_owner_matches`], even for items selected in Advanced mode.
 /// Display-name matches in profile folders and shared Run keys are insufficient.
 pub fn reviewed_owner_matches(
     plan: &OperationPlan,
@@ -87,10 +89,14 @@ pub fn reviewed_owner_matches(
     let CleanupTarget::ReviewedLeftover {
         owner_sha256,
         source,
+        uninstalled_root,
     } = target
     else {
         return false;
     };
+    if uninstalled_root.is_some() {
+        return leftovers::uninstalled_owner_matches(target, entries);
+    }
     let mut owners = entries.iter().filter(|entry| {
         let (path, root) = match source {
             ReviewedSource::File { path, .. } => (path, entry.install_location.as_deref()),
@@ -328,6 +334,10 @@ pub enum CleanupTarget {
     ReviewedLeftover {
         owner_sha256: String,
         source: ReviewedSource,
+        /// Set when the program is no longer registered: the folder or key the
+        /// item was found under. See [`leftovers`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uninstalled_root: Option<String>,
     },
     RegistryKey {
         path: String,
