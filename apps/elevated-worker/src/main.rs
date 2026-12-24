@@ -2974,7 +2974,7 @@ fn sqlite_table_names(
     };
     let mut statement = connection.prepare(&sql).map_err(|error| {
         format!(
-            "{} schema read failed: {error}",
+            "{} schema read failed; no rows mutated: {error}",
             if schema.is_some() {
                 "favicons.sqlite"
             } else {
@@ -2986,7 +2986,7 @@ fn sqlite_table_names(
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|error| {
             format!(
-                "{} schema query failed: {error}",
+                "{} schema query failed; no rows mutated: {error}",
                 if schema.is_some() {
                     "favicons.sqlite"
                 } else {
@@ -2996,7 +2996,7 @@ fn sqlite_table_names(
         })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|error| {
         format!(
-            "{} schema row failed: {error}",
+            "{} schema row failed; no rows mutated: {error}",
             if schema.is_some() {
                 "favicons.sqlite"
             } else {
@@ -3018,7 +3018,7 @@ fn places_table_columns(
     };
     let mut statement = connection.prepare(&pragma).map_err(|error| {
         format!(
-            "{} schema read failed: {error}",
+            "{} schema read failed; no rows mutated: {error}",
             if schema.is_some() {
                 "favicons.sqlite"
             } else {
@@ -3030,7 +3030,7 @@ fn places_table_columns(
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(|error| {
             format!(
-                "{} schema query failed: {error}",
+                "{} schema query failed; no rows mutated: {error}",
                 if schema.is_some() {
                     "favicons.sqlite"
                 } else {
@@ -3042,7 +3042,7 @@ fn places_table_columns(
     for row in rows {
         columns.insert(row.map_err(|error| {
             format!(
-                "{} schema row failed: {error}",
+                "{} schema row failed; no rows mutated: {error}",
                 if schema.is_some() {
                     "favicons.sqlite"
                 } else {
