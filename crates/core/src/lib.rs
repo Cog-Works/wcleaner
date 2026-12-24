@@ -139,9 +139,19 @@ pub fn reviewed_owner_matches(
 }
 
 pub fn install_entry_cleanup_target(entry: &InstallEntry) -> CleanupTarget {
+    install_entry_target_allowing_unsigned(entry, None)
+}
+
+/// The install-entry target, with the user's consent to run the unsigned
+/// uninstaller that has this SHA-256.
+pub fn install_entry_target_allowing_unsigned(
+    entry: &InstallEntry,
+    unsigned_sha256: Option<String>,
+) -> CleanupTarget {
     CleanupTarget::InstallEntry {
         stable_id: entry.stable_id.clone(),
         expected_identity_sha256: install_entry_identity_hash(entry),
+        approved_unsigned_sha256: unsigned_sha256,
     }
 }
 
@@ -458,6 +468,11 @@ pub enum CleanupTarget {
     InstallEntry {
         stable_id: StableInstallId,
         expected_identity_sha256: String,
+        /// SHA-256 of an unsigned vendor uninstaller that the user was warned
+        /// about and chose to run. It allows only a file with no signature
+        /// and exactly this content; bad signatures stay refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_unsigned_sha256: Option<String>,
     },
     StoreAppPackage {
         package_full_name: String,
@@ -2055,6 +2070,30 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_consent_is_optional_in_stored_targets_and_part_of_the_approval() {
+        let stored = r#"{"InstallEntry":{"stable_id":"app","expected_identity_sha256":"id"}}"#;
+        let target: CleanupTarget = serde_json::from_str(stored).unwrap();
+        // Plans stored by earlier versions keep their fingerprints.
+        assert_eq!(serde_json::to_string(&target).unwrap(), stored);
+
+        let plan = |approved: Option<&str>| OperationPlan {
+            id: "op".into(),
+            module: Module::DesktopUninstall,
+            account_scope: AccountScope::Machine,
+            scan_intensity: None,
+            targets: vec![CleanupTarget::InstallEntry {
+                stable_id: "app".into(),
+                expected_identity_sha256: "id".into(),
+                approved_unsigned_sha256: approved.map(str::to_owned),
+            }],
+            requested_by_sid: "S-1-5-18".into(),
+            created_epoch_seconds: 1,
+        };
+        assert_ne!(plan(None).fingerprint(), plan(Some("a")).fingerprint());
+        assert_ne!(plan(Some("a")).fingerprint(), plan(Some("b")).fingerprint());
+    }
+
+    #[test]
     fn approval_expiration_scales_with_targets_but_stays_bounded() {
         assert_eq!(approval_expiration_epoch_seconds(1_000, 0), 1_300);
         assert_eq!(approval_expiration_epoch_seconds(1_000, 1), 1_305);
@@ -2940,6 +2979,7 @@ mod tests {
         install_plan.targets = vec![CleanupTarget::InstallEntry {
             stable_id: "fixture".into(),
             expected_identity_sha256: "test-identity".into(),
+            approved_unsigned_sha256: None,
         }];
         let valid = request_for(
             &install_plan,

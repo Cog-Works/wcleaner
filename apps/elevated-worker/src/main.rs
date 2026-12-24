@@ -296,11 +296,6 @@ fn spawn_vendor_child(
 ) -> Result<(std::process::Child, Option<JobProcessObservation>), String> {
     use std::os::windows::process::CommandExt as _;
 
-    // Unit tests launch the host PowerShell as a synthetic vendor executable;
-    // some CI images only expose a catalog-signed host binary that the embedded
-    // Authenticode check rejects. Production (non-test) worker builds always
-    // revalidate the exact approved executable and publisher signature.
-    #[cfg(not(test))]
     wcleaner_windows::revalidate_vendor_uninstall_invocation(invocation)?;
     let job = observe_process_tree.then(create_vendor_job).flatten();
     let mut command = std::process::Command::new(&invocation.program);
@@ -2504,6 +2499,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     CleanupTarget::InstallEntry {
                         stable_id: approved_stable_id,
                         expected_identity_sha256,
+                        ..
                     } if approved_stable_id == stable_id => {
                         Some((approved_stable_id.clone(), expected_identity_sha256.clone()))
                     }
@@ -2540,7 +2536,20 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             resolution.and_then(|invocations| {
                 let mut results = Vec::new();
                 let mut stopped_after_failure = false;
-                for invocation in invocations {
+                for mut invocation in invocations {
+                    // Consent to an unsigned uninstaller comes only from the
+                    // approved plan, never from fresh resolution.
+                    invocation.approved_unsigned_sha256 =
+                        request.plan.targets.iter().find_map(|target| match target {
+                            CleanupTarget::InstallEntry {
+                                stable_id,
+                                approved_unsigned_sha256,
+                                ..
+                            } if *stable_id == invocation.stable_id => {
+                                approved_unsigned_sha256.clone()
+                            }
+                            _ => None,
+                        });
                     if forced_msi {
                         validate_forced_msi_installation_context(&invocation)?;
                     }
@@ -3781,6 +3790,7 @@ mod tests {
             msi_product_code: None,
             quiet_command: false,
             executable,
+            approved_unsigned_sha256: None,
         }
     }
 

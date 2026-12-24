@@ -31,6 +31,7 @@ fn plan(operation_id: &str) -> OperationPlan {
         targets: vec![CleanupTarget::InstallEntry {
             stable_id: "synthetic-msi-entry".into(),
             expected_identity_sha256: "synthetic-msi-identity".into(),
+            approved_unsigned_sha256: None,
         }],
         requested_by_sid: "S-1-5-synthetic-user".into(),
         created_epoch_seconds: 1,
@@ -391,10 +392,12 @@ fn resumed_forced_msi_failure_is_not_journaled_as_completion() {
         CleanupTarget::InstallEntry {
             stable_id: "synthetic-msi-restart-entry".into(),
             expected_identity_sha256: "synthetic-restart-identity".into(),
+            approved_unsigned_sha256: None,
         },
         CleanupTarget::InstallEntry {
             stable_id: "synthetic-msi-entry".into(),
             expected_identity_sha256: "synthetic-msi-identity".into(),
+            approved_unsigned_sha256: None,
         },
     ];
     let approval = approval(&plan);

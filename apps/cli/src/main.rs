@@ -2783,6 +2783,11 @@ enum UninstallCommand {
             help = "Continue without verified new restore-point protection after reviewing the risk"
         )]
         allow_restore_point_unavailable: bool,
+        #[arg(
+            long,
+            help = "Run an uninstaller that has no digital signature, after deciding to trust it"
+        )]
+        allow_unsigned_uninstaller: bool,
         #[arg(long, value_enum, default_value_t = ScanLevel::Moderate)]
         intensity: ScanLevel,
         #[arg(long, default_value_t = 8)]
@@ -2820,6 +2825,11 @@ enum UninstallCommand {
             help = "Continue without verified new restore-point protection after reviewing the risk"
         )]
         allow_restore_point_unavailable: bool,
+        #[arg(
+            long,
+            help = "Run an uninstaller that has no digital signature, after deciding to trust it"
+        )]
+        allow_unsigned_uninstaller: bool,
     },
     ResumeVendorBatch {
         #[arg(long)]
@@ -2983,6 +2993,11 @@ enum HunterCommand {
             help = "Continue without verified new restore-point protection after reviewing the risk"
         )]
         allow_restore_point_unavailable: bool,
+        #[arg(
+            long,
+            help = "Run an uninstaller that has no digital signature, after deciding to trust it"
+        )]
+        allow_unsigned_uninstaller: bool,
         #[arg(long, default_value_os_t = default_history_database())]
         database: PathBuf,
     },
@@ -9563,6 +9578,37 @@ struct VendorBatchOptions {
     prefer_quiet: bool,
     interactive_fallback: bool,
     allow_restore_point_unavailable: bool,
+    allow_unsigned_uninstaller: bool,
+}
+
+/// Build the target for one vendor uninstall. An uninstaller without a digital
+/// signature needs explicit consent, which binds to the file's exact content.
+fn vendor_uninstall_target(
+    entry: &wcleaner_core::InstallEntry,
+    prefer_quiet: bool,
+    allow_unsigned_uninstaller: bool,
+) -> anyhow::Result<wcleaner_core::CleanupTarget> {
+    let entries = std::slice::from_ref(entry);
+    let invocation = if prefer_quiet {
+        wcleaner_windows::resolve_vendor_uninstall_invocation_preferring_quiet(
+            entries,
+            &entry.stable_id,
+        )
+    } else {
+        wcleaner_windows::resolve_vendor_uninstall_invocation(entries, &entry.stable_id)
+    }
+    .map_err(|error| target_invalid(error.to_string()))?;
+    let unsigned_sha256 = invocation.unsigned_sha256().map(str::to_owned);
+    if unsigned_sha256.is_some() && !allow_unsigned_uninstaller {
+        return Err(approval_required(format!(
+            "the uninstaller for {} has no digital signature, so Windows cannot confirm who made it: {}; nothing was started. If you trust it, add --allow-unsigned-uninstaller",
+            entry.display_name, invocation.program
+        )));
+    }
+    Ok(wcleaner_core::install_entry_target_allowing_unsigned(
+        entry,
+        unsigned_sha256,
+    ))
 }
 
 fn execute_vendor_uninstall_batch(
@@ -9577,6 +9623,7 @@ fn execute_vendor_uninstall_batch(
         prefer_quiet,
         interactive_fallback,
         allow_restore_point_unavailable,
+        allow_unsigned_uninstaller,
     } = options;
     if !approve {
         return Err(approval_required(
@@ -9588,6 +9635,13 @@ fn execute_vendor_uninstall_batch(
     let Some(first_entry) = selected_entries.first() else {
         return Err(target_invalid("at least one stable install ID is required"));
     };
+    if prefer_quiet && interactive_fallback {
+        // The fallback can start a different program. Ask about it now, not
+        // after the quiet batch has already run.
+        for entry in &selected_entries {
+            vendor_uninstall_target(entry, false, allow_unsigned_uninstaller)?;
+        }
+    }
     let user_sid = wcleaner_windows::current_user_sid()
         .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
     let now = std::time::SystemTime::now()
@@ -9612,8 +9666,15 @@ fn execute_vendor_uninstall_batch(
         scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
         targets: selected_entries
             .iter()
-            .map(wcleaner_core::install_entry_cleanup_target)
-            .collect(),
+            .map(|entry| {
+                if forced_msi {
+                    // Forced removal starts Windows Installer, not a vendor file.
+                    Ok(wcleaner_core::install_entry_cleanup_target(entry))
+                } else {
+                    vendor_uninstall_target(entry, prefer_quiet, allow_unsigned_uninstaller)
+                }
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
         requested_by_sid: user_sid.clone(),
         created_epoch_seconds: now,
     };
@@ -9677,6 +9738,7 @@ fn execute_vendor_uninstall_batch(
                     prefer_quiet: false,
                     interactive_fallback: false,
                     allow_restore_point_unavailable,
+                    allow_unsigned_uninstaller,
                 },
             )?;
             fallback_output = serde_json::json!({
@@ -11457,6 +11519,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     approve,
                     approve_automatic_cleanup,
                     allow_restore_point_unavailable,
+                    allow_unsigned_uninstaller,
                     intensity,
                     max_depth,
                     max_entries,
@@ -11490,8 +11553,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 )));
             }
             let entry = matches[0];
-            wcleaner_windows::resolve_vendor_uninstall_invocation(&entries, &entry.stable_id)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let vendor_target = vendor_uninstall_target(entry, false, allow_unsigned_uninstaller)?;
             let user_sid = wcleaner_windows::current_user_sid()
                 .ok_or_else(|| anyhow::anyhow!("current user SID unavailable"))?;
             let now = std::time::SystemTime::now()
@@ -11507,7 +11569,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                 module: wcleaner_core::Module::DesktopUninstall,
                 account_scope: entry.account_scope.clone(),
                 scan_intensity: Some(wcleaner_core::ScanIntensity::Safe),
-                targets: vec![wcleaner_core::install_entry_cleanup_target(entry)],
+                targets: vec![vendor_target],
                 requested_by_sid: user_sid.clone(),
                 created_epoch_seconds: now,
             };
@@ -11878,6 +11940,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     prefer_quiet,
                     interactive_fallback,
                     allow_restore_point_unavailable,
+                    allow_unsigned_uninstaller,
                 },
         } => {
             let entries = wcleaner_windows::discover_desktop_installs()?;
@@ -11891,6 +11954,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     prefer_quiet,
                     interactive_fallback,
                     allow_restore_point_unavailable,
+                    allow_unsigned_uninstaller,
                 },
             )?;
             print_operation_output(&output)?;
@@ -12508,6 +12572,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     approve,
                     forced_msi,
                     allow_restore_point_unavailable,
+                    allow_unsigned_uninstaller,
                     database,
                 },
         } => {
@@ -12534,6 +12599,7 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     prefer_quiet: false,
                     interactive_fallback: false,
                     allow_restore_point_unavailable,
+                    allow_unsigned_uninstaller,
                 },
             )?;
             println!(
@@ -17951,6 +18017,7 @@ mod tests {
         let target = wcleaner_core::CleanupTarget::InstallEntry {
             stable_id: "failed-app".into(),
             expected_identity_sha256: "hash".into(),
+            approved_unsigned_sha256: None,
         };
         let other = wcleaner_core::CleanupTarget::File {
             path: r"C:\Fixture\file.tmp".into(),
@@ -17958,6 +18025,7 @@ mod tests {
         let cancelled = wcleaner_core::CleanupTarget::InstallEntry {
             stable_id: "cancelled-app".into(),
             expected_identity_sha256: "hash".into(),
+            approved_unsigned_sha256: None,
         };
         let plan = wcleaner_core::OperationPlan {
             id: "op-fallback".into(),

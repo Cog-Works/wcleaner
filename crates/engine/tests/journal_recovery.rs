@@ -759,10 +759,12 @@ fn vendor_restart_plan() -> OperationPlan {
             CleanupTarget::InstallEntry {
                 stable_id: "first-fixture".into(),
                 expected_identity_sha256: "first-identity".into(),
+                approved_unsigned_sha256: None,
             },
             CleanupTarget::InstallEntry {
                 stable_id: "second-fixture".into(),
                 expected_identity_sha256: "second-identity".into(),
+                approved_unsigned_sha256: None,
             },
         ],
         requested_by_sid: "S-1-5-fixture-user".into(),

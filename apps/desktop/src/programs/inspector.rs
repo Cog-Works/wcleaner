@@ -12,9 +12,12 @@ fn uninstall_action(
     let armed_now =
         armed_uninstall.with_untracked(|armed| armed.as_deref() == Some(stable_id.as_str()));
     let armed_state = armed_uninstall.clone();
+    let unsigned = unsigned_uninstall(&exec, &entry).is_some();
     let label = tr(
         language,
-        if armed_now {
+        if armed_now && unsigned {
+            "action.confirm-unsigned-uninstall"
+        } else if armed_now {
             "action.confirm-uninstall"
         } else {
             "action.uninstall"
@@ -52,11 +55,16 @@ fn uninstall_action(
     if !armed_now {
         return approve;
     }
-    let message = phrase(
-        language,
-        "Start the vendor uninstaller for",
-        "Deinstallation starten für",
-    );
+    let message = if unsigned {
+        wcleaner_core::resources::trf(language, "programs.unsigned-armed", &[&title])
+    } else {
+        let question = phrase(
+            language,
+            "Start the vendor uninstaller for",
+            "Deinstallation starten für",
+        );
+        format!("{question} {title}?")
+    };
     column()
         .w_full()
         .gap(space::RELATED)
@@ -64,7 +72,7 @@ fn uninstall_action(
         .bg(rgb(c.danger_soft))
         .rounded(8.)
         .child(
-            text(format!("{message} {title}?"))
+            text(message)
                 .text_color(rgb(c.primary))
                 .text_size(scaled_font(12.))
                 .text_wrap(true),
