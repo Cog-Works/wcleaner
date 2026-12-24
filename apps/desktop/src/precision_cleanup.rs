@@ -19,7 +19,7 @@ use crate::{
     precision_modules::{self as ui, junk_selection, size},
     programs::bulk::{START_PAUSE, ignore_held_keys, steps},
 };
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc, time::Instant};
 use wcleaner_core::{CleanupTarget, is_protected_user_document_name, stable_hex_digest};
 use zgx::{compose::prelude::*, input::InputEvent, reactive::Signal, semantics::Role};
 
@@ -122,6 +122,9 @@ struct State {
     approved: Option<Instant>,
     pending: Option<Rc<Review>>,
     receipt: Option<Rc<Completion>>,
+    /// Files the last cleanup couldn't delete. They start unticked until the
+    /// person rescans, so the same failure isn't offered as the next step.
+    stuck: BTreeSet<String>,
 }
 
 struct Completion {
@@ -309,6 +312,32 @@ impl CleanupUi {
         }
     }
 
+    /// A rescan the person asked for: they may have closed the app that kept
+    /// a file open, so every file is offered again.
+    pub(crate) fn rescan(&self) {
+        self.state.borrow_mut().stuck.clear();
+        self.clear_receipt();
+    }
+
+    fn remember_stuck(&self, review: &Review, receipt: &Receipt) {
+        self.state.borrow_mut().stuck = review
+            .rows
+            .iter()
+            .zip(&receipt.outcomes)
+            .filter(|(_, outcome)| **outcome == Outcome::Failed)
+            .map(|(&index, _)| review.scan.rows[index].path.clone())
+            .collect();
+    }
+
+    fn initial_selection(&self, scan: &JunkInventory, query: &str) -> Vec<bool> {
+        let mut mask = junk_selection(scan, query);
+        let state = self.state.borrow();
+        for (checked, file) in mask.iter_mut().zip(&scan.rows) {
+            *checked &= !state.stuck.contains(&file.path);
+        }
+        mask
+    }
+
     fn take_pending(&self, job: &Rc<Review>) -> bool {
         let mut state = self.state.borrow_mut();
         if !state.pending.as_ref().is_some_and(|j| Rc::ptr_eq(j, job)) {
@@ -378,6 +407,7 @@ impl CleanupUi {
             move || execute_junk_cleanup(targets, seed),
             move |exec, receipt| {
                 let ui = &exec.cleanup;
+                ui.remember_stuck(&review, &receipt);
                 if !ui.take_pending(&review)
                     || !ui.on_junk_page()
                     || Scope::current(exec) != review.scope
@@ -414,10 +444,10 @@ pub(super) fn page(
             state.selection_scope = Some(scope.clone());
             state.review = None;
             state.approved = None;
+            drop(state);
             let mask = exec
                 .data
-                .with_untracked(|data| junk_selection(&data.junk_inventory, &scope.query));
-            drop(state);
+                .with_untracked(|data| ui.initial_selection(&data.junk_inventory, &scope.query));
             ui.selection.set(mask);
             state = ui.state.borrow_mut();
         }
@@ -1101,6 +1131,27 @@ mod tests {
             runtime.signal(String::new()),
             true,
         )
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_deleted_starts_unticked_until_a_rescan() {
+        let runtime = zgx::reactive::Runtime::new();
+        let mask = vec![true, true, false, false, false];
+        let ui = sample_ui(&runtime, mask.clone());
+        let scan = scan();
+        let review = Review::selected(scope(), scan.clone(), &mask).unwrap();
+        let receipt = Receipt {
+            outcomes: vec![Outcome::Failed, Outcome::Deleted(10)],
+            ..Receipt::default()
+        };
+        ui.remember_stuck(&review, &receipt);
+        let next = ui.initial_selection(&scan, "");
+        assert!(!next[0], "the file in use is not offered again");
+        assert!(next[1] && next[2], "other files are");
+        ui.clear_receipt();
+        assert!(!ui.initial_selection(&scan, "")[0]);
+        ui.rescan();
+        assert_eq!(ui.initial_selection(&scan, ""), junk_selection(&scan, ""));
     }
 
     #[test]

@@ -247,7 +247,7 @@ impl Programs {
         .min_w(0.)
         .flex_basis(0.)
         .grow()
-        .bg(rgb(c.elevated))
+        .bg(c.fill(c.elevated))
         .text_size(scaled_font(12.))
         .rounded(6.)
         .border(1.)

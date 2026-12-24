@@ -17463,6 +17463,7 @@ mod tests {
     fn store_app_reset_resolution_does_not_apply_removal_dependency_blocking() {
         let dependency = wcleaner_windows::StoreAppEntry {
             name: "Dependency".into(),
+            display_name: String::new(),
             package_full_name: "Dependency_1_x64__abc".into(),
             publisher: String::new(),
             version: String::new(),
@@ -17509,6 +17510,7 @@ mod tests {
     fn store_app_batch_resolution_rejects_duplicates() {
         let entry = wcleaner_windows::StoreAppEntry {
             name: "Fixture".into(),
+            display_name: String::new(),
             package_full_name: "Fixture_1.0_x64__abc".into(),
             publisher: String::new(),
             version: String::new(),

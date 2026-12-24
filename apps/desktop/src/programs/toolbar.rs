@@ -64,11 +64,11 @@ fn pill(label: impl Into<String>, active: bool, segmented: bool) -> View {
         .rounded(6.)
         .min_h(scaled_font(30.).max(30.))
         .selected_when(move || active)
-        .bg(rgb(bg))
+        .bg(c.fill(bg))
         .border(if segmented { 0. } else { 1. })
         .border_color(rgb(edge))
-        .hover(move |s| s.bg(rgb(if active { bg } else { c.hover })))
-        .active(move |s| s.bg(rgb(if active { bg } else { c.selected })))
+        .hover(move |s| s.bg(c.fill(if active { bg } else { c.hover })))
+        .active(move |s| s.bg(c.fill(if active { bg } else { c.selected })))
         .child(
             text(label)
                 .text_color(rgb(fg))
@@ -293,7 +293,7 @@ impl Programs {
             .gap(2.)
             .p(2.)
             .rounded(9.)
-            .bg(rgb(c.elevated));
+            .bg(c.fill(c.elevated));
         for (mode, glyph) in [
             (InventoryViewMode::Icons, "layout-grid"),
             (InventoryViewMode::Details, "list-checks"),
@@ -311,7 +311,7 @@ impl Programs {
                         .min_h(30.)
                         .size(34., 30.)
                         .selected_when(move || active)
-                        .bg(if active { rgb(c.selected) } else { rgba(0) }),
+                        .bg(if active { c.fill(c.selected) } else { rgba(0) }),
                     true,
                     move |s| s.view_mode = mode,
                 )

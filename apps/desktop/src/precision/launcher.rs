@@ -73,13 +73,15 @@ fn matches(text: &str, query: &str) -> bool {
 struct Choice {
     rows: Rc<RefCell<Vec<Action>>>,
     at: Signal<usize>,
+    name: &'static str,
 }
 
 impl Choice {
-    fn new(cx: &mut Context) -> Self {
+    fn new(cx: &mut Context, name: &'static str) -> Self {
         Self {
             rows: Rc::default(),
             at: cx.state(0),
+            name,
         }
     }
 
@@ -123,7 +125,7 @@ impl Choice {
         true
     }
 
-    fn row(&self, index: usize, action: &Action) -> View {
+    fn row(&self, index: usize, action: &Action, glide: &crate::motion::Glide) -> View {
         let c = colors();
         let choice = self.clone();
         let hover = self.clone();
@@ -149,13 +151,9 @@ impl Choice {
             .rounded(9.)
             .border(0.)
             .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-            .reactive_style(move || {
-                Styles::new().bg(if at.get() == index {
-                    rgb(c.hover)
-                } else {
-                    rgba(0)
-                })
-            })
+            .bg(rgba(0))
+            .hover(|s| s.bg(rgba(0)))
+            .active(|s| s.bg(rgba(0)))
             .on_event(move |cx| {
                 if matches!(cx.event, InputEvent::PointerMove { .. })
                     && hover.at.with_untracked(|at| *at != index)
@@ -186,7 +184,7 @@ impl Choice {
         for key in action.keys {
             line = line.child(key_cap(key, c.muted));
         }
-        line
+        glide.light(line, move || at.get() == index, c.fill(c.selected))
     }
 
     fn list(&self, language: &str) -> View {
@@ -197,6 +195,7 @@ impl Choice {
             .shrink_0()
             .p(space::RELATED)
             .role(Role::ListBox);
+        let glide = crate::motion::glide(self.name, 1);
         if rows.is_empty() {
             return list.child(
                 text(phrase(
@@ -211,13 +210,14 @@ impl Choice {
                 .text_wrap(true),
             );
         }
+        list = glide.host(list, c.fill(c.selected), 9.);
         let mut group = "";
         for (index, action) in rows.iter().enumerate() {
             if action.group != group {
                 group = action.group;
                 list = list.child(group_title(group).px(space::GROUP).pt(space::RELATED));
             }
-            list = list.child(self.row(index, action));
+            list = list.child(self.row(index, action, &glide));
         }
         list
     }
@@ -405,13 +405,16 @@ fn results(shell: &Shell, data: &DesktopData, query: &str) -> Vec<Action> {
 
 fn grid(choice: &Choice, columns: Vec<Vec<Action>>) -> View {
     let mut index = 0;
-    let mut grid = row()
+    let c = colors();
+    let glide = crate::motion::glide(choice.name, 0);
+    let grid = row()
         .w_full()
         .shrink_0()
         .items_start()
         .gap(space::RELATED)
         .p(space::GROUP)
         .when_container(Query::new().max_w(scaled_font(790.)), |s| s.flex_wrap());
+    let mut grid = glide.host(grid, c.fill(c.selected), 9.);
     for tools in &columns {
         let mut column = column()
             .grow()
@@ -423,7 +426,7 @@ fn grid(choice: &Choice, columns: Vec<Vec<Action>>) -> View {
             })
             .child(group_title(tools[0].group).px(space::GROUP));
         for action in tools {
-            column = column.child(choice.row(index, action));
+            column = column.child(choice.row(index, action, &glide));
             index += 1;
         }
         grid = grid.child(column);
@@ -432,49 +435,33 @@ fn grid(choice: &Choice, columns: Vec<Vec<Action>>) -> View {
     grid
 }
 
-/// Local facts only: whether the app is elevated and what it is doing now.
-fn status_line(shell: &Shell) -> View {
+/// Only what somebody has to know before they start: an interrupted update, or
+/// that everything runs as administrator. Usually there is nothing to say.
+fn notices(shell: &Shell) -> View {
     let c = colors();
-    let lang = shell.language.clone();
-    let elevated = shell.elevated == Some(true);
-    let mode = match shell.elevated {
-        Some(false) => phrase(&lang, "Offline, not elevated", "Offline, Benutzermodus"),
-        Some(true) => phrase(&lang, "Offline, elevated", "Offline, Administrator"),
-        None => "Offline",
-    }
-    .to_owned();
-    let mode = shell
-        .advisories
-        .iter()
-        .fold(mode, |line, advisory| format!("{line}. {advisory}"));
-    let status = shell.status.clone();
-    plate(8.)
-        .shadow_none()
+    let mut lines = column()
         .max_w_percent(100.)
         .items_center()
-        .gap(space::RELATED)
-        .px(space::GROUP)
-        .py(space::TIGHT)
-        .child(icon(
-            if elevated { "shield-alert" } else { "shield" },
-            if elevated { c.caution } else { c.secondary },
-            14.,
-        ))
-        .child(
-            text_signal(move || {
-                let status = status.get();
-                if status.is_empty() || crate::actions::routine_status(&status) {
-                    mode.clone()
-                } else {
-                    format!("{mode}. {status}")
-                }
-            })
-            .role(Role::Status)
-            .text_size(scaled_font(12.))
-            .text_color(rgb(c.secondary))
-            .text_wrap(true)
-            .min_w(0.),
+        .gap(space::TIGHT);
+    let elevated = (shell.elevated == Some(true)).then(|| {
+        phrase(
+            &shell.language,
+            "Running as administrator",
+            "Läuft als Administrator",
         )
+    });
+    for message in shell.advisories.iter().map(String::as_str).chain(elevated) {
+        lines = lines.child(
+            text(message.to_owned())
+                .role(Role::Status)
+                .text_align(TextAlign::Center)
+                .text_size(scaled_font(12.))
+                .text_color(rgb(c.caution))
+                .text_wrap(true)
+                .min_w(0.),
+        );
+    }
+    lines
 }
 
 pub(super) fn home(shell: &Shell) -> View {
@@ -482,7 +469,7 @@ pub(super) fn home(shell: &Shell) -> View {
     component(move |cx| {
         let lang = shell.language.clone();
         let query = shell.home_query.clone();
-        let choice = Choice::new(cx);
+        let choice = Choice::new(cx, "home");
         let keys = choice.clone();
         let list = choice.clone();
         let look = shell.appearance();
@@ -568,7 +555,7 @@ pub(super) fn home(shell: &Shell) -> View {
                         .text_wrap(true),
                     )
                     .child(card)
-                    .child(status_line(&shell)),
+                    .child(notices(&shell)),
             )
     })
 }
@@ -580,7 +567,7 @@ pub(crate) fn palette(language: &str, open: Signal<bool>, actions: Vec<Action>) 
     component(move |cx| {
         let c = colors();
         let query = cx.state(String::new());
-        let choice = Choice::new(cx);
+        let choice = Choice::new(cx, "actions");
         let keys = choice.clone();
         let list = choice.clone();
         let close = open.clone();
@@ -620,7 +607,7 @@ pub(crate) fn palette(language: &str, open: Signal<bool>, actions: Vec<Action>) 
             .try_service::<Viewport>()
             .map_or(620., |view| view.0.with_untracked(|size| size.1) * 0.7)
             .clamp(280., 620.);
-        modal(label, shown)
+        let menu = modal(label, shown)
             .id("actions-menu")
             .autofocus(false)
             .on_dismiss(move || {
@@ -656,7 +643,8 @@ pub(crate) fn palette(language: &str, open: Signal<bool>, actions: Vec<Action>) 
                     .scrollbar(true)
                     .scrollbar_style(super::rail())
                     .child(entries),
-            )
+            );
+        crate::motion::appear(menu, space::GROUP)
     })
 }
 

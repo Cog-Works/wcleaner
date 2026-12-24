@@ -43,8 +43,23 @@ download or dependency on a design editor.
   Destructive confirmation, errors, warnings and success keep their semantic
   colors. Lucide artwork and its license are embedded, including the notice
   in Help.
-- A real operation, recovery notice or failed refresh may insert a status
-  line. Counts come from the current inventory, not the prototype. Unavailable
+- Hover, selection, menus and tooltips are neutral gray. Only the accent and the
+  semantic states have a hue.
+- **Settings → Frosted glass** (`frosted_glass`, on by default) lets the blurred
+  backdrop show through the panel, the tabs, the action bar and Home. Inside
+  them, use `Colors::fill` instead of `rgb`, so that a fill tints the glass
+  instead of covering it. Menus and dialogs float over text and stay opaque.
+  High contrast and the system's transparency preference turn the glass off.
+- Motion lives in `motion.rs`. The highlight of tabs and lists slides
+  (`glide`), a page comes in from the side its tab is on, Home and the tools
+  dissolve into each other, buttons give a little when pressed, switches
+  travel and a new check mark pops. Input never waits for any of it. Reduce
+  motion, the system preference and high contrast make every change instant.
+- There is no status banner on Home or above a page. How the last operation
+  ended is one line in the action bar, with a dismiss button; it goes away with
+  the page, and isn't repeated after a page has already shown the result. Home
+  only mentions an interrupted update or that it runs as administrator.
+  Counts come from the current inventory, not the prototype. Unavailable
   evidence is never replaced with a simulated trust score or success claim.
   The Junk chart covers the observed scan, not the entire Windows volume.
 

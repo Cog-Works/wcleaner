@@ -136,6 +136,7 @@ fn wordmark() -> View {
 fn search_box(shell: &Shell, module: &DesktopModule) -> View {
     let c = colors();
     let focus = shell.search.clone();
+    let query = shell.query.clone();
     let lang = &shell.language;
     let name = active_label(lang, module);
     let prompt = if lang.starts_with("de") {
@@ -154,6 +155,18 @@ fn search_box(shell: &Shell, module: &DesktopModule) -> View {
                 .id("precision-search")
                 .shortcut("Ctrl+F")
                 .on_mount(move |handle| *focus.borrow_mut() = Some(handle))
+                .on_event(move |cx| {
+                    use zgx::input::{InputEvent, Key};
+                    if let InputEvent::KeyDown {
+                        key: Key::Escape, ..
+                    } = &cx.event
+                        && query.with_untracked(|query| !query.is_empty())
+                    {
+                        query.set(String::new());
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                    }
+                })
                 .placeholder(prompt)
                 .text_wrap(false)
                 .placeholder_color(rgb(c.muted))
@@ -176,8 +189,13 @@ fn search_box(shell: &Shell, module: &DesktopModule) -> View {
 
 /// A quiet button whose label may be hidden, but is always named.
 pub(super) fn ghost(label: &str) -> View {
+    ghost_on(label, rgba(0))
+}
+
+/// The same over a fill of its own.
+fn ghost_on(label: &str, rest: zgx::scene::Color) -> View {
     let c = colors();
-    button()
+    let face = button()
         .accessible_label(label)
         .h(36.)
         .min_w(36.)
@@ -187,13 +205,12 @@ pub(super) fn ghost(label: &str) -> View {
         .justify_center()
         .gap(space::RELATED)
         .shrink_0()
-        .bg(rgba(0))
+        .bg(rest)
         .rounded(8.)
         .border(0.)
-        .hover(move |s| s.bg(rgb(c.hover)))
-        .active(move |s| s.bg(rgb(c.selected)))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-        .disabled_style(|s| s.opacity(0.58))
+        .disabled_style(|s| s.opacity(0.58));
+    crate::motion::touch(face, rest, (c.fill(c.hover), 8.))
 }
 
 pub(crate) fn active_label(language: &str, module: &DesktopModule) -> String {
@@ -217,37 +234,69 @@ fn section_of(module: &DesktopModule) -> Option<usize> {
         .position(|section| section.2.iter().any(|item| &item.0 == module))
 }
 
+/// Frosted glass behind a panel's content: the blurred backdrop under a tint.
+/// It is a layer of its own because the panel casts a shadow, and a blur would
+/// reach as far as the shadow does.
+fn frost(radius: f32) -> View {
+    div()
+        .absolute()
+        .top(0.)
+        .left(0.)
+        .w_full()
+        .h_full()
+        .rounded(radius)
+        .pointer_events(false)
+        .accessible_hidden()
+}
+/// The blur of that glass, in points.
+const FROST: f32 = 28.;
+
+/// Where a tool is among the tabs, from left to right.
+pub(crate) fn place(module: &DesktopModule) -> Option<usize> {
+    if *module == DesktopModule::Settings {
+        return Some(usize::from(u8::MAX));
+    }
+    SECTIONS
+        .iter()
+        .flat_map(|section| section.2)
+        .position(|item| &item.0 == module)
+}
+
 /// The dark or light plate shared by the tabs, the panel and the action bar.
 pub(super) fn plate(radius: f32) -> View {
     let c = colors();
-    let plate = row()
-        .bg(rgb(c.panel))
-        .border(1.)
-        .border_color(rgb(c.border))
-        .rounded(radius);
+    let plate = row().border(1.).border_color(rgb(c.border)).rounded(radius);
     if c.contrast() {
-        return plate;
+        return plate.bg(rgb(c.panel));
     }
-    plate.shadow(BoxShadow {
+    let plate = plate.shadow(BoxShadow {
         color: rgba(if c.is_light() { 0x3a240f26 } else { 0x0000008c }),
         offset: Transform { x: 0., y: 12. },
         blur_radius: 18.,
         spread: 0.,
-    })
+    });
+    if super::pattern().glass {
+        plate
+            .relative()
+            .child(frost(radius).bg(c.plate(true)).backdrop_blur(FROST))
+    } else {
+        plate.bg(rgb(c.panel))
+    }
 }
 
 fn tabs(shell: &Shell, active: &DesktopModule) -> View {
     let c = colors();
     let lang = &shell.language;
     let current = section_of(active);
-    let tab = |id: &str, label: &str, glyph: &str, selected: bool| {
-        ghost(label)
+    let glide = crate::motion::glide("sections", 0);
+    let marker = glide.clone();
+    let tab = move |id: &str, label: &str, glyph: &str, selected: bool| {
+        let face = ghost_on(label, marker.rest(selected, c.fill(c.selected)))
             .id(format!("tab-{id}"))
             .h(scaled_font(24.).max(32.))
             .px(space::GROUP)
             .role(Role::Tab)
             .selected_when(move || selected)
-            .bg(if selected { rgb(c.selected) } else { rgba(0) })
             .child(
                 icon(glyph, if selected { c.primary } else { c.secondary }, 16.)
                     .hidden()
@@ -259,27 +308,28 @@ fn tabs(shell: &Shell, active: &DesktopModule) -> View {
                     .font_weight(500)
                     .text_color(rgb(if selected { c.primary } else { c.secondary }))
                     .when_container(tight(), |s| s.hidden()),
-            )
+            );
+        marker.follow(face, move || selected)
     };
     let home = shell.clone();
-    let mut bar = plate(11.)
+    let bar = plate(11.)
         .id("precision-tabs")
         .role(Role::TabList)
         .accessible_label(phrase(lang, "Sections", "Bereiche"))
         .shrink_0()
         .items_center()
         .gap(space::TIGHT)
-        .p(3.)
-        .child(
-            tab(
-                "home",
-                phrase(lang, "Home", "Start"),
-                "house",
-                *active == DesktopModule::Home,
-            )
-            .disabled(shell.synthetic)
-            .on_click(move || home.open(DesktopModule::Home)),
-        );
+        .p(3.);
+    let mut bar = glide.host(bar, c.fill(c.selected), 8.).child(
+        tab(
+            "home",
+            phrase(lang, "Home", "Start"),
+            "house",
+            *active == DesktopModule::Home,
+        )
+        .disabled(shell.synthetic)
+        .on_click(move || home.open(DesktopModule::Home)),
+    );
     for (index, (en, de, items)) in SECTIONS.iter().enumerate() {
         let first = items.iter().find(|item| shell.shows(item));
         // Settings can't be hidden, so its section always has somewhere to go.
@@ -408,12 +458,11 @@ fn panel_header(shell: &Shell) -> View {
                 .items_center()
                 .gap(space::GROUP)
                 .child(
-                    ghost(label)
+                    ghost_on(label, c.fill(c.elevated))
                         .id("panel-back")
                         .size(32., 32.)
                         .min_w(32.)
                         .p(0.)
-                        .bg(rgb(c.elevated))
                         .disabled(start.synthetic)
                         .child(icon("chevron-left", c.secondary, 17.))
                         .on_click(move || back.open(DesktopModule::Home))
@@ -487,9 +536,16 @@ fn siblings(
     view: &wcleaner_core::inventory_view::InventoryViewState,
 ) -> View {
     let c = colors();
-    let mut group = row().shrink_0().items_center().gap(space::TIGHT);
+    let group = row().shrink_0().items_center().gap(space::TIGHT);
     let Some(section) = section_of(active) else {
         return group;
+    };
+    let glide = crate::motion::glide("siblings", section as u64);
+    // Settings belongs to a section without being one of its tools.
+    let mut group = if *active == DesktopModule::Settings {
+        group
+    } else {
+        glide.host(group, c.fill(c.selected), 8.)
     };
     for item in SECTIONS[section].2 {
         if !shell.shows(item) {
@@ -502,21 +558,24 @@ fn siblings(
             label = format!("{label}  {count}");
         }
         let shell = shell.clone();
+        let rest = glide.rest(selected, c.fill(c.selected));
         group = group.child(
-            ghost(&tr(&shell.language, item.2))
-                .id(format!("nav-{}", item.1))
-                .selected_when(move || selected)
-                .bg(if selected { rgb(c.selected) } else { rgba(0) })
-                .h(32.)
-                .child(icon(item.4, ink, 15.))
-                .child(
-                    text(label)
-                        .text_size(scaled_font(13.))
-                        .font_weight(500)
-                        .text_color(rgb(ink))
-                        .when_container(compact(), |s| s.hidden()),
-                )
-                .on_click(move || shell.open(item.0.clone())),
+            glide.follow(
+                ghost_on(&tr(&shell.language, item.2), rest)
+                    .id(format!("nav-{}", item.1))
+                    .selected_when(move || selected)
+                    .h(32.)
+                    .child(icon(item.4, ink, 15.))
+                    .child(
+                        text(label)
+                            .text_size(scaled_font(13.))
+                            .font_weight(500)
+                            .text_color(rgb(ink))
+                            .when_container(compact(), |s| s.hidden()),
+                    )
+                    .on_click(move || shell.open(item.0.clone())),
+                move || selected,
+            ),
         );
     }
     group
@@ -572,12 +631,11 @@ pub(crate) fn action_bar(
     actions: Signal<bool>,
     language: &str,
     buttons: Vec<View>,
+    feedback: Option<Feedback>,
 ) -> View {
     let c = colors();
-    let mut bar = plate(14.)
-        .id("precision-actions")
+    let mut bar = row()
         .role(Role::Toolbar)
-        .max_w(scaled_font(780.).max(780.))
         .w_full()
         .min_h(scaled_font(40.).max(54.))
         .items_center()
@@ -616,7 +674,63 @@ pub(crate) fn action_bar(
     if let Some(last) = last {
         bar = bar.child(last);
     }
-    bar
+    let mut plate = plate(14.)
+        .id("precision-actions")
+        .flex_col()
+        .max_w(scaled_font(780.).max(780.))
+        .w_full();
+    if let Some(feedback) = feedback {
+        plate = plate.child(feedback.view(language));
+    }
+    plate.child(bar)
+}
+
+/// How the last action ended. It stays until the page changes or somebody
+/// dismisses it, because it may say what to do next.
+pub(crate) struct Feedback {
+    pub message: String,
+    pub dismiss: Rc<dyn Fn()>,
+}
+
+impl Feedback {
+    fn view(self, language: &str) -> View {
+        let c = colors();
+        let label = phrase(language, "Dismiss", "Ausblenden");
+        let dismiss = self.dismiss;
+        let line = row()
+            .id("precision-feedback")
+            .w_full()
+            .items_center()
+            .gap(space::GROUP)
+            .pl(space::PANEL)
+            .pr(space::RELATED)
+            .py(space::TIGHT)
+            .border_edges(bottom_edge())
+            .border_color(rgb(c.border))
+            .child(
+                text(self.message.clone())
+                    .role(Role::Status)
+                    .text_size(scaled_font(12.))
+                    .text_color(rgb(c.primary))
+                    .text_wrap(true)
+                    .line_clamp(4)
+                    .grow()
+                    .flex_basis(0.)
+                    .min_w(0.)
+                    .tooltip(self.message),
+            )
+            .child(
+                ghost(label)
+                    .id("feedback-dismiss")
+                    .size(28., 28.)
+                    .min_w(28.)
+                    .p(0.)
+                    .tooltip(label)
+                    .on_click(move || dismiss())
+                    .child(icon("x", c.secondary, 15.)),
+            );
+        crate::motion::appear(line, space::RELATED)
+    }
 }
 
 pub(super) fn module_count(
@@ -780,70 +894,17 @@ pub(crate) fn module_label(language: &str, id: &str) -> String {
     )
 }
 
-/// Keep notices and prose at reading width. Multi-pane workspaces distribute
-/// the entire client area among the list, inspector and action surfaces.
-pub(crate) fn work_area(
-    cx: &Context,
-    module: &DesktopModule,
-    page: View,
-    advisories: &[String],
-    status: Option<&str>,
-) -> View {
-    let limit = 1920_f32.max(scaled_font(1920.));
-    let reading_column = || {
-        column()
-            .w_full()
-            .min_w(0.)
-            .max_w(limit)
-            .align_self(zgx::scene::Align::Center)
-    };
-    let mut area = column().w_full().h_full().min_w(0.).min_h(0.);
-    if !advisories.is_empty() || status.is_some() {
-        let c = colors();
-        // Allow large type and multiple diagnostics to wrap without pushing
-        // the module's own scrolling and controls out of the window.
-        let mut notices = scroll(cx.state(0.))
-            .id("precision-feedback")
-            .w_full()
-            .min_w(0.)
-            .max_h_percent(35.)
-            .shrink_0()
-            .scrollbar(true)
-            .scrollbar_style(super::rail())
-            .bg(rgb(c.elevated));
-        for message in advisories.iter().map(String::as_str).chain(status) {
-            notices = notices.child(
-                column()
-                    .w_full()
-                    .shrink_0()
-                    .container()
-                    .border_edges(bottom_edge())
-                    .border_color(rgb(c.border))
-                    .child(
-                        reading_column()
-                            .px(space::GUTTER)
-                            .py(space::RELATED)
-                            .when_container(Query::new().max_w(scaled_font(824.)), |s| {
-                                s.px(space::PANEL)
-                            })
-                            .child(
-                                text(message.to_owned())
-                                    .role(zgx::semantics::Role::Status)
-                                    .text_color(rgb(c.primary))
-                                    .text_wrap(true)
-                                    .w_full()
-                                    .text_size(scaled_font(12.)),
-                            ),
-                    ),
-            );
-        }
-        area = area.child(notices);
-    }
+/// Keep prose at reading width. Multi-pane workspaces distribute the entire
+/// client area among the list, inspector and action surfaces.
+pub(crate) fn work_area(module: &DesktopModule, page: View) -> View {
+    let body = column().w_full().min_w(0.);
     let body = match module {
-        DesktopModule::Programs | DesktopModule::JunkFiles => column().w_full().min_w(0.),
-        _ => reading_column(),
+        DesktopModule::Programs | DesktopModule::JunkFiles => body,
+        _ => body
+            .max_w(1920_f32.max(scaled_font(1920.)))
+            .align_self(zgx::scene::Align::Center),
     };
-    area.child(
+    column().w_full().h_full().min_w(0.).min_h(0.).child(
         body.grow()
             .flex_basis(0.)
             .min_h(0.)
@@ -874,6 +935,7 @@ pub(crate) fn precision_shell(
         );
 
         let paint = shell.clone();
+        let glass = shell.clone();
         let panel = column()
             .id("precision-panel")
             .w_full()
@@ -885,10 +947,14 @@ pub(crate) fn precision_shell(
             .rounded(16.)
             .border(1.)
             .reactive_style(move || {
-                let (theme, _, accent) = paint.appearance();
+                let (theme, pattern, accent) = paint.appearance();
                 let c = palette(theme, accent);
                 Styles::new()
-                    .bg(rgb(c.panel))
+                    .bg(if pattern.glass && !c.contrast() {
+                        rgba(0)
+                    } else {
+                        rgb(c.panel)
+                    })
                     .border_color(rgb(c.border))
                     .shadow(BoxShadow {
                         color: rgba(match () {
@@ -901,10 +967,31 @@ pub(crate) fn precision_shell(
                         spread: 0.,
                     })
             })
+            .relative()
+            .child(frost(16.).reactive_style(move || {
+                let (theme, pattern, accent) = glass.appearance();
+                let c = palette(theme, accent);
+                if pattern.glass && !c.contrast() {
+                    Styles::new().bg(c.plate(true)).backdrop_blur(FROST)
+                } else {
+                    Styles::new().bg(rgba(0)).backdrop_blur(0.)
+                }
+            }))
             .child(panel_header(&shell))
             .child(content.w_full());
+        // Home and the tool behind it dissolve into each other. Only the one
+        // that was asked for takes input, from the first moment.
+        let at_home = cx.state(shell.route() == DesktopModule::Home);
+        let (watch, there) = (shell.clone(), at_home.clone());
+        cx.retain(cx.runtime().effect(move || {
+            let home = watch.route() == DesktopModule::Home;
+            if there.with_untracked(|there| *there != home) {
+                there.set(home);
+            }
+        }));
+        let reveal = crate::motion::Reveal::new(cx, at_home);
         let route = shell.clone();
-        let shown = shell.clone();
+        let covered = reveal.fraction.clone();
         let workspace = column()
             .id("precision-workspace")
             .w_full()
@@ -923,10 +1010,10 @@ pub(crate) fn precision_shell(
             .child(bar)
             // The tool behind Home keeps its scroll position and search box,
             // but nothing in it can be seen or reached.
-            .reactive_style(move || {
-                let home = shown.route() == DesktopModule::Home;
-                Styles::new().opacity(if home { 0. } else { 1. })
-            });
+            .reactive_style(
+                move || // One leaves before the other arrives, so their text never mixes.
+                Styles::new().opacity((1. - 2. * covered.get()).max(0.)),
+            );
         let workspace = crate::motion::gated_input(
             workspace,
             move || route.route() != DesktopModule::Home,
@@ -936,11 +1023,28 @@ pub(crate) fn precision_shell(
         let watch = shell.clone();
         let start = shell.clone();
         let home = switch(
-            move || (watch.route() == DesktopModule::Home).then(|| watch.appearance()),
+            move || reveal.present.get().then(|| watch.appearance()),
             move |shown, _| match shown {
                 Some((theme, pattern, accent)) => {
                     configure(theme, pattern, accent);
-                    launcher::home(&start)
+                    let (route, fraction) = (start.clone(), reveal.fraction.clone());
+                    crate::motion::gated_input(
+                        div()
+                            .absolute()
+                            .top(0.)
+                            .left(0.)
+                            .w_full()
+                            .h_full()
+                            .reactive_style(move || {
+                                let t = fraction.get();
+                                Styles::new()
+                                    .opacity((2. * t - 1.).max(0.))
+                                    .scale(0.985 + 0.015 * t)
+                            })
+                            .child(launcher::home(&start)),
+                        move || route.route() == DesktopModule::Home,
+                        false,
+                    )
                 }
                 None => div().hidden(),
             },
@@ -1125,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn feedback_fills_the_pane_and_only_reading_pages_are_width_limited() {
+    fn pages_fill_the_panel_and_feedback_stays_with_the_actions() {
         for (width, height, module) in [
             (3440., 1440., DesktopModule::JunkFiles),
             (3440., 1440., DesktopModule::Programs),
@@ -1136,60 +1240,60 @@ mod tests {
             let prose = module == DesktopModule::Settings;
             let mut ui = Ui::new(width, height);
             let shell = Shell::sample(&ui, module.clone(), false);
-            let visible = ui.signal(true);
-            let show = visible.clone();
-            let route = switch_keeping_focus(
-                move || show.get(),
-                move |show, cx| {
-                    work_area(
-                        cx,
-                        &module,
-                        div().id("test-module").w_full().h_full(),
-                        &[],
-                        show.then_some("Cleanup stopped. Check Operation History."),
-                    )
+            let open = shell.actions_open.clone();
+            let shown = ui.signal(true);
+            let dismiss = shown.clone();
+            let watch = shown.clone();
+            let bar = switch_keeping_focus(
+                move || watch.get(),
+                move |shown, _| {
+                    let dismiss = dismiss.clone();
+                    let feedback = shown.then(|| Feedback {
+                        message: "Cleanup stopped. Check Operation History.".into(),
+                        dismiss: Rc::new(move || {
+                            dismiss.set(false);
+                        }),
+                    });
+                    action_bar("1 selected".into(), open.clone(), "en", vec![], feedback)
                 },
             )
-            .grow()
-            .flex_basis(0.)
-            .min_h(0.)
-            .min_w(0.);
-            let tree = ui.mount(precision_shell(shell, div(), route, div(), div().hidden()));
-            let settle = || {
+            .w_full()
+            .flex_row()
+            .justify_center()
+            .shrink_0();
+            let page = work_area(&module, div().id("test-module").w_full().h_full())
+                .grow()
+                .flex_basis(0.);
+            let tree = ui.mount(precision_shell(shell, div(), page, bar, div().hidden()));
+            let settle = |ui: &Ui| {
                 for _ in 0..4 {
                     ui.prepare_frame();
                     ui.scene.borrow_mut().flush();
                 }
             };
-            let rect = |name: &str| ui.scene.borrow().bounds(tree.find(name).unwrap());
-            settle();
-            let panel = rect("precision-panel");
-            let header = rect("panel-header");
-            let strip = rect("precision-feedback");
-            let body = rect("test-module");
-            // Inside the panel's one point border.
-            assert!((strip.x - panel.x - 1.).abs() < 0.1);
-            assert!((strip.width - panel.width + 2.).abs() < 0.1);
+            let rect = |ui: &Ui, name: &str| ui.scene.borrow().bounds(tree.find(name).unwrap());
+            settle(&ui);
+            let panel = rect(&ui, "precision-panel");
+            let header = rect(&ui, "panel-header");
+            let body = rect(&ui, "test-module");
+            let bar = rect(&ui, "precision-actions");
+            let told = rect(&ui, "precision-feedback");
+            let summary = rect(&ui, "action-summary");
+            // Inside the panel's one point border, right under its header.
+            let inner = panel.width - 2.;
+            let expected = if prose { inner.min(1920.) } else { inner };
+            assert!((body.width - expected).abs() < 0.1);
+            assert!((body.x - panel.x - 1. - (inner - expected) / 2.).abs() < 0.1);
+            assert_eq!(body.y, header.y + header.height);
             assert!(panel.x > 0. && panel.x + panel.width < width);
-            assert_eq!(strip.y, header.y + header.height);
-            assert!(strip.height > 0. && body.height > 0.);
-            assert_eq!(body.y, strip.y + strip.height);
-            assert_eq!(
-                body.width,
-                if prose {
-                    strip.width.min(1920.)
-                } else {
-                    strip.width
-                }
-            );
-            assert_eq!(body.x, strip.x + (strip.width - body.width) / 2.);
+            assert!(told.y >= bar.y && told.y + told.height <= summary.y);
+            assert!(bar.y + bar.height <= height);
 
-            visible.set(false);
-            settle();
+            shown.set(false);
+            settle(&ui);
             assert!(tree.find("precision-feedback").is_none());
-            let clear = rect("test-module");
-            assert_eq!((clear.x, clear.width), (body.x, body.width));
-            assert_eq!(clear.y, strip.y);
+            assert!(rect(&ui, "precision-actions").height < bar.height);
+            assert!(tree.find("action-summary").is_some());
         }
     }
 

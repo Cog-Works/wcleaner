@@ -153,6 +153,7 @@ mod tests {
         Pattern {
             mode,
             intensity: 72,
+            glass: false,
         }
     }
 

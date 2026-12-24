@@ -691,6 +691,19 @@ fn start(exec: &Rc<DesktopExec>, query: &Signal<String>, language: &str) {
     });
 }
 
+/// Why nothing ran, in words. The engine's own message is for the log.
+fn plain_note(message: &str, language: &str) -> String {
+    if message.starts_with("restore point ") {
+        return phrase(
+            language,
+            "Windows couldn't make a restore point, so nothing was uninstalled. Turn on System Protection for this drive in Windows, then try again.",
+            "Windows konnte keinen Wiederherstellungspunkt erstellen, daher wurde nichts deinstalliert. Aktivieren Sie in Windows den Computerschutz für dieses Laufwerk und versuchen Sie es erneut.",
+        )
+        .to_owned();
+    }
+    message.to_owned()
+}
+
 fn finished_summary(run: &Run, language: &str) -> String {
     let removed = run.count(|o| matches!(o, Outcome::Removed | Outcome::Restart));
     let all = run.lines.len();
@@ -842,7 +855,7 @@ pub(crate) fn steps(items: &[(&str, String)], at: usize) -> View {
             .rounded(11.)
             .border(1.)
             .border_color(rgb(edge))
-            .bg(rgb(fill))
+            .bg(c.fill(fill))
             .items_center()
             .justify_center()
             .accessible_hidden()
@@ -952,7 +965,9 @@ impl Programs {
             }
             Stage::Run(run) => {
                 let all = run.lines.len();
-                let ended = run.count(Outcome::finished);
+                // A program that never started isn't finished.
+                let ended = run.count(|o| o.finished() && *o != Outcome::NotStarted);
+                let removed = run.count(|o| matches!(o, Outcome::Removed | Outcome::Restart));
                 let mut list = column().w_full().shrink_0();
                 for (index, line) in run.lines.iter().enumerate() {
                     list = list.child(self.run_line(exec, index, line, run.done));
@@ -995,9 +1010,16 @@ impl Programs {
                     )
                     .child(bar)
                     .child(rule())
-                    .child(self.bulk_steps(if run.done { 3 } else { 2 }, &apps(all, lang)));
+                    .child(self.bulk_steps(
+                        if run.done && removed > 0 { 3 } else { 2 },
+                        &apps(all, lang),
+                    ));
                 if let Some(message) = &run.note {
-                    side = side.child(note(message.clone(), c.caution).role(Role::Status));
+                    side = side.child(
+                        note(plain_note(message, lang), c.caution)
+                            .role(Role::Status)
+                            .tooltip(message.clone()),
+                    );
                 }
                 if run.count(|o| *o == Outcome::Restart) > 0 {
                     side = side.child(note(
@@ -1235,7 +1257,7 @@ impl Programs {
         let number = row()
             .size(24., 24.)
             .rounded(12.)
-            .bg(rgb(c.elevated))
+            .bg(c.fill(c.elevated))
             .items_center()
             .justify_center()
             .child(
@@ -1319,7 +1341,7 @@ impl Programs {
         };
         let mut view = self.bulk_line(&line.entry, lead, note(message, ink));
         if line.outcome == Outcome::Running {
-            view = view.bg(rgb(c.hover));
+            view = view.bg(c.fill(c.hover));
         }
         if done && line.outcome == Outcome::Removed {
             let label = if line.reviewed {
@@ -1355,7 +1377,7 @@ pub(super) fn remove_button(label: String) -> View {
         .items_center()
         .justify_center()
         .accessible_label(label)
-        .hover(move |s| s.bg(rgb(c.hover)))
+        .hover(move |s| s.bg(c.fill(c.hover)))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .child(icon("x", c.secondary, 15.))
 }
@@ -1923,6 +1945,11 @@ mod tests {
         job.finish(Err("restore point unavailable".into()));
         assert_eq!(outcomes(&job), [Outcome::NotStarted, Outcome::NotStarted]);
         assert_eq!(job.note.as_deref(), Some("restore point unavailable"));
+        assert!(
+            plain_note("restore point preflight failed; x", "en")
+                .contains("nothing was uninstalled")
+        );
+        assert_eq!(plain_note("Another error", "en"), "Another error");
         let mut broken = run(&["a", "b"]);
         broken.lines[0].outcome = Outcome::Running;
         broken.finish(Err("worker disconnected".into()));

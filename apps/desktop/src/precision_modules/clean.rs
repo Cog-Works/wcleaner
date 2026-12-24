@@ -78,6 +78,41 @@ pub(crate) fn junk_selection(inventory: &JunkInventory, search: &str) -> Vec<boo
     selected
 }
 
+/// Why the list may be incomplete, in words.
+fn scan_gaps(issues: usize, truncated: bool, language: &str) -> String {
+    let mut parts = Vec::new();
+    if issues == 1 {
+        parts.push(
+            copy(
+                language,
+                "1 item couldn't be read.",
+                "1 Element konnte nicht gelesen werden.",
+            )
+            .to_owned(),
+        );
+    } else if issues > 1 {
+        parts.push(format!(
+            "{issues} {}",
+            copy(
+                language,
+                "items couldn't be read.",
+                "Elemente konnten nicht gelesen werden."
+            )
+        ));
+    }
+    if truncated {
+        parts.push(
+            copy(
+                language,
+                "The scan reached its limit, so there may be more.",
+                "Der Scan hat sein Limit erreicht, es kann weitere geben.",
+            )
+            .to_owned(),
+        );
+    }
+    parts.join(" ")
+}
+
 pub(super) fn selected_at(mask: &Signal<Vec<bool>>, index: usize) -> bool {
     mask.with(|items| items.get(index).copied().unwrap_or(false))
 }
@@ -98,6 +133,19 @@ pub(super) fn marker(checked: bool, available: bool) -> View {
             .child(icon("check", c.on_accent(), 15.))
     } else {
         marker.border_1().border_color(rgb(c.muted))
+    }
+}
+
+/// A marker that shows when it was just set, but not when a row comes into view.
+pub(super) fn fresh_marker(available: bool) -> impl FnMut(bool, &mut Context) -> View {
+    let mut mounted = false;
+    move |checked, _| {
+        let mark = marker(checked, available);
+        if std::mem::replace(&mut mounted, true) && checked {
+            crate::motion::pop(mark)
+        } else {
+            mark
+        }
     }
 }
 
@@ -164,8 +212,8 @@ pub(super) fn selection_row(label: String) -> View {
         .px(space::TIGHT)
         .border(0.)
         .rounded(8.)
-        .bg(rgb(c.panel))
-        .hover(move |s| s.bg(rgb(c.hover)))
+        .bg(c.fill(c.panel))
+        .hover(move |s| s.bg(c.fill(c.hover)))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .accessible_label(label)
         .disabled_style(|s| s.opacity(0.9))
@@ -183,7 +231,7 @@ pub(crate) fn sector_card(plot: View, legend: View) -> View {
         .pt(space::GROUP)
         .pb(space::SECTION)
         .px(space::SECTION)
-        .bg(rgb(colors().sidebar))
+        .bg(colors().fill(colors().sidebar))
         .when_container(narrow(1072.), |s| s.w_full().min_h(0.).px(space::GROUP))
         .child(
             plot.max_w(448.)
@@ -343,7 +391,7 @@ fn file_row(
     let state = selected.clone();
     let mark = switch(
         move || allowed && selected_at(&state, index),
-        move |checked, _| marker(checked, allowed),
+        fresh_marker(allowed),
     );
     let check = selection_row(format!("{} · {caption} · {bytes}", file.path))
         .min_h(scaled_font(46.).max(52.))
@@ -395,8 +443,8 @@ fn file_row(
                             .rounded(6.)
                             .items_center()
                             .justify_center()
-                            .bg(rgb(c.panel))
-                            .hover(move |s| s.bg(rgb(c.hover)))
+                            .bg(c.fill(c.panel))
+                            .hover(move |s| s.bg(c.fill(c.hover)))
                             .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
                             .accessible_label(description)
                             .expanded_when(move || watch.get())
@@ -509,26 +557,6 @@ pub(crate) fn open_temp_folder(exec: &DesktopExec, language: &str) {
     );
 }
 
-pub(super) fn file_results(rows: Vec<View>, language: &str, search: &str) -> View {
-    if rows.is_empty() {
-        return records(rows, search, language);
-    }
-    component(move |cx| {
-        scroll(cx.state(0.))
-            .id("cleanup-results")
-            .w_full()
-            .h(440.)
-            .when_container(Query::new().max_h(784.), |s| s.h(300.))
-            .when_container(Query::new().max_h(684.), |s| s.h(232.))
-            .when_container(panoramic().min_h(920.), |s| s.h(656.))
-            .when_container(panoramic().min_h(1176.), |s| s.h(912.))
-            .when_container(panoramic().min_h(1344.), |s| s.h(1072.))
-            .scrollbar(true)
-            .scrollbar_style(crate::precision::rail())
-            .child(column().w_full().shrink_0().children_vec(rows))
-    })
-}
-
 pub(crate) fn junk_files_list(
     inventory: Rc<JunkInventory>,
     search: &str,
@@ -600,20 +628,11 @@ pub(crate) fn junk_files_list(
             .gap(space::PANEL)
             .child(scan_breakdown(&inventory, language));
         if inventory.truncated || inventory.issue_count > 0 {
-            let suffix = if inventory.truncated {
-                copy(language, " · Scan truncated", " · Scan gekürzt")
-            } else {
-                ""
-            };
             files = files.child(
-                note(format!(
-                    "{}: {}{suffix}",
-                    copy(
-                        language,
-                        "Partial scan · issues",
-                        "Unvollständiger Scan · Probleme"
-                    ),
-                    inventory.issue_count
+                note(scan_gaps(
+                    inventory.issue_count,
+                    inventory.truncated,
+                    language,
                 ))
                 .text_color(rgb(c.caution)),
             );

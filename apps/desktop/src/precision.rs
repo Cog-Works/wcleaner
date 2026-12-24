@@ -7,10 +7,10 @@ mod launcher;
 mod shell;
 pub(super) use launcher::{Action, palette as action_palette};
 pub(super) use shell::{
-    Shell, ViewRef, action_bar, active_label, bar_button, module_label, module_name,
-    precision_shell, work_area,
+    Feedback, Shell, ViewRef, action_bar, active_label, bar_button, module_label, module_name,
+    place, precision_shell, work_area,
 };
-pub(super) use wcleaner_core::settings::{DiskPattern as PatternMode, DiskSurface as Pattern};
+pub(super) use wcleaner_core::settings::DiskPattern as PatternMode;
 
 use super::scaled_font;
 use std::{
@@ -18,8 +18,11 @@ use std::{
     collections::HashMap,
     sync::Arc,
 };
-use wcleaner_core::settings::{AccentColor, Theme};
-use zgx::{compose::prelude::*, scene::Insets};
+use wcleaner_core::settings::{AccentColor, DiskSurface, Theme, UiSettings};
+use zgx::{
+    compose::prelude::*,
+    scene::{Color, Insets},
+};
 
 /// The actual client area, in points. Edge-to-edge drawers must follow
 /// the current window rather than ZGX's inset dialog defaults.
@@ -42,6 +45,41 @@ pub(super) mod space {
     pub const PAGE: f32 = 6. * UNIT; // full-page transitions and empty states
     pub const GUTTER: f32 = 9. * UNIT; // wide page edges
     pub const LARGE: f32 = 8. * UNIT; // separated regions
+}
+
+/// How surfaces are drawn: the storage map's texture, and whether the floating
+/// panels are frosted glass. It travels with the theme and the accent, so
+/// every view that follows those follows this too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pattern {
+    pub mode: PatternMode,
+    pub intensity: u8,
+    pub glass: bool,
+}
+
+impl Pattern {
+    /// Opaque. The saved settings decide whether the glass is on.
+    pub const INITIAL: Self = Self {
+        mode: DiskSurface::INITIAL.mode,
+        intensity: DiskSurface::INITIAL.intensity,
+        glass: false,
+    };
+}
+
+impl Default for Pattern {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+impl From<&UiSettings> for Pattern {
+    fn from(settings: &UiSettings) -> Self {
+        Self {
+            mode: settings.disk_surface.mode,
+            intensity: settings.disk_surface.intensity,
+            glass: settings.frosted_glass,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +126,36 @@ impl Colors {
             self.canvas
         }
     }
+    /// What a floating panel is painted with. On glass the blurred backdrop
+    /// shows through, but never so much that text loses its contrast.
+    pub fn plate(self, glass: bool) -> Color {
+        if !glass || self.contrast() {
+            return rgb(self.panel);
+        }
+        rgba((self.panel << 8) | if self.is_light() { 0xb8 } else { 0xc4 })
+    }
+    /// A fill on such a panel. On glass it lightens or darkens what is there,
+    /// where an opaque color would cover the glass again. Menus and dialogs
+    /// float over text and stay opaque.
+    pub fn fill(self, value: u32) -> Color {
+        if !pattern().glass || self.contrast() {
+            return rgb(value);
+        }
+        let light = self.is_light();
+        rgba(if value == self.panel || value == self.sidebar {
+            0
+        } else if value == self.surface {
+            if light { 0xffffff8c } else { 0xffffff0a }
+        } else if value == self.elevated {
+            if light { 0xffffff66 } else { 0xffffff12 }
+        } else if value == self.hover {
+            if light { 0x00000012 } else { 0xffffff17 }
+        } else if value == self.selected {
+            if light { 0x00000024 } else { 0xffffff26 }
+        } else {
+            (value << 8) | 0xff
+        })
+    }
     pub fn accent_hover(self) -> u32 {
         // Light-mode white text needs a darker hover fill; dark-mode text
         // needs the opposite. Don't change the text's brightness with it.
@@ -101,20 +169,21 @@ impl Colors {
     }
 }
 
-// Sweep: semantic names mirror the Pen variables. Do not reuse the
+// Hover, selection and lines are neutral grays: only the accent and the states
+// have a hue. Semantic names mirror the Pen variables. Do not reuse the
 // warm action colour for warnings or for irreversible confirmation.
 const DARK: Colors = Colors {
     canvas: 0x101115,
     sidebar: 0x17181e,
     panel: 0x17181e,
     surface: 0x1b1c23,
-    elevated: 0x24262e,
-    hover: 0x272930,
+    elevated: 0x262628,
+    hover: 0x2a2a2c,
     active: 0x392822,
-    border: 0x303139,
-    strong: 0x43454f,
-    soft: 0x272930,
-    selected: 0x34353f,
+    border: 0x323234,
+    strong: 0x48484b,
+    soft: 0x29292b,
+    selected: 0x3a3a3d,
     primary: 0xf4f4f7,
     secondary: 0xb6b7c2,
     muted: 0x9496a5,
@@ -132,16 +201,16 @@ const DARK: Colors = Colors {
 };
 const LIGHT: Colors = Colors {
     canvas: 0xedf1f6,
-    sidebar: 0xe3e9f1,
-    panel: 0xf6f8fb,
+    sidebar: 0xf0f0f2,
+    panel: 0xf8f8f9,
     surface: 0xffffff,
-    elevated: 0xf6f8fb,
-    hover: 0xdce4ef,
+    elevated: 0xebebed,
+    hover: 0xe2e2e4,
     active: 0xffe3d5,
-    border: 0xbcc8d8,
-    strong: 0x8796ab,
-    soft: 0xcfd9e5,
-    selected: 0xc8d4e3,
+    border: 0xc3c3c7,
+    strong: 0x8f8f95,
+    soft: 0xdbdbde,
+    selected: 0xd3d3d6,
     peach: 0x984516,
     lavender: 0x7043bd,
     blue: 0x345abf,
@@ -296,7 +365,7 @@ pub(super) fn control(label: impl Into<String>, accent: bool) -> View {
     let edge = if accent { c.accent } else { c.border };
     let bg = if accent { c.accent } else { c.elevated };
     let fg = if accent { c.on_accent() } else { c.primary };
-    button()
+    let face = button()
         .flex_row()
         .items_center()
         .justify_center()
@@ -304,7 +373,7 @@ pub(super) fn control(label: impl Into<String>, accent: bool) -> View {
         .min_h(scaled_font(32.).max(40.))
         .px(space::PANEL)
         .py(space::TIGHT)
-        .bg(rgb(bg))
+        .bg(c.fill(bg))
         .text_color(rgb(fg))
         .font_weight(600)
         .text_size(scaled_font(14.))
@@ -316,16 +385,17 @@ pub(super) fn control(label: impl Into<String>, accent: bool) -> View {
                 s.bg(rgb(c.accent_hover()))
                     .border_color(rgb(c.accent_hover()))
             } else {
-                s.bg(rgb(c.hover)).border_color(rgb(c.strong))
+                s.bg(c.fill(c.hover)).border_color(rgb(c.strong))
             }
         })
-        .active(move |s| s.bg(rgb(if accent { c.accent_hover() } else { c.selected })))
+        .active(move |s| s.bg(c.fill(if accent { c.accent_hover() } else { c.selected })))
         .focus(move |s| {
             s.outline(2., rgb(if accent { fg } else { c.accent }))
                 .outline_offset(-2.)
         })
         .disabled_style(|s| s.opacity(0.58))
-        .accessible_label(label)
+        .accessible_label(label);
+    crate::motion::press(face)
 }
 
 /// Irreversible confirmations have a stable warning color. An appearance
@@ -469,6 +539,11 @@ mod tests {
                     check(c.secondary, fill, 4.5);
                     check(c.muted, fill, 3.);
                 }
+                // Highlights are gray, whatever the accent is.
+                for fill in [c.hover, c.selected] {
+                    let [r, g, b] = [16, 8, 0].map(|shift| (fill >> shift) & 0xff);
+                    assert!(r.max(g).max(b) - r.min(g).min(b) <= 4, "{fill:06x}");
+                }
                 assert_eq!(
                     [c.safe, c.caution, c.danger],
                     [base.safe, base.caution, base.danger]
@@ -482,6 +557,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn text_stays_readable_on_glass_over_the_brightest_part_of_the_sunrise() {
+        // The undiluted inks of the backdrop; a real blur mixes in the canvas.
+        for (theme, inks) in [
+            (Theme::Dark, [0x101115, 0xf2662c, 0xffa26e]),
+            (Theme::Light, [0xedf1f6, 0xffb48c, 0xff8450]),
+        ] {
+            let c = palette(theme, AccentColor::Orange);
+            let tint = c.plate(true);
+            let alpha = f32::from(tint.3) / 255.;
+            assert!(alpha < 1.);
+            for ink in inks {
+                let mix = |shift: u32| {
+                    let over = ((c.panel >> shift) & 0xff) as f32;
+                    let under = ((ink >> shift) & 0xff) as f32;
+                    ((over * alpha + under * (1. - alpha)).round() as u32) << shift
+                };
+                let seen = mix(16) | mix(8) | mix(0);
+                assert!(contrast_ratio(c.primary, seen) >= 7., "{seen:06x}");
+                assert!(contrast_ratio(c.secondary, seen) >= 4.5, "{seen:06x}");
+                assert!(contrast_ratio(c.muted, seen) >= 3., "{seen:06x}");
+            }
+        }
+        let c = palette(Theme::HighContrast, AccentColor::Orange);
+        assert_eq!(c.plate(true), rgb(c.panel));
     }
 
     #[test]

@@ -11422,6 +11422,10 @@ pub(crate) fn is_system_apps_install_path(path: &str) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoreAppEntry {
     pub name: String,
+    /// The name Start shows. Presentation only: it follows the display
+    /// language and is never part of the approved identity.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
     pub package_full_name: String,
     pub version: String,
     pub publisher: String,
@@ -11458,6 +11462,7 @@ pub struct StoreAppEntry {
 
 pub fn store_app_identity_sha256(entry: &StoreAppEntry) -> String {
     let mut identity = entry.clone();
+    identity.display_name.clear();
     identity.status_ok = None;
     identity.status_details.clear();
     let encoded = serde_json::to_vec(&identity).unwrap_or_default();
@@ -11689,6 +11694,23 @@ fn parse_service_entries_json(value: serde_json::Value) -> Vec<ServiceEntry> {
     entries
 }
 
+/// PowerShell writes the task state enum as its number, not its name. Without
+/// the name a disabled task looked enabled.
+fn scheduled_task_state(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(name)) => name.clone(),
+        Some(serde_json::Value::Number(number)) => match number.as_u64() {
+            Some(1) => "Disabled",
+            Some(2) => "Queued",
+            Some(3) => "Ready",
+            Some(4) => "Running",
+            _ => "Unknown",
+        }
+        .into(),
+        _ => "Unknown".into(),
+    }
+}
+
 fn parse_scheduled_task_entries_json(value: serde_json::Value) -> Vec<ScheduledTaskEntry> {
     let mut entries = json_values(value)
         .iter()
@@ -11696,9 +11718,7 @@ fn parse_scheduled_task_entries_json(value: serde_json::Value) -> Vec<ScheduledT
             Some(ScheduledTaskEntry {
                 task_name: json_string(value, "TaskName")?,
                 task_path: json_string(value, "TaskPath").unwrap_or_default(),
-                state: json_string(value, "State")
-                    .map(|state| state.to_string())
-                    .unwrap_or_default(),
+                state: scheduled_task_state(value.get("State")),
                 author: json_string(value, "Author"),
                 description: json_string(value, "Description"),
             })
@@ -11706,6 +11726,37 @@ fn parse_scheduled_task_entries_json(value: serde_json::Value) -> Vec<ScheduledT
         .collect::<Vec<_>>();
     entries.sort_by_key(|entry| format!("{}{}", entry.task_path, entry.task_name).to_lowercase());
     entries
+}
+
+/// Seconds to add to a UTC time to get the local time then in force, daylight
+/// saving included. `None` when Windows can't tell.
+pub fn local_offset_seconds(epoch_seconds: u64) -> Option<i64> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    };
+
+    const UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
+    let ticks = epoch_seconds
+        .checked_add(UNIX_EPOCH_SECONDS)?
+        .checked_mul(10_000_000)?;
+    let universal = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut system, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let mut shifted = FILETIME::default();
+    // SAFETY: each pointer refers to a live, correctly typed local for the
+    // whole synchronous call. No time zone means the current one.
+    unsafe {
+        FileTimeToSystemTime(&universal, &mut system).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &system, &mut local).ok()?;
+        SystemTimeToFileTime(&local, &mut shifted).ok()?;
+    }
+    let shifted = (u64::from(shifted.dwHighDateTime) << 32) | u64::from(shifted.dwLowDateTime);
+    let shift = i64::try_from(shifted / 10_000_000).ok()?
+        - i64::try_from(epoch_seconds + UNIX_EPOCH_SECONDS).ok()?;
+    Some(shift)
 }
 
 pub fn service_protection_reason(name: &str) -> Option<&'static str> {
@@ -11992,6 +12043,7 @@ pub(crate) fn parse_store_apps_json(bytes: &[u8]) -> Result<Vec<StoreAppEntry>, 
                 .unwrap_or(false);
             Ok(StoreAppEntry {
                 name: json_string(value, "Name").unwrap_or_default(),
+                display_name: String::new(),
                 package_full_name: json_string(value, "PackageFullName").unwrap_or_default(),
                 version: json_string(value, "Version").unwrap_or_default(),
                 publisher: json_string(value, "Publisher").unwrap_or_default(),
@@ -13947,6 +13999,7 @@ mod registry_encoding_tests {
     fn store_app_identity_tracks_exact_inventory_metadata() {
         let entry = StoreAppEntry {
             name: "Fixture".into(),
+            display_name: String::new(),
             package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
             version: "1.0.0.0".into(),
             publisher: "CN=Fixture".into(),
@@ -13969,6 +14022,12 @@ mod registry_encoding_tests {
             non_removable_known: true,
         };
         let mut changed = entry.clone();
+        changed.display_name = "Translated name".into();
+        assert_eq!(
+            store_app_identity_sha256(&entry),
+            store_app_identity_sha256(&changed),
+            "the display name follows the language and is not identity"
+        );
         changed.version = "1.0.0.1".into();
         assert_ne!(
             store_app_identity_sha256(&entry),
@@ -13981,6 +14040,7 @@ mod registry_encoding_tests {
     fn protected_store_app_shapes_are_rejected_before_removal() {
         let base = StoreAppEntry {
             name: "Fixture".into(),
+            display_name: String::new(),
             package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
             version: "1.0.0.0".into(),
             publisher: "CN=Fixture".into(),
@@ -14018,6 +14078,7 @@ mod registry_encoding_tests {
     fn store_app_batch_orders_dependents_before_dependencies() {
         let framework = StoreAppEntry {
             name: "Framework".into(),
+            display_name: String::new(),
             package_full_name: "Framework_1".into(),
             version: "1".into(),
             publisher: "CN=Fixture".into(),
@@ -15088,6 +15149,24 @@ name"
         ]));
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].task_name, "A");
+        // ConvertTo-Json writes the state enum as a number.
+        let tasks = parse_scheduled_task_entries_json(serde_json::json!([
+            {"TaskName":"A","TaskPath":"\\","State":1},
+            {"TaskName":"B","TaskPath":"\\","State":3},
+            {"TaskName":"C","TaskPath":"\\"}
+        ]));
+        let states = tasks
+            .iter()
+            .map(|task| task.state.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(states, ["Disabled", "Ready", "Unknown"]);
+    }
+
+    #[test]
+    fn local_offset_is_a_real_time_zone_shift() {
+        let offset = local_offset_seconds(1_798_000_000).unwrap();
+        assert!(offset.abs() <= 14 * 3600 && offset % 900 == 0);
+        assert!(local_offset_seconds(u64::MAX).is_none());
     }
 
     #[test]

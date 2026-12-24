@@ -80,12 +80,24 @@ pub struct FileScanReport {
 const MAX_RETAINED_FILE_HANDLES: usize = 8_192;
 
 pub fn scan_file_roots(options: &FileScanOptions) -> FileScanReport {
-    scan_file_roots_with_handle_budget(options, MAX_RETAINED_FILE_HANDLES)
+    scan_file_roots_with_handle_budget(options, MAX_RETAINED_FILE_HANDLES, &|_| true)
+}
+
+/// Like [`scan_file_roots`], but opens only the files that `identify` accepts.
+/// The others are still listed, with their size from the directory listing and
+/// no reclaimable bytes. A large folder then costs one listing instead of one
+/// open handle for each file nobody will act on.
+pub fn scan_file_roots_identifying(
+    options: &FileScanOptions,
+    identify: &dyn Fn(&Path) -> bool,
+) -> FileScanReport {
+    scan_file_roots_with_handle_budget(options, MAX_RETAINED_FILE_HANDLES, identify)
 }
 
 fn scan_file_roots_with_handle_budget(
     options: &FileScanOptions,
     max_retained_handles: usize,
+    identify: &dyn Fn(&Path) -> bool,
 ) -> FileScanReport {
     let mut report = FileScanReport::default();
     let mut seen_paths = HashSet::new();
@@ -186,7 +198,7 @@ fn scan_file_roots_with_handle_budget(
                 0
             };
             let mut reclaimable_bytes = 0;
-            if metadata.is_file() && logical_bytes != 0 {
+            if metadata.is_file() && logical_bytes != 0 && identify(path) {
                 match Handle::from_path(path) {
                     Ok(handle) => {
                         // A directory listing can lag behind a file that was
@@ -2056,7 +2068,7 @@ mod tests {
             cancel_after_entries: None,
             cancel_requested: None,
         };
-        let deduped = scan_file_roots_with_handle_budget(&options, 1);
+        let deduped = scan_file_roots_with_handle_budget(&options, 1, &|_| true);
         assert!(!deduped.truncated, "{:?}", deduped.issues);
         let files = deduped
             .candidates
@@ -2074,7 +2086,7 @@ mod tests {
         assert_eq!(total_reclaimable_bytes(&deduped), 7);
 
         std::fs::write(install.join("c.bin"), b"distinct").unwrap();
-        let bounded = scan_file_roots_with_handle_budget(&options, 1);
+        let bounded = scan_file_roots_with_handle_budget(&options, 1, &|_| true);
         assert!(bounded.truncated);
         assert!(automatic_cleanup_targets(&bounded, &RegistryScanReport::default()).is_empty());
         assert!(

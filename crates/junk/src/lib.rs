@@ -10,6 +10,23 @@ pub fn default_patterns() -> Vec<String> {
         .collect()
 }
 
+/// Scan for a preview with the same `patterns`. Only files that can become
+/// cleanup targets are opened, so a full Temp folder stays cheap to scan.
+pub fn scan_junk_roots(
+    options: &wcleaner_scanner::FileScanOptions,
+    patterns: &[String],
+) -> FileScanReport {
+    let patterns = patterns
+        .iter()
+        .map(|pattern| wcleaner_exporters::WildcardPattern::parse(pattern))
+        .collect::<Vec<_>>();
+    wcleaner_scanner::scan_file_roots_identifying(options, &|path| {
+        let path = path.to_string_lossy();
+        let name = file_name(&path);
+        patterns.iter().any(|pattern| pattern.matches(name))
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JunkPreviewSort {
     Size,
@@ -361,6 +378,39 @@ mod tests {
             cancel_after_entries: None,
             cancel_requested: None,
         })
+    }
+
+    #[test]
+    fn a_full_temp_folder_is_scanned_to_the_end_and_only_junk_is_opened() {
+        let fixture = RelativeFixtureDir::new();
+        let root = fixture.path.join("Fixture");
+        let deep = root.join("a/b/c/d/e/f/g/h");
+        std::fs::create_dir_all(&deep).unwrap();
+        for index in 0..6_000 {
+            std::fs::write(root.join(format!("{index:05}.js")), b"x").unwrap();
+        }
+        std::fs::write(deep.join("last.dmp"), b"junk").unwrap();
+        std::fs::write(root.join("zz.tmp"), b"junk").unwrap();
+        let options = FileScanOptions {
+            roots: vec![FileScanRoot::owned_install_path(&root, "junk test root")],
+            intensity: wcleaner_core::ScanIntensity::Safe,
+            custom_exclusions: Vec::new(),
+            max_depth: 16,
+            max_entries: 250_000,
+            cancel_after_entries: None,
+            cancel_requested: None,
+        };
+        let report = scan_junk_roots(&options, &default_patterns());
+        assert!(!report.truncated);
+        assert_eq!(wcleaner_scanner::total_reclaimable_bytes(&report), 8);
+        let kept = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path.ends_with("00000.js"))
+            .unwrap();
+        assert_eq!((kept.logical_bytes, kept.reclaimable_bytes), (1, 0));
+        let preview = build_junk_preview(&report, &default_patterns(), &[], None);
+        assert_eq!(preview.automatic_targets.len(), 2);
     }
 
     #[test]

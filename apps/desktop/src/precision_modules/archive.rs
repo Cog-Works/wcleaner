@@ -159,7 +159,7 @@ pub(crate) fn backup_list(
             "Restore selected files or registry keys from verified local backups.",
             "Ausgewählte Dateien oder Registrierungsschlüssel aus geprüften lokalen Sicherungen wiederherstellen.",
         ),
-        Some(refresh(&exec, language)),
+        None,
         offset,
         timeline(
             copy(language, "Recovery points", "Wiederherstellungspunkte"),
@@ -183,13 +183,25 @@ fn state_badge(language: &str, state: &str) -> View {
     }
 }
 
+/// What was done, for the heading. The operation's id is in its details.
+fn operation_name(module: &str, language: &str) -> Option<&'static str> {
+    Some(match module {
+        "programs" | "hunter" => copy(language, "Uninstall", "Deinstallation"),
+        "junk-files" => copy(language, "Junk cleanup", "Bereinigung unnötiger Dateien"),
+        "browser-cleaner" => copy(language, "Browser cleanup", "Browserbereinigung"),
+        "windows-apps" => copy(language, "Windows app removal", "Windows-App entfernt"),
+        "browser-extensions" => copy(language, "Extension removal", "Erweiterung entfernt"),
+        "autoruns" => copy(language, "Startup change", "Autostart geändert"),
+        _ => return None,
+    })
+}
+
 pub(crate) fn operation_history_list(
     entries: Rc<Vec<wcleaner_storage::OperationHistoryRecord>>,
     load_error: Option<String>,
     search: &str,
     language: &str,
     offset: Signal<f32>,
-    exec: Option<Rc<DesktopExec>>,
 ) -> View {
     let c = colors();
     let mut rows = Vec::new();
@@ -247,6 +259,8 @@ pub(crate) fn operation_history_list(
             state_badge(language, &entry.state)
         };
         let module_name = localized_module_label(module, language);
+        let deed =
+            operation_name(module, language).map_or_else(|| module_name.clone(), str::to_owned);
         let summary = if launched {
             copy(
                 language,
@@ -255,15 +269,18 @@ pub(crate) fn operation_history_list(
             )
             .to_owned()
         } else {
-            format!(
-                "{}   ·   {}",
-                entry.account_scope,
-                trf(
-                    language,
-                    "history.items-word",
-                    &[&entry.items.len().to_string()]
-                )
-            )
+            let count = entry.items.len();
+            let items = if count == 1 {
+                copy(language, "1 item", "1 Element").to_owned()
+            } else {
+                trf(language, "history.items-word", &[&count.to_string()])
+            };
+            let scope = match entry.account_scope.as_str() {
+                "CurrentUser" => copy(language, "Your account", "Ihr Konto"),
+                "Machine" | "AllUsers" => copy(language, "All users", "Alle Benutzer"),
+                other => other,
+            };
+            format!("{scope}   ·   {items}")
         };
         let heading = column()
             .w_full()
@@ -277,7 +294,7 @@ pub(crate) fn operation_history_list(
                     .w_full()
                     .min_h(32.)
                     .child(
-                        headline(entry.operation_id.clone(), 19.)
+                        headline(deed.clone(), 19.)
                             .grow()
                             .min_w(0.)
                             .max_w_percent(100.),
@@ -302,6 +319,7 @@ pub(crate) fn operation_history_list(
             .px(space::PAGE)
             .pb(space::SECTION)
             .gap(space::RELATED)
+            .child(mono(entry.operation_id.clone(), 12., c.secondary))
             .child(note(format!(
                 "{}   ·   {}   ·   {}",
                 entry.module,
@@ -324,7 +342,7 @@ pub(crate) fn operation_history_list(
                 ));
         }
         let caption = format!(
-            "{} · {module_name} · {}",
+            "{deed} · {} · {}",
             entry.operation_id,
             if launched {
                 copy(language, "Launched", "Gestartet").to_owned()
@@ -375,7 +393,7 @@ pub(crate) fn operation_history_list(
             "Read the local journal without changing any stored records.",
             "Lokalen Verlauf ansehen, ohne gespeicherte Einträge zu ändern.",
         ),
-        Some(refresh(&exec, language)),
+        None,
         offset,
         content,
     )

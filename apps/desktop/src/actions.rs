@@ -2,7 +2,7 @@
 //! projections of the page's own state: every entry checks the live selection,
 //! approval and worker again before it does anything.
 use super::*;
-use precision::{Action, action_bar, action_palette, bar_button, phrase};
+use precision::{Action, Feedback, action_bar, action_palette, bar_button, phrase};
 
 #[derive(Clone)]
 pub(crate) struct ActionUi {
@@ -10,6 +10,9 @@ pub(crate) struct ActionUi {
     pub exec: Option<Rc<DesktopExec>>,
     pub armed: Signal<Option<String>>,
     pub refresh: Rc<dyn Fn()>,
+    /// The last result that the page itself already showed. Closing that page
+    /// must not bring it up a second time.
+    pub told: Rc<RefCell<String>>,
 }
 
 /// Progress of the shared inventory pipeline. The action bar shows it, so it
@@ -96,7 +99,33 @@ impl ActionUi {
         if summary.is_empty() {
             summary = precision::module_name(route, language);
         }
-        action_bar(summary, self.shell.actions_open.clone(), language, buttons)
+        // The junk receipt and the list of uninstalled programs say it already.
+        let told = summary == status
+            || *route == DesktopModule::JunkFiles
+                && self
+                    .exec
+                    .as_ref()
+                    .is_some_and(|exec| exec.cleanup.shows_status(status, language));
+        if told {
+            status.clone_into(&mut self.told.borrow_mut());
+        }
+        let known = *self.told.borrow() == status;
+        let feedback = (!status.is_empty() && !routine_status(status) && !known).then(|| {
+            let status_line = self.shell.status.clone();
+            Feedback {
+                message: status.to_owned(),
+                dismiss: Rc::new(move || {
+                    status_line.set(String::new());
+                }),
+            }
+        });
+        action_bar(
+            summary,
+            self.shell.actions_open.clone(),
+            language,
+            buttons,
+            feedback,
+        )
     }
 
     /// The menu is built once, when it opens.
@@ -186,6 +215,21 @@ impl ActionUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_operation_result_is_not_followed_by_refresh_counts() {
+        let join =
+            |refresh: &str| combine_operation_refresh_status(Some("3 deleted."), refresh.into());
+        assert_eq!(join(""), "3 deleted.");
+        assert_eq!(
+            join(
+                "Inventory refreshed incrementally: +0 added, ~0 changed, -0 removed, 9 unchanged"
+            ),
+            "3 deleted."
+        );
+        assert_eq!(join(&tr("de", "status.inventory-loading")), "3 deleted.");
+        assert_eq!(join("Discovery failed"), "3 deleted. Discovery failed");
+    }
 
     #[test]
     fn only_pipeline_progress_is_routine() {

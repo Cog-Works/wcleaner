@@ -62,3 +62,5 @@ its controls are available immediately, without waiting for the dust to settle.
 Reduce motion, Windows reduced-motion and high contrast show the final result
 immediately. Filters, navigation away, cancellation, and a new scan cannot
 replay old results.
+
+The desktop scans up to 250,000 entries, 16 folders deep, in the Temp folder. It opens only files whose name matches a junk pattern, so a full Temp folder doesn't hide what comes after the first few thousand entries. If the scan does stop early, the page says so in words. A file that could not be deleted starts unticked until the next manual refresh.

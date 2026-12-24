@@ -25,8 +25,8 @@ fn row_surface(body: View, c: Colors, rest: u32, inspected: bool, checked: bool)
     let hovered = if inspected || checked { fill } else { c.hover };
     let body = body
         .relative()
-        .bg(rgb(fill))
-        .hover(move |s| s.bg(rgb(hovered)));
+        .bg(c.fill(fill))
+        .hover(move |s| s.bg(c.fill(hovered)));
     if inspected {
         body.child(
             div()
@@ -243,7 +243,7 @@ impl Programs {
             .gap(space::TIGHT)
             .accessible_label(label.clone())
             .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-            .hover(move |s| s.bg(rgb(c.hover)))
+            .hover(move |s| s.bg(c.fill(c.hover)))
             .child(
                 text(label)
                     .min_w(0.)
@@ -308,7 +308,7 @@ impl Programs {
         let mut head = line()
             .h(scaled_font(46.).max(46.))
             .shrink_0()
-            .bg(rgb(c.panel))
+            .bg(c.fill(c.panel))
             .child(master)
             .child(div().w(38.).shrink_0().accessible_hidden());
         if state.view_mode == InventoryViewMode::Details {
@@ -452,9 +452,9 @@ impl Programs {
             .rounded(12.)
             .border(1.)
             .border_color(rgb(edge))
-            .bg(rgb(fill))
+            .bg(c.fill(fill))
             .overflow_hidden()
-            .hover(move |s| if plain { s.bg(rgb(c.hover)) } else { s })
+            .hover(move |s| if plain { s.bg(c.fill(c.hover)) } else { s })
             .child(
                 self.item_focus(item, focused)
                     .w_full()
@@ -594,7 +594,7 @@ impl Programs {
                 };
                 match &items[index] {
                     InventoryVisualRow::GroupHeader { name, count } => line()
-                        .bg(rgb(c.panel))
+                        .bg(c.fill(c.panel))
                         .child(caption(format!("{name} ({count})")).truncate()),
                     InventoryVisualRow::Entry(row_index) => {
                         let Some(item) = entry_item(*row_index) else {

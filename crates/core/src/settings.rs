@@ -141,6 +141,11 @@ pub struct UiSettings {
     #[serde(default)]
     pub reduce_motion: bool,
 
+    /// Let the backdrop show through the desktop's panels, blurred. High
+    /// contrast and the system's transparency preference turn it off.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub frosted_glass: bool,
+
     #[serde(default)]
     pub disk_surface: DiskSurface,
 
@@ -224,6 +229,15 @@ fn default_start_module() -> String {
     "programs".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 impl Default for UiSettings {
     fn default() -> Self {
         UiSettings {
@@ -233,6 +247,7 @@ impl Default for UiSettings {
             theme: Theme::Dark,
             accent_color: AccentColor::default(),
             reduce_motion: false,
+            frosted_glass: true,
             disk_surface: DiskSurface::default(),
             font_scale: 1.0,
             font_family: UiFontFamily::System,

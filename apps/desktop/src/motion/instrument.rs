@@ -552,6 +552,7 @@ mod tests {
             let surface = Pattern {
                 mode,
                 intensity: 100,
+                glass: false,
             };
             let dots = face::dots(448., &slices, surface);
             assert!((1_000..=7_500).contains(&dots.len()), "{}", dots.len());

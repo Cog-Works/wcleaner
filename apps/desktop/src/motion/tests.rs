@@ -615,17 +615,10 @@ fn panel_shell(rig: &mut Rig) -> (zgx::compose::ViewHandle, Signal<bool>, Signal
             cx.state(0.),
             "en",
         );
-        let workspace = component(move |cx| {
-            precision::work_area(
-                cx,
-                &route,
-                div().id("fixture-programs").w_full().h_full(),
-                &[],
-                None,
-            )
-        })
-        .grow()
-        .min_h(0.);
+        let workspace =
+            precision::work_area(&route, div().id("fixture-programs").w_full().h_full())
+                .grow()
+                .min_h(0.);
         provide(
             motion,
             precision::precision_shell(shell, div(), workspace, div(), help),
@@ -756,5 +749,89 @@ fn the_help_panel_finishes_immediately_in_quiet_modes() {
     rig.settle();
     click(&mut rig, &tree, "toggle-help");
     assert!(open.get());
+    assert!(!rig.frames.wants_frame());
+}
+
+#[test]
+fn the_highlight_slides_between_tools_and_settles_exactly_behind_the_current_one() {
+    use crate::DesktopModule::{Home, JunkFiles, Programs};
+    let mut rig = Rig::at_size(1440., 900.);
+    let shell = Shell::sample(&rig.ui, Programs, false);
+    let module = shell.module.clone();
+    let quiet = rig.ui.signal(false);
+    let reduce = quiet.clone();
+    let tree = rig.mount(component(move |cx| {
+        let motion = Motion::new(cx, &shell, reduce.clone(), cx.state(false));
+        let shell = crate::precision::precision_shell(
+            shell,
+            div(),
+            div().id("page").grow(),
+            div(),
+            div().hidden(),
+        );
+        provide(motion, shell)
+    }));
+    let pill = |rig: &Rig| {
+        let tabs = tree.find("precision-tabs").unwrap();
+        let scene = rig.ui.scene.borrow();
+        scene.bounds(scene.children(tabs)[0])
+    };
+    let meets = |rig: &Rig, id: &str| {
+        let (a, b) = (pill(rig), rect(rig, &tree, id));
+        near(a.x, b.x);
+        near(a.y, b.y);
+        near(a.width, b.width);
+        near(a.height, b.height);
+    };
+    meets(&rig, "tab-programs");
+    module.set(JunkFiles);
+    rig.settle();
+    rig.at(60);
+    let between = pill(&rig).x;
+    assert!(between < rect(&rig, &tree, "tab-programs").x);
+    assert!(between > rect(&rig, &tree, "tab-junk-files").x);
+    rig.at(700);
+    meets(&rig, "tab-junk-files");
+    assert!(!rig.frames.wants_frame());
+
+    // Reducing motion lands at once, and nothing moves after that.
+    module.set(Programs);
+    rig.settle();
+    assert!(rig.frames.wants_frame());
+    quiet.set(true);
+    rig.settle();
+    assert!(!rig.frames.wants_frame());
+    meets(&rig, "tab-programs");
+    module.set(Home);
+    rig.settle();
+    assert!(!rig.frames.wants_frame());
+    meets(&rig, "tab-home");
+    assert!(tree.find("home-search").is_some());
+}
+
+#[test]
+fn home_dissolves_but_gives_up_its_input_at_once() {
+    use crate::DesktopModule::{Home, Programs};
+    let mut rig = Rig::at_size(1440., 900.);
+    let shell = Shell::sample(&rig.ui, Home, false);
+    let module = shell.module.clone();
+    let query = shell.home_query.clone();
+    let quiet = rig.ui.signal(false);
+    let tree = rig.mount(component(move |cx| {
+        let motion = Motion::new(cx, &shell, quiet, cx.state(false));
+        let shell =
+            crate::precision::precision_shell(shell, div(), div().grow(), div(), div().hidden());
+        provide(motion, shell)
+    }));
+    rig.at(500);
+    module.set(Programs);
+    rig.settle();
+    rig.at(560);
+    assert!(tree.find("home-search").is_some(), "still fading");
+    rig.ui.dispatch(InputEvent::Text("x".into()));
+    rig.settle();
+    assert_eq!(query.get(), "");
+    rig.at(1200);
+    assert!(tree.find("home-search").is_none());
     assert!(!rig.frames.wants_frame());
 }
