@@ -8300,7 +8300,11 @@ pub fn bind_vendor_executable(program: &str) -> Result<VendorExecutableBinding, 
         .map_err(|error| format!("program file cannot be opened for verification: {error}"))?;
     let identity_before = vendor_file_identity(&file)?;
     let hash_before = sha256_open_file_hex(&mut file)?;
-    let signature = authenticode_signature(&canonical).map_err(|error| {
+    // Verify the plain path: PowerShell treats the `?` in a canonical `\\?\`
+    // prefix as a wildcard and would find no file to check.
+    let verbatim = canonical.to_string_lossy();
+    let plain = verbatim.strip_prefix(r"\\?\").unwrap_or(&verbatim);
+    let signature = authenticode_signature(std::path::Path::new(plain)).map_err(|error| {
         format!("vendor executable signature policy could not be evaluated: {error}")
     })?;
     let identity_after = vendor_file_identity(&file)?;
