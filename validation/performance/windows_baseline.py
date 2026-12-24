@@ -21,6 +21,7 @@ MAX_SECONDS = 30
 ROW_COUNTS = (1_000, 10_000)
 FILE_COUNTS = (1_024, 8_192)
 CATALOG_REPEATS = 64
+MAX_CARDS = 8
 
 
 class MemoryCounters(c.Structure):
@@ -170,11 +171,12 @@ def desktop_validation(stdout, rows):
     count = re.search(r"size_of_set: Some\((\d+)\)", stdout)
     if not frames or not memory or not count:
         raise RuntimeError("native window did not report frame, memory, and inventory evidence")
-    # This pinned smoke entry point exposes exactly the requested number of
-    # program rows. A different count must not silently pass.
+    # The list shows a few program cards side by side, as many as fit, so it has
+    # one row for every few programs. Any other count must not silently pass.
     set_size = int(count[1])
-    if set_size != rows or int(frames[1]) < 1:
-        raise RuntimeError(f"expected {rows} virtual program rows; set contained {set_size}")
+    cards = next((n for n in range(1, MAX_CARDS + 1) if -(-rows // n) == set_size), None)
+    if cards is None or int(frames[1]) < 1:
+        raise RuntimeError(f"expected rows for {rows} programs; set contained {set_size}")
     return {
         "frames": int(frames[1]),
         "frame_fps": float(frames[2]),
@@ -183,6 +185,7 @@ def desktop_validation(stdout, rows):
         "app_working_set_after_scroll_bytes": int(memory[2]),
         "app_peak_working_set_bytes": int(memory[3]),
         "fixture_program_rows": rows,
+        "cards_per_row": cards,
         "virtual_accessibility_set_size": set_size,
     }
 
