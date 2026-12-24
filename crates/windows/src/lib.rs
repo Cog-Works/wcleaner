@@ -6797,7 +6797,13 @@ fn create_junction_inner(link: &std::path::Path, target: &str) -> Result<(), Str
 }
 
 pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSignature, String> {
-    let display = path.to_string_lossy().replace('\'', "''");
+    // Callers pass canonical `\\?\` paths. PowerShell treats that `?` as a
+    // wildcard, so it may not find the file; give it the plain path.
+    let verbatim = path.to_string_lossy();
+    let display = verbatim
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&verbatim)
+        .replace('\'', "''");
     if display.len() > 1024 || display.contains(['\n', '\r']) {
         return Err("path is not representable for signature verification".into());
     }
@@ -8300,11 +8306,7 @@ pub fn bind_vendor_executable(program: &str) -> Result<VendorExecutableBinding, 
         .map_err(|error| format!("program file cannot be opened for verification: {error}"))?;
     let identity_before = vendor_file_identity(&file)?;
     let hash_before = sha256_open_file_hex(&mut file)?;
-    // Verify the plain path: PowerShell treats the `?` in a canonical `\\?\`
-    // prefix as a wildcard, so it may not find the file.
-    let verbatim = canonical.to_string_lossy();
-    let plain = verbatim.strip_prefix(r"\\?\").unwrap_or(&verbatim);
-    let signature = authenticode_signature(std::path::Path::new(plain)).map_err(|error| {
+    let signature = authenticode_signature(&canonical).map_err(|error| {
         format!("vendor executable signature policy could not be evaluated: {error}")
     })?;
     let identity_after = vendor_file_identity(&file)?;
