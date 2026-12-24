@@ -94,7 +94,17 @@ pub(crate) fn is_in_place(file: &fs::File, path: &Path) -> io::Result<bool> {
     };
     // https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getdrivetypew
     const DRIVE_REMOTE: u32 = 4;
-    let text = path.to_string_lossy();
+    let given = path.to_string_lossy();
+    let text = if given.starts_with(r"\\?\") {
+        given
+    } else {
+        // Spells out what Windows does when it opens the path: "a\.\b" is
+        // "a\b". A path with the prefix is taken as it is.
+        std::path::absolute(path)?
+            .to_string_lossy()
+            .into_owned()
+            .into()
+    };
     let plain = text.strip_prefix(r"\\?\").unwrap_or(&text);
     if plain.as_bytes().get(1) != Some(&b':') {
         // A network folder. Its server resolves links, not this computer.
@@ -238,6 +248,8 @@ pub(crate) mod tests {
         #[cfg(windows)]
         {
             assert!(is_in_place(&file, &real.join("A.TXT")).unwrap());
+            let dotted = format!(r"{}\.\Real Folder\.\a.txt", temp.path().display());
+            assert!(is_in_place(&file, Path::new(&dotted)).unwrap());
             let through = fs::File::open(link.join("a.txt")).unwrap();
             assert!(!is_in_place(&through, &link.join("a.txt")).unwrap());
             assert!(create_new_file(&link.join("new.txt")).is_err());
