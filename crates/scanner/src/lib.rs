@@ -675,6 +675,21 @@ fn path_or_ancestor_in_set(path: &str, set: &HashSet<String>) -> bool {
     }
 }
 
+/// Why [`automatic_cleanup_targets`] withholds every file of an incomplete
+/// scan, in words for the user. `None` when the scan finished.
+pub fn file_cleanup_withheld_reason(report: &FileScanReport) -> Option<String> {
+    if report.cancelled {
+        Some("The file scan was cancelled, so no files were selected.".into())
+    } else if report.truncated {
+        Some(format!(
+            "This app has too many files to check in one scan. The scan stopped after {} items, so no files were selected.",
+            report.candidates.len()
+        ))
+    } else {
+        None
+    }
+}
+
 /// Project scan results into automatic cleanup targets. Only exact eligible
 /// leaves are emitted: recursive directory and registry-key targets can absorb
 /// protected, excluded, shared, unreadable, or unenumerated descendants, so the
@@ -2053,6 +2068,12 @@ mod tests {
         std::fs::write(install.join("c.bin"), b"distinct").unwrap();
         let bounded = scan_file_roots_with_handle_budget(&options, 1);
         assert!(bounded.truncated);
+        assert!(automatic_cleanup_targets(&bounded, &RegistryScanReport::default()).is_empty());
+        assert!(
+            file_cleanup_withheld_reason(&bounded)
+                .is_some_and(|reason| reason.contains("too many files"))
+        );
+        assert_eq!(file_cleanup_withheld_reason(&deduped), None);
         assert!(
             bounded
                 .issues
