@@ -210,6 +210,30 @@ fn verified_new_restore_point_allows_journaled_vendor_execution() {
 }
 
 #[test]
+fn an_uninstall_without_a_restore_point_asks_for_none_and_says_so() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(temp.path().join("history.db")).unwrap();
+    // No scripted response: asking for a restore point would panic.
+    let mut executor = ScriptedExecutor {
+        restore_responses: VecDeque::new(),
+        vendor_calls: 0,
+    };
+    let outcome = execute_once(
+        &mut store,
+        "op-restore-not-requested",
+        &mut executor,
+        RestorePointFallbackPolicy::NotRequested,
+    )
+    .unwrap();
+    assert_eq!(executor.vendor_calls, 1);
+    assert_eq!(outcome.vendor.completed_items, 1);
+    assert_eq!(outcome.restore_point["status"], "not_requested");
+    let evidence = restore_preflight_evidence(&store, "op-restore-not-requested");
+    assert_eq!(evidence["protection_created"], serde_json::json!(false));
+    assert_eq!(evidence["report"]["status"], "not_requested");
+}
+
+#[test]
 fn disabled_system_protection_is_journaled_without_vendor_execution() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = Store::open(temp.path().join("history.db")).unwrap();

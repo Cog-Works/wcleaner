@@ -94,9 +94,10 @@ snapshot of the displayed projection.
    and the exact unsigned files in it. Removing a program, searching, leaving
    the page or a new inventory takes it back.
 3. **Uninstall.** A separate button, available one second after approving so
-   that a double click can't do both. Held keys are ignored. WCleaner creates
-   one verified restore point for the whole list first. If Windows can't make
-   it, nothing starts.
+   that a double click can't do both. Held keys are ignored. If the
+   review's restore point box is ticked, WCleaner creates one verified restore
+   point for the whole list first, and nothing starts if Windows can't make it.
+   The box is off by default, remembered, and part of the approval.
 4. Programs are uninstalled one at a time through the same journaled operation
    as the CLI. One that fails is reported and the next one still runs.
    **Stop after this app** can't take back an uninstaller that has started.
@@ -117,7 +118,7 @@ Settings (including product updates and diagnostics), `Ctrl+Alt+T` opens Trace
 Logs, and `Ctrl+L` opens the monitored-install dialog. `F2` opens leftover
 review for the program in the side pane. That review traps focus and blocks
 navigation and refresh. In it, use `F3` for registry/files, `F4` for scope,
-`F6` for intensity, `F7` to toggle a row, `F8` to mark eligible items, `F9` to
+`F6` for intensity, `F7` to toggle a row, `F8` to select everything that can be removed, in both lists, `F9` to
 clear, `F10` for summary and `Esc` to back out. Approving the reviewed summary
 does not apply it.
 

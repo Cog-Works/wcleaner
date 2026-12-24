@@ -6,7 +6,7 @@
 //! Anything that cannot be proven to work without admin rights asks for them.
 use crate::registry_wide;
 use std::path::{Path, PathBuf};
-use wcleaner_core::{AccountScope, CleanupTarget, OperationPlan, ReviewedSource};
+use wcleaner_core::{AccountScope, CleanupTarget, OperationPlan, ReviewedSource, normalize_path};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
@@ -67,17 +67,45 @@ pub fn plan_needs_admin(plan: &OperationPlan) -> bool {
         || plan.targets.iter().any(target_needs_admin)
 }
 
+/// Whether only this account's or the computer's programs can own the item: it
+/// is inside the user's own profile folder or their part of the registry.
+pub fn belongs_to_current_user(target: &CleanupTarget) -> bool {
+    let CleanupTarget::ReviewedLeftover { source, .. } = target else {
+        return false;
+    };
+    match source {
+        ReviewedSource::RegistryKey { path, .. } => !registry_needs_admin(path),
+        ReviewedSource::File { path, .. } => {
+            std::env::var("USERPROFILE").is_ok_and(|profile| inside_profile(path, &profile))
+        }
+    }
+}
+
+fn inside_profile(path: &str, profile: &str) -> bool {
+    let (path, profile) = (normalize_path(path), normalize_path(profile));
+    let profile = profile.trim_end_matches('\\');
+    // A profile is at least two folders deep, such as C:\Users\name.
+    profile.contains(r":\")
+        && profile.split('\\').count() >= 3
+        && !path.split('\\').any(|part| matches!(part, "." | ".."))
+        && path != profile
+        && wcleaner_core::path_is_within_normalized(&path, profile)
+}
+
 fn target_needs_admin(target: &CleanupTarget) -> bool {
     match target {
         // One protected temporary file is not worth a prompt. It is left in
         // place and named in the report.
         CleanupTarget::JunkFile { .. } => false,
-        CleanupTarget::File { path }
-        | CleanupTarget::Directory { path }
-        | CleanupTarget::ReviewedLeftover {
+        CleanupTarget::File { path } | CleanupTarget::Directory { path } => {
+            removal_needs_admin(Path::new(path))
+        }
+        // Outside the user's own profile another account's program could own the
+        // file, and Windows shows those programs to administrators only.
+        CleanupTarget::ReviewedLeftover {
             source: ReviewedSource::File { path, .. },
             ..
-        } => removal_needs_admin(Path::new(path)),
+        } => !belongs_to_current_user(target) || removal_needs_admin(Path::new(path)),
         CleanupTarget::RegistryKey { path, .. }
         | CleanupTarget::ReviewedLeftover {
             source: ReviewedSource::RegistryKey { path, .. },
@@ -308,6 +336,24 @@ mod tests {
         assert!(plan_needs_admin(&plan(AccountScope::CurrentUser, mixed)));
         assert!(plan_needs_admin(&plan(AccountScope::CurrentUser, vec![])));
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_items_in_the_own_profile_belong_to_the_user() {
+        let me = r"C:\Users\me";
+        for (path, own) in [
+            (r"c:\users\ME\appdata\local\fixture\a.bin", true),
+            (r"C:\Users\me2\AppData\Local\fixture\a.bin", false),
+            (r"C:\Users\me\..\other\a.bin", false),
+            (r"C:\ProgramData\fixture\a.bin", false),
+            (r"D:\Games\fixture\a.bin", false),
+            (me, false),
+        ] {
+            assert_eq!(inside_profile(path, me), own, "{path}");
+        }
+        for broken in ["", r"C:\", "C:", r"C:\Users"] {
+            assert!(!inside_profile(r"C:\Users\me\a.bin", broken), "{broken}");
+        }
     }
 
     #[test]

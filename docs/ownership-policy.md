@@ -36,6 +36,8 @@ The plan names the folder or key each item was found under. Before the backup an
 
 After an item is removed, folders and keys above it that are empty are removed too, up to the program's own folder or key. Restoring the item creates them again.
 
+Without admin rights Windows does not list what other accounts installed for themselves. That is no gap for an item in the user's own profile folder or their part of the registry, which only their own or the computer's programs can own. Any other item, such as one in ProgramData, is checked by the elevated helper, which sees every account. Any other failure to read the installed programs locks the whole review.
+
 The CLI does not search this way yet. It uses the registered folder and exact display name.
 
 ## Hard exclusions and review-only outcomes

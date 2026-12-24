@@ -790,7 +790,7 @@ fn reviewed_leftover_owner_is_current(
     target: &CleanupTarget,
     discovery: &wcleaner_windows::DesktopInstallDiscovery,
 ) -> bool {
-    discovery.is_complete()
+    discovery.covers(target)
         && wcleaner_core::reviewed_owner_matches(plan, target, &discovery.entries)
 }
 
@@ -3051,7 +3051,22 @@ fn main() -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("backup vault override initialized twice"))?;
         return serve_authenticated_ipc(std::path::Path::new(&args[2]));
     }
-    anyhow::bail!("usage: wcleaner-elevated-worker --ipc SECRET_FILE [--vault VAULT_PATH]");
+    if args.len() >= 3 && args[1] == "--standby" {
+        let vault = match &args[3..] {
+            [] => None,
+            [flag, vault] if flag == "--vault" => Some(std::path::PathBuf::from(vault)),
+            _ => anyhow::bail!("unexpected standby arguments"),
+        };
+        if let Some(vault) = &vault {
+            wcleaner_backup::validate_backup_vault_path(vault)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        return wcleaner_windows::serve_standby(&args[2], vault.as_deref())
+            .map_err(|error| anyhow::anyhow!(error));
+    }
+    anyhow::bail!(
+        "usage: wcleaner-elevated-worker --ipc SECRET_FILE | --standby PIPE [--vault VAULT_PATH]"
+    );
 }
 
 /// Row-level Firefox history cleanup inside places.sqlite, with the approved
@@ -3992,6 +4007,7 @@ mod tests {
         let complete = wcleaner_windows::DesktopInstallDiscovery {
             entries: vec![entry.clone()],
             issues: Vec::new(),
+            other_accounts_unread: false,
         };
         assert!(reviewed_leftover_owner_is_current(
             &plan, &target, &complete
@@ -4000,6 +4016,7 @@ mod tests {
         let incomplete = wcleaner_windows::DesktopInstallDiscovery {
             entries: vec![entry.clone()],
             issues: vec!["uninstall registry view unavailable".into()],
+            other_accounts_unread: false,
         };
         assert!(
             !reviewed_leftover_owner_is_current(&plan, &target, &incomplete),
@@ -4009,6 +4026,7 @@ mod tests {
         let competing = wcleaner_windows::DesktopInstallDiscovery {
             entries: vec![entry.clone(), entry],
             issues: Vec::new(),
+            other_accounts_unread: false,
         };
         assert!(
             !reviewed_leftover_owner_is_current(&plan, &target, &competing),

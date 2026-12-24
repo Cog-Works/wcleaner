@@ -54,7 +54,16 @@ WCleaner separates discovery, preview, approval, execution, and recovery. GUI an
 The same helper runs every approved change, with the same approval checks. It starts with the user's own rights unless `plan_needs_admin` finds a target that strictly needs more. That check is read-only: it asks Windows whether this user could make the change.
 
 - No prompt: junk files, files and folders the user can remove and put back, the user's own registry outside the policy keys, their startup entries, browser data, Store apps and own processes.
-- Prompt: services, scheduled tasks, machine-wide registry and files, program uninstallers (a restore point comes first), free-space wipes, traced installers, changes for all users, and anything the check can't prove.
+- Prompt: services, scheduled tasks, machine-wide registry and files, program uninstallers, free-space wipes, traced installers, changes for all users, and anything the check can't prove.
+
+The desktop asks once while its window is open. The first change that needs admin rights starts a standby helper (`crates/windows/src/standby.rs`) behind the Windows prompt. Later changes reuse it:
+
+- It can only start the bundled helper for one operation. It has no other command. Each of those helpers is short-lived and checks the plan, the approval and the targets itself.
+- It talks to the window over a local pipe that accepts one connection. The window checks that the process it started is connected. The standby helper checks that the pipe belongs to a program in its own folder, and doesn't let the other side act with its rights.
+- It ends when the window closes or crashes. Nothing is stored, so the next start asks again.
+- A change that doesn't need admin rights still runs without them.
+
+This is a trade-off the owner chose over a prompt for each change: a program that can already control the WCleaner window could use the rights without a new prompt. The command line keeps asking for each operation.
 
 Backups made without admin rights go to `%LOCALAPPDATA%\WCleaner\BackupVault`. The others stay in `C:\ProgramData\WCleaner\BackupVault`, which only SYSTEM and administrators can open. The helper chooses by the rights it really has. A process with admin rights never uses the user's folder by itself, because any program of that user can write there. Backup Manager lists both when Windows lets it read them.
 

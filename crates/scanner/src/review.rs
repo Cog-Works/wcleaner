@@ -17,6 +17,7 @@ use wcleaner_core::{
 };
 
 const FOLDER: &str = "Folder · context only";
+const EMPTIED_FOLDER: &str = "Folder · removed once it is empty";
 const KEY_WITH_SUBKEYS: &str = "Key · context only";
 
 #[derive(Clone, Debug)]
@@ -46,6 +47,12 @@ pub struct Item {
 impl Item {
     pub fn selectable(&self) -> bool {
         self.target.is_some()
+    }
+
+    /// A folder that goes by itself after everything in it was removed.
+    pub fn follows_its_contents(&self) -> bool {
+        self.context == EMPTIED_FOLDER
+            && self.assessment.disposition == CandidateDisposition::Candidate
     }
 
     pub fn selected(&self) -> bool {
@@ -260,12 +267,23 @@ impl Review {
         self.uninstalled_roots = roots.iter().map(|root| normalize_path(root)).collect();
         for item in &mut self.files {
             if item.context == FOLDER {
-                item.context = "Folder · removed once it is empty";
+                item.context = EMPTIED_FOLDER;
             }
         }
         for item in &mut self.registry {
             if item.context == KEY_WITH_SUBKEYS {
                 item.context = "Key with subkeys · remove those first, then scan again";
+            }
+        }
+    }
+
+    /// Nothing in this review may be selected, for one shared reason.
+    pub fn lock(&mut self, reason: &'static str) {
+        self.approved = None;
+        for item in self.files.iter_mut().chain(&mut self.registry) {
+            item.selected = false;
+            if item.target.take().is_some() || item.follows_its_contents() {
+                item.context = reason;
             }
         }
     }

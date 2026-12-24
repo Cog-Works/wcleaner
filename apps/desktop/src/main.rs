@@ -1299,9 +1299,6 @@ fn journaled_item_error_detail(
 }
 
 /// Vendor-only uninstall execution for one precisely identified install entry.
-/// Conservative desktop policy: a system restore point is required because the
-/// GUI offers no risk-acknowledgement flag; when protection cannot be created
-/// the operation refuses with guidance rather than running unprotected.
 /// Journaled, approval-stamped process termination through the elevated
 /// worker: the same contract the CLI close paths use. Identity verification
 /// (executable path plus exact creation filetime) is re-checked inside the
@@ -1592,7 +1589,9 @@ fn execute_vendor_uninstall_entry(
         now,
         wcleaner_engine::VendorUninstallExecutionOptions {
             mode: wcleaner_engine::VendorUninstallMode::Interactive,
-            restore_point_fallback: wcleaner_engine::RestorePointFallbackPolicy::RequireVerifiedNew,
+            restore_point_fallback: restore_point_policy(
+                wcleaner_core::settings::load_settings().restore_point_before_uninstall,
+            ),
         },
     )
     .map_err(|error| vendor_engine_error(&error))?;
@@ -1600,10 +1599,19 @@ fn execute_vendor_uninstall_entry(
         .map(VendorUninstallOutcome::Completed)
 }
 
+/// Someone who asked for a restore point gets a verified one, or nothing starts.
+pub(crate) fn restore_point_policy(wanted: bool) -> wcleaner_engine::RestorePointFallbackPolicy {
+    if wanted {
+        wcleaner_engine::RestorePointFallbackPolicy::RequireVerifiedNew
+    } else {
+        wcleaner_engine::RestorePointFallbackPolicy::NotRequested
+    }
+}
+
 fn vendor_engine_error(error: &wcleaner_engine::EngineError) -> String {
     match error {
         wcleaner_engine::EngineError::RestorePointUnavailable(_) => format!(
-            "{error} - use the CLI with --allow-restore-point-unavailable only after reviewing the risks"
+            "{error} - turn on System Protection in Windows, or uninstall without a restore point"
         ),
         wcleaner_engine::EngineError::RestorePointBoundary(_) => format!(
             "{error} - fallback is not allowed because the privileged worker response was not trustworthy"
@@ -3242,6 +3250,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+
+    wcleaner_windows::ask_for_admin_once();
 
     if fixture::current().is_none() && std::env::args().any(|arg| arg == "--picker") {
         let picker_settings = wcleaner_core::settings::load_settings();

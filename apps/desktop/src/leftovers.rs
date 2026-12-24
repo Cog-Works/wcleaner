@@ -278,12 +278,13 @@ fn scan_uninstalled(
     let roots = found.roots();
     let mut notices = shorten(places.skipped);
     notices.append(&mut found.notices);
-    let complete = installed.is_complete();
+    let complete = installed.is_complete_for_current_user();
     if !complete {
         notices.push(
             "Some installed programs could not be read, so nothing can be selected. Another program could own these items."
                 .into(),
         );
+        notices.extend(installed.issues);
     }
     let mut review = Review::new(options);
     review.scan(
@@ -293,15 +294,16 @@ fn scan_uninstalled(
         token.clone(),
     );
     review.set_uninstalled_roots(roots);
+    if !complete {
+        review.lock("Owner unknown · locked");
+        return (review, notices);
+    }
     let registry = wcleaner_windows::WindowsRegistryBackupIo::default();
     review.capture_identities(
         &wcleaner_core::install_entry_identity_hash(&entry),
         |target| {
             if token.load(Ordering::Acquire) {
                 return Err("cancelled".into());
-            }
-            if !complete {
-                return Err("The owner could not be checked".into());
             }
             wcleaner_backup::reviewed::preview(target, &registry)
         },
@@ -718,9 +720,12 @@ impl DesktopExec {
                         .select(screen.tree, Some(index), !item.selected());
                 }
                 Command::SelectAll | Command::Clear => {
-                    screen
-                        .review
-                        .select(screen.tree, None, command == Command::SelectAll);
+                    // Both lists: the counter and the summary show the total.
+                    for tree in [Tree::Registry, Tree::Files] {
+                        screen
+                            .review
+                            .select(tree, None, command == Command::SelectAll);
+                    }
                 }
                 _ => return,
             }
