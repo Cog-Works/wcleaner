@@ -1,3 +1,5 @@
+import { createChangelogChart } from './changelog-chart.js';
+
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const make = (tag, className, text) => {
@@ -116,133 +118,97 @@ const count = (n) => `${n} ${n === 1 ? 'item' : 'items'}`;
   }
 }
 
-/* ---- Changelog chart ----
-   Drawn from the table in index.html, which is what people see without
-   JavaScript and what screen readers read. To update it, edit the table. */
+/* ---- Changelog ----
+   The chart and the panel below it read the list in index.html, which is what
+   people see without JavaScript. To add an update, add it to that list. */
 {
-  const table = $('#totals');
-  const plot = $('#plot');
-  const SVG = 'http://www.w3.org/2000/svg';
-  const svg = (tag, attributes, parent) => {
-    const element = document.createElementNS(SVG, tag);
-    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
-    parent?.append(element);
-    return element;
-  };
-  const days = $$('tbody tr', table).map((row) => {
-    const [tests, commits] = $$('td', row).map((cell) => Number(cell.textContent.replace(',', '')));
-    const time = $('time', row);
-    return { time: Date.parse(time.dateTime), label: time.textContent, tests, commits };
-  });
-  const releases = $$('[data-release]').map((link) => ({
-    time: Date.parse(link.dataset.release),
-    version: link.dataset.version,
-    href: link.href,
-  }));
-  const series = ['tests', 'commits'];
-  const number = new Intl.NumberFormat('en-US');
-
-  /* Monotone curve, so a running total never appears to dip between days. */
-  const curve = (points) => {
-    const slope = points.slice(1).map((p, i) => (p[1] - points[i][1]) / (p[0] - points[i][0]));
-    const tangent = points.map((_, i) => {
-      const [before, after] = [slope[i - 1], slope[i]];
-      if (before === undefined) return after;
-      if (after === undefined) return before;
-      return before * after <= 0 ? 0 : (2 * before * after) / (before + after);
-    });
-    return points.slice(1).reduce((path, p, i) => {
-      const from = points[i];
-      const third = (p[0] - from[0]) / 3;
-      return `${path}C${from[0] + third},${from[1] + third * tangent[i]} ${p[0] - third},${p[1] - third * tangent[i + 1]} ${p[0]},${p[1]}`;
-    }, `M${points[0]}`);
-  };
-
-  let show = () => {};
-  const draw = () => {
-    const width = plot.clientWidth;
-    const height = plot.clientHeight;
-    const compact = width < 560;
-    const edge = { left: 20, right: 20, top: 48, bottom: 40 };
-    const first = days[0].time;
-    const last = days.at(-1).time;
-    const highest = Math.max(...days.flatMap((day) => [day.tests, day.commits]));
-    const x = (time) => edge.left + ((time - first) / (last - first)) * (width - edge.left - edge.right);
-    const y = (value) => height - edge.bottom - (value / highest) * (height - edge.top - edge.bottom);
-
-    const chart = svg('svg', { class: 'lines', viewBox: `0 0 ${width} ${height}`, 'aria-hidden': 'true' });
-    const defs = svg('defs', {}, chart);
-    for (const name of series) {
-      const fade = svg('linearGradient', { id: `fade-${name}`, gradientUnits: 'userSpaceOnUse', x1: edge.left, x2: edge.left + width * 0.15 }, defs);
-      svg('stop', { 'stop-color': `var(--${name})`, 'stop-opacity': 0 }, fade);
-      svg('stop', { 'stop-color': `var(--${name})`, offset: 1 }, fade);
-    }
-    for (let i = 0; i <= 4; i++) {
-      const at = edge.top + ((height - edge.top - edge.bottom) * i) / 4;
-      svg('line', { class: 'grid', x1: 0, x2: width, y1: at, y2: at }, chart);
-    }
-    const every = compact ? 4 : 2;
-    days.forEach((day, i) => {
-      if ((days.length - 1 - i) % every) return;
-      const text = svg('text', { class: 'day', x: x(day.time), y: height - 12 }, chart);
-      text.textContent = day.label;
-      if (i === days.length - 1) text.style.textAnchor = 'end';
-      else if (i === 0) text.style.textAnchor = 'start';
-    });
-    for (const name of series) {
-      svg('path', { class: `line ${name}`, d: curve(days.map((day) => [x(day.time), y(day[name])])) }, chart);
-    }
-
-    const pointer = svg('g', { visibility: 'hidden' }, chart);
-    const cross = svg('line', { class: 'cross', y1: edge.top, y2: height - edge.bottom }, pointer);
-    const dots = series.map((name) => svg('circle', { class: name, r: 5 }, pointer));
-
-    const step = compact ? 26 : 34;
-    const markers = releases.map((release, i) => {
-      const above = releases.slice(0, i).filter((other) => other.time === release.time).length;
-      const link = make('a', 'release');
-      link.href = release.href;
-      link.setAttribute('aria-label', `Version ${release.version} on GitHub`);
-      link.style.left = `${x(release.time)}px`;
-      link.style.top = `${height - edge.bottom - step / 2 - above * step}px`;
-      link.append($('#tag-icon').content.cloneNode(true));
-      return link;
-    });
-
-    const tip = make('div', 'tip');
-    tip.hidden = true;
-    plot.replaceChildren(chart, ...markers, tip);
-
-    show = (clientX) => {
-      tip.hidden = clientX === undefined;
-      pointer.setAttribute('visibility', tip.hidden ? 'hidden' : 'visible');
-      if (tip.hidden) return;
-      const at = clientX - plot.getBoundingClientRect().left;
-      const day = days.reduce((best, other) => (Math.abs(x(other.time) - at) < Math.abs(x(best.time) - at) ? other : best));
-      const left = x(day.time);
-      cross.setAttribute('x1', left);
-      cross.setAttribute('x2', left);
-      dots.forEach((dot, i) => {
-        dot.setAttribute('cx', left);
-        dot.setAttribute('cy', y(day[series[i]]));
-      });
-      const rows = [[compact ? 'Tests' : 'Automated tests', day.tests], ['Commits', day.commits]].map(([name, value]) => {
-        const row = make('div', '', name);
-        row.append(make('b', '', number.format(value)));
-        return row;
-      });
-      const shipped = releases.filter((release) => release.time === day.time).map((release) => release.version).reverse();
-      tip.replaceChildren(make('strong', '', day.label), ...rows);
-      if (shipped.length) tip.append(make('em', '', `Released ${shipped.join(' and ')}`));
-      const room = width - tip.offsetWidth;
-      tip.style.left = `${Math.max(0, Math.min(room, left + 16 > room ? left - tip.offsetWidth - 16 : left + 16))}px`;
+  const list = $('#update-list');
+  const scrubber = $('#scrubber');
+  const panel = $('#update');
+  const label = $('.cursor-label', scrubber);
+  const [older, newer] = $$('.steps button', panel);
+  const updates = $$('li', list).map((item) => {
+    const time = $('time', item);
+    const link = $('a', item);
+    return {
+      time: Date.parse(time.dateTime),
+      date: time.textContent,
+      day: time.textContent.split(',')[0],
+      title: link.textContent,
+      href: link.href,
+      text: $('p', item).textContent,
     };
+  });
+  const newest = updates.length - 1;
+  let active = newest;
+
+  list.hidden = true;
+  scrubber.hidden = false;
+  panel.hidden = false;
+
+  const chart = createChangelogChart($('canvas', scrubber), updates, {
+    onCursor(x, width) {
+      const left = Math.max(0, Math.min(width - label.offsetWidth, x - label.offsetWidth / 2));
+      label.style.transform = `translateX(${left}px)`;
+    },
+  });
+
+  const show = (index) => {
+    active = index;
+    const update = updates[index];
+    const link = $('h3 a', panel);
+    $('time', panel).textContent = update.date;
+    link.textContent = update.title;
+    link.href = update.href;
+    $('div > p', panel).textContent = update.text;
+    $('b', label).textContent = update.day;
+    $('span', label).textContent = `${chart.pace(index).toFixed(1)} updates a day`;
+    // aria-disabled keeps keyboard focus when a button reaches the end.
+    older.setAttribute('aria-disabled', String(index === 0));
+    newer.setAttribute('aria-disabled', String(index === newest));
+    scrubber.setAttribute('aria-valuemax', updates.length);
+    scrubber.setAttribute('aria-valuenow', index + 1);
+    scrubber.setAttribute('aria-valuetext', `${update.date}: ${update.title}`);
+  };
+  const pick = (index) => {
+    show(Math.max(0, Math.min(newest, index)));
+    chart.move(active);
   };
 
-  plot.hidden = false;
-  table.classList.add('sr-only');
-  new ResizeObserver(draw).observe(plot);
-  plot.addEventListener('pointermove', (event) => show(event.clientX));
-  plot.addEventListener('pointerdown', (event) => show(event.clientX));
-  plot.addEventListener('pointerleave', () => show());
+  let dragging = false;
+  const scrub = (event) => {
+    const at = chart.at(event.clientX);
+    chart.move(at, true);
+    show(Math.round(at));
+  };
+  scrubber.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    scrubber.setPointerCapture(event.pointerId);
+    dragging = true;
+    scrub(event);
+  });
+  scrubber.addEventListener('pointermove', (event) => {
+    if (dragging) scrub(event);
+  });
+  for (const name of ['pointerup', 'pointercancel']) {
+    scrubber.addEventListener(name, () => {
+      dragging = false;
+      chart.move(active);
+    });
+  }
+  scrubber.addEventListener('keydown', (event) => {
+    const to = {
+      ArrowLeft: active - 1, ArrowDown: active - 1, PageDown: active - 5,
+      ArrowRight: active + 1, ArrowUp: active + 1, PageUp: active + 5,
+      Home: 0, End: newest,
+    }[event.key];
+    if (to === undefined) return;
+    event.preventDefault();
+    pick(to);
+  });
+  older.addEventListener('click', () => pick(active - 1));
+  newer.addEventListener('click', () => pick(active + 1));
+  $('#theme').addEventListener('click', chart.wake);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', chart.wake);
+  show(newest);
 }

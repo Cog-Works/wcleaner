@@ -8,7 +8,7 @@ A sun rises behind the app window, drawn only in fine dots. It appears twice: be
 
 - **One loud thing.** The halftone is the only decoration. Do not add other gradients, glows, patterns or illustrations.
 - **Show the product working.** Use a real screenshot, a working example or the real shortcuts before a picture of an idea.
-- **Orange means action.** In the page itself, orange marks the main button, a selected state, a lit key or a tool icon.
+- **Orange means action.** In the page itself, orange marks the main button, a selected state, a lit key, a tool icon or the cursor on the changelog chart.
 - **Say it plainly.** Headlines are short sentences with a full stop. Do not promise speed gains, scores or numbers we cannot show.
 
 ## Color
@@ -28,8 +28,6 @@ Values are custom properties at the top of [`site.css`](website/site.css). The d
 | Action | `--primary` | `#A83906` | `#FF7845` |
 | Text on action | `--on-primary` | `#FFFFFF` | `#101115` |
 | Focus ring | `--ring` | `#A83906` | `#FF9869` |
-| Chart, tests | `--tests` | `#A83906` | `#FF7845` |
-| Chart, commits | `--commits` | `#006972` | `#50D8E8` |
 
 Light mode uses a dark rust instead of the bright orange, because white text on the bright orange is too faint. Keep body text at a contrast of 4.5:1 or more in both themes.
 
@@ -81,7 +79,7 @@ python design/sunrise.py hero dark  # one picture
 - Sections are 168 px apart on desktop and 112 px on phones.
 - Breakpoints: 1537 px for wide screens, 1100 px for tablets, 900 px where the links in the bar go away, and 760 px for phones.
 - Corners: 8 px for buttons, 12 px for a surface inside a panel, 14 px for the bar and the app window, 18 to 20 px for large panels.
-- Prefer 1 px lines to shadows. Only the app window and the chart tooltip cast one.
+- Prefer 1 px lines to shadows. Only the app window casts one.
 
 The page runs in this order: hero and app window, example cleanup, keyboard, tools, changelog, questions, download, footer.
 
@@ -93,19 +91,19 @@ The page runs in this order: hero and app window, example cleanup, keyboard, too
 - **Example cleanup.** Follows the app's real order: choose, approve, apply, restore. Approving never applies, and changing the selection cancels an approval. Keep it true to the app.
 - **Keyboard.** Lists only shortcuts that exist in the app. Hovering, focusing or pressing one lights its keys.
 - **Tools.** Four groups of three. An icon, a name and one sentence about what you can do.
-- **Chart.** Drawn from the table and the release links in `index.html`. Edit those to update it, together with the two totals and the date range above it. Lines never dip between two days, because the numbers are running totals.
+- **Changelog chart.** The chart from [Bklit's changelog](https://bklit.com/changelog), running Bklit's own drawing code (MIT) in [`changelog-chart.js`](website/changelog-chart.js) without React. The height is the pace of updates, each dot is one update, and dust hangs where the line has yet to go. Dragging, the arrow keys or the two buttons choose the update shown below it. It reads the list in `index.html`, oldest first, so add new updates to the end of that list and change the count in the section title. List only changes people can notice, each with its real merge or release time in UTC.
 - **Questions.** Native `details` elements, one open at a time. The same text is in the structured data in the page head, so change both.
 - **Icons.** [Lucide](https://lucide.dev), 16 px with a 2 px stroke, kept as symbols at the top of `index.html`.
 
 ## Motion
 
-Short and only in response to the visitor: 150 ms for color, up to 250 ms for a change of state. Nothing plays by itself. All of it is off when the system asks for reduced motion.
+Short and only in response to the visitor: 150 ms for color, up to 250 ms for a change of state. The changelog chart is the one exception: its line draws itself when it is first seen, and its dust drifts while it is on screen. All of it is off when the system asks for reduced motion.
 
 ## Accessibility and loading
 
 - The page follows the system theme. The button in the bar overrides it and the choice is remembered.
-- All content is readable without JavaScript. The chart shows as a table, and the theme button is hidden. The example needs JavaScript to respond.
-- Everything interactive works by keyboard with a visible focus ring. The drawn keyboard and the chart lines are hidden from screen readers, which get the shortcut list and the table instead.
+- All content is readable without JavaScript. The changelog shows as a list, and the theme button is hidden. The example needs JavaScript to respond.
+- Everything interactive works by keyboard with a visible focus ring. The drawn keyboard is hidden from screen readers, which get the shortcut list instead. The changelog chart is a slider that reads out the date and title of each update.
 - No build step, frameworks, trackers or outside requests. Each visitor loads only the sunrise pictures for their theme and screen size.
 
 ## Changing the site
@@ -119,5 +117,5 @@ python -m http.server
 
 - Check both themes at 390, 820, 1440 and 2560 px.
 - New or changed pictures need their SHA-256 in [`scripts/check_source_control_chars.py`](scripts/check_source_control_chars.py).
-- After a release, update the version in the download section, the structured data, the release list and the chart.
+- After a release, update the version in the download section, the structured data and the release notes, and add the release to the changelog list.
 - Merging to `main` puts the site live through [`website.yml`](.github/workflows/website.yml).
