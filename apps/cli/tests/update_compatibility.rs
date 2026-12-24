@@ -3,9 +3,13 @@
 use std::process::Command;
 
 fn test_home() -> std::path::PathBuf {
+    // Parallel tests can read the same clock value, so the timestamp alone can
+    // hand two tests one directory and mix their settings.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::env::temp_dir().join(format!(
-        "wc-update-compat-{}-{}",
+        "wc-update-compat-{}-{}-{}",
         std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
