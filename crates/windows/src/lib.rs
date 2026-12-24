@@ -9266,6 +9266,32 @@ pub const IPC_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const IPC_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub const IPC_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 pub const IPC_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35 * 60);
+/// Backstop for operations whose duration depends on volume size, data size,
+/// or an interactive installer. A worker that exits or crashes closes the
+/// socket and is still reported immediately, so this only bounds a worker that
+/// is alive but never answers.
+pub const IPC_LONG_RUNNING_RESPONSE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How long the client waits for the worker's answer to one operation.
+/// Reporting a still-running operation as failed is worse than waiting, so
+/// every operation without its own worker-side time limit gets the long bound.
+pub fn ipc_response_timeout(operation: &wcleaner_core::PrivilegedOperation) -> std::time::Duration {
+    use wcleaner_core::PrivilegedOperation as Operation;
+    match operation {
+        Operation::WipeFreeSpace { .. }
+        | Operation::SecurelyDeletePath { .. }
+        | Operation::RunMonitoredInstallerCapture { .. }
+        | Operation::ApplyReviewedLeftover { .. }
+        | Operation::DeleteApprovedTargets { .. }
+        | Operation::QuarantineFile { .. }
+        | Operation::RestoreQuarantinedFile { .. }
+        | Operation::CleanBrowserProfileCategory { .. }
+        | Operation::BackupRegistryHives { .. }
+        | Operation::RehearseRegistryHiveRecovery { .. } => IPC_LONG_RUNNING_RESPONSE_TIMEOUT,
+        _ => IPC_RESPONSE_TIMEOUT,
+    }
+}
 
 #[derive(Debug)]
 pub enum ElevatedIpcFrameError {
@@ -9445,6 +9471,10 @@ pub enum ElevatedIpcError {
     Timeout,
     #[error("elevated worker operation outcome is unknown: {0}")]
     UnknownOutcome(String),
+    #[error(
+        "elevated worker session closed after an earlier operation with an unknown outcome; this request was not sent"
+    )]
+    SessionClosed,
 }
 
 pub struct ElevatedIpcSession {
@@ -9453,8 +9483,12 @@ pub struct ElevatedIpcSession {
     secret_path: std::path::PathBuf,
     operation_id: String,
     worker: ElevatedWorkerLaunch,
-    response_timeout: std::time::Duration,
+    /// Replaces the per-operation limit in tests.
+    response_timeout_override: Option<std::time::Duration>,
     plan_bound: bool,
+    /// Set once an exchange ends without a usable answer. A late reply could
+    /// otherwise be read as the answer to the next request.
+    closed: bool,
 }
 
 impl ElevatedIpcSession {
@@ -9467,6 +9501,23 @@ impl ElevatedIpcSession {
     }
 
     pub fn send_request(
+        &mut self,
+        request: &wcleaner_core::PrivilegedRequest,
+    ) -> Result<serde_json::Value, ElevatedIpcError> {
+        if self.closed {
+            return Err(ElevatedIpcError::SessionClosed);
+        }
+        let result = self.exchange(request);
+        if matches!(result, Err(ElevatedIpcError::UnknownOutcome(_))) {
+            // The worker finishes the operation it already started, then fails
+            // to answer on the closed socket and exits.
+            self.closed = true;
+            let _ = self.writer.shutdown(std::net::Shutdown::Both);
+        }
+        result
+    }
+
+    fn exchange(
         &mut self,
         request: &wcleaner_core::PrivilegedRequest,
     ) -> Result<serde_json::Value, ElevatedIpcError> {
@@ -9507,7 +9558,10 @@ impl ElevatedIpcSession {
                 "failed to deliver request to elevated worker ({error}); operation outcome is unknown"
             ))
         })?;
-        let read_deadline = std::time::Instant::now() + self.response_timeout;
+        let read_deadline = std::time::Instant::now()
+            + self
+                .response_timeout_override
+                .unwrap_or_else(|| ipc_response_timeout(&request.operation));
         let response =
             match read_bounded_ipc_line(&mut self.reader, IPC_MAX_FRAME_BYTES, read_deadline) {
                 Ok(Some(response)) => response,
@@ -9646,8 +9700,9 @@ pub fn launch_authenticated_worker_session(
             secret_path: secret_path.clone(),
             operation_id: plan.id.clone(),
             worker,
-            response_timeout: IPC_RESPONSE_TIMEOUT,
+            response_timeout_override: None,
             plan_bound: false,
+            closed: false,
         })
     })();
     if result.is_err() {
@@ -15197,8 +15252,9 @@ name"
             worker: ElevatedWorkerLaunch {
                 process_handle: std::ptr::null_mut(),
             },
-            response_timeout,
+            response_timeout_override: Some(response_timeout),
             plan_bound: false,
+            closed: false,
         }
     }
 
@@ -15277,6 +15333,60 @@ name"
         assert!(matches!(error, ElevatedIpcError::UnknownOutcome(_)));
         assert!(started.elapsed() < Duration::from_millis(350));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn elevated_ipc_client_never_reads_a_late_reply_as_the_next_answer() {
+        use std::io::BufReader;
+        use std::time::{Duration, Instant};
+
+        let (client, mut server) = ipc_loopback_pair();
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            read_bounded_ipc_line(&mut reader, IPC_MAX_FRAME_BYTES, deadline)
+                .unwrap()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = write_bounded_ipc_line(
+                &mut server,
+                r#"{"status":"completed","result":"late"}"#,
+                IPC_MAX_FRAME_BYTES,
+                deadline,
+            );
+            // No second request may reach the worker on this session.
+            read_bounded_ipc_line(&mut reader, IPC_MAX_FRAME_BYTES, deadline)
+        });
+        let mut session = ipc_fixture_session(client, Duration::from_millis(100));
+        let error = session.send_request(&ipc_fixture_request()).unwrap_err();
+        assert!(matches!(error, ElevatedIpcError::UnknownOutcome(_)));
+        std::thread::sleep(Duration::from_millis(400));
+        let error = session.send_request(&ipc_fixture_request()).unwrap_err();
+        assert!(matches!(error, ElevatedIpcError::SessionClosed), "{error}");
+        assert!(!matches!(handle.join().unwrap(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn unbounded_worker_operations_outlast_the_default_response_limit() {
+        let wipe = wcleaner_core::PrivilegedOperation::WipeFreeSpace {
+            operation_id: "ipc-fixture".into(),
+            drive: "X:".into(),
+            passes: 1,
+            max_fill_bytes: None,
+            min_free_bytes: 1,
+            allow_removable: false,
+        };
+        assert_eq!(
+            ipc_response_timeout(&wipe),
+            IPC_LONG_RUNNING_RESPONSE_TIMEOUT
+        );
+        // The worker stops vendor uninstallers itself after 30 minutes.
+        let vendor = wcleaner_core::PrivilegedOperation::RunVendorUninstaller {
+            operation_id: "ipc-fixture".into(),
+            stable_id: "fixture".into(),
+            prefer_quiet: false,
+        };
+        assert_eq!(ipc_response_timeout(&vendor), IPC_RESPONSE_TIMEOUT);
     }
 }
 
