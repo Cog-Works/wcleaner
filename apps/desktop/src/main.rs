@@ -1599,7 +1599,17 @@ fn execute_vendor_uninstall_entry(
         ),
         other => other.to_string(),
     })?;
-    let report = execution.vendor;
+    vendor_report_message(&execution.vendor, &entry.display_name)
+        .map(VendorUninstallOutcome::Completed)
+}
+
+/// Only `Ok` may continue to a leftover scan. Files that the vendor scheduled
+/// for removal at restart still exist until then, so a pending restart stops
+/// here even though the uninstaller itself succeeded.
+fn vendor_report_message(
+    report: &wcleaner_engine::ExecutionReport,
+    display_name: &str,
+) -> Result<String, String> {
     if report.cancelled {
         return Err("uninstall was cancelled".into());
     }
@@ -1609,10 +1619,42 @@ fn execute_vendor_uninstall_entry(
             report.failed_items
         ));
     }
-    Ok(VendorUninstallOutcome::Completed(format!(
-        "vendor uninstaller completed for {}",
-        entry.display_name
-    )))
+    if report.pending_restart {
+        return Err(format!(
+            "The uninstaller for {display_name} finished, but Windows must restart to complete it. Restart before scanning for leftovers."
+        ));
+    }
+    Ok(format!("vendor uninstaller completed for {display_name}"))
+}
+
+#[test]
+fn vendor_uninstall_pending_restart_never_continues_to_leftovers() {
+    let report = wcleaner_engine::ExecutionReport {
+        operation_id: "synthetic".into(),
+        completed_items: 1,
+        failed_items: 0,
+        cancelled: false,
+        pending_restart: false,
+    };
+    assert!(vendor_report_message(&report, "Example").is_ok());
+
+    let restart = wcleaner_engine::ExecutionReport {
+        pending_restart: true,
+        ..report.clone()
+    };
+    let message = vendor_report_message(&restart, "Example").unwrap_err();
+    assert!(message.contains("Example") && message.contains("restart"));
+
+    let cancelled = wcleaner_engine::ExecutionReport {
+        cancelled: true,
+        ..report.clone()
+    };
+    assert!(vendor_report_message(&cancelled, "Example").is_err());
+    let failed = wcleaner_engine::ExecutionReport {
+        failed_items: 1,
+        ..report
+    };
+    assert!(vendor_report_message(&failed, "Example").is_err());
 }
 
 fn completed_operation_detail(
