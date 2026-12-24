@@ -126,7 +126,6 @@ const count = (n) => `${n} ${n === 1 ? 'item' : 'items'}`;
   const scrubber = $('#scrubber');
   const panel = $('#update');
   const label = $('.cursor-label', scrubber);
-  const [older, newer] = $$('.steps button', panel);
   const updates = $$('li', list).map((item) => {
     const time = $('time', item);
     const link = $('a', item);
@@ -160,12 +159,9 @@ const count = (n) => `${n} ${n === 1 ? 'item' : 'items'}`;
     $('time', panel).textContent = update.date;
     link.textContent = update.title;
     link.href = update.href;
-    $('div > p', panel).textContent = update.text;
+    $('p', panel).textContent = update.text;
     $('b', label).textContent = update.day;
     $('span', label).textContent = `${chart.pace(index).toFixed(1)} updates a day`;
-    // aria-disabled keeps keyboard focus when a button reaches the end.
-    older.setAttribute('aria-disabled', String(index === 0));
-    newer.setAttribute('aria-disabled', String(index === newest));
     scrubber.setAttribute('aria-valuemax', updates.length);
     scrubber.setAttribute('aria-valuenow', index + 1);
     scrubber.setAttribute('aria-valuetext', `${update.date}: ${update.title}`);
@@ -187,10 +183,12 @@ const count = (n) => `${n} ${n === 1 ? 'item' : 'items'}`;
     dragging = true;
     scrub(event);
   });
+  // A mouse chooses by moving across the chart. Touch has to drag, so that
+  // scrolling the page past the chart changes nothing.
   scrubber.addEventListener('pointermove', (event) => {
-    if (dragging) scrub(event);
+    if (dragging || event.pointerType === 'mouse') scrub(event);
   });
-  for (const name of ['pointerup', 'pointercancel']) {
+  for (const name of ['pointerup', 'pointercancel', 'pointerleave']) {
     scrubber.addEventListener(name, () => {
       dragging = false;
       chart.move(active);
@@ -206,8 +204,6 @@ const count = (n) => `${n} ${n === 1 ? 'item' : 'items'}`;
     event.preventDefault();
     pick(to);
   });
-  older.addEventListener('click', () => pick(active - 1));
-  newer.addEventListener('click', () => pick(active + 1));
   $('#theme').addEventListener('click', chart.wake);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', chart.wake);
   show(newest);
