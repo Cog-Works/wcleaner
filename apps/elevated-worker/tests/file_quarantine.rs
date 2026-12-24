@@ -78,7 +78,9 @@ fn request(plan: &OperationPlan, operation: PrivilegedOperation) -> PrivilegedRe
             plan_fingerprint: plan.fingerprint(),
             account_scope: plan.account_scope.clone(),
             granted_by_sid: plan.requested_by_sid.clone(),
-            expires_epoch_seconds: ipc::now_epoch_seconds() + 300,
+            // A session accepts only one approval, so every request in it must
+            // carry the same expiry even when the clock ticks between them.
+            expires_epoch_seconds: plan.created_epoch_seconds + 300,
         },
         operation,
         executing_user_sid: plan.requested_by_sid.clone(),
