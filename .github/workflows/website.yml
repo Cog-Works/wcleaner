@@ -5,9 +5,8 @@ on:
     branches: [main]
     paths:
       - 'website/**'
-      - 'design/assets/**'
       - 'apps/desktop/src/precision/sweep.svg'
-      - 'apps/desktop/src/precision/fonts/**'
+      - 'apps/desktop/src/precision/fonts/Geist.ttf'
       - '.github/workflows/website.yml'
   workflow_dispatch:
 
@@ -31,18 +30,13 @@ jobs:
       - name: Assemble site
         run: |
           set -euo pipefail
-          mkdir -p _site/design/assets _site/apps/desktop/src/precision/fonts
+          mkdir -p _site/apps/desktop/src/precision/fonts
           cp -R website/. _site/
-          cp -R design/assets/. _site/design/assets/
           cp apps/desktop/src/precision/sweep.svg \
             _site/apps/desktop/src/precision/
-          fonts=apps/desktop/src/precision/fonts
-          cp "$fonts/Geist.ttf" "$fonts/GeistMono.ttf" \
+          cp apps/desktop/src/precision/fonts/Geist.ttf \
             _site/apps/desktop/src/precision/fonts/
-          sed -i \
-            -e 's#\.\./design/assets/#design/assets/#g' \
-            -e 's#\.\./apps/#apps/#g' \
-            _site/index.html _site/site.css
+          sed -i 's#\.\./apps/#apps/#g' _site/index.html _site/site.css
           if grep -RE --include='*.html' --include='*.css' \
             '\.\./(design|apps)/' _site; then
             echo "Unresolved parent-relative asset reference" >&2
