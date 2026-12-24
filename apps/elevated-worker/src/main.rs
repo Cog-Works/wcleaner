@@ -790,7 +790,7 @@ fn reviewed_leftover_owner_is_current(
     target: &CleanupTarget,
     discovery: &wcleaner_windows::DesktopInstallDiscovery,
 ) -> bool {
-    discovery.is_complete()
+    discovery.covers(target)
         && wcleaner_core::reviewed_owner_matches(plan, target, &discovery.entries)
 }
 
@@ -3992,6 +3992,7 @@ mod tests {
         let complete = wcleaner_windows::DesktopInstallDiscovery {
             entries: vec![entry.clone()],
             issues: Vec::new(),
+            other_accounts_unread: false,
         };
         assert!(reviewed_leftover_owner_is_current(
             &plan, &target, &complete
@@ -4000,6 +4001,7 @@ mod tests {
         let incomplete = wcleaner_windows::DesktopInstallDiscovery {
             entries: vec![entry.clone()],
             issues: vec!["uninstall registry view unavailable".into()],
+            other_accounts_unread: false,
         };
         assert!(
             !reviewed_leftover_owner_is_current(&plan, &target, &incomplete),
@@ -4009,6 +4011,7 @@ mod tests {
         let competing = wcleaner_windows::DesktopInstallDiscovery {
             entries: vec![entry.clone(), entry],
             issues: Vec::new(),
+            other_accounts_unread: false,
         };
         assert!(
             !reviewed_leftover_owner_is_current(&plan, &target, &competing),

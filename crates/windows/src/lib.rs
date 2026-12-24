@@ -10,7 +10,8 @@ use wcleaner_core::{
 };
 use wcleaner_scanner::{FileScanRoot, RegistryScanRoot};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HLOCAL, LocalFree,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HLOCAL,
+    LocalFree,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
@@ -670,11 +671,26 @@ fn test_desktop_install_fixture_path() -> Option<std::path::PathBuf> {
 pub struct DesktopInstallDiscovery {
     pub entries: Vec<InstallEntry>,
     pub issues: Vec<String>,
+    /// Windows lists what other accounts installed for themselves only to an
+    /// administrator. Without those rights this is expected, not a fault.
+    pub other_accounts_unread: bool,
 }
 
 impl DesktopInstallDiscovery {
     pub fn is_complete(&self) -> bool {
+        self.is_complete_for_current_user() && !self.other_accounts_unread
+    }
+
+    /// Everything installed for this user or for the whole computer is known.
+    /// Enough to judge items in the user's own profile and registry only.
+    pub fn is_complete_for_current_user(&self) -> bool {
         self.issues.is_empty()
+    }
+
+    /// Whether the list is complete enough to judge who owns `target`.
+    pub fn covers(&self, target: &wcleaner_core::CleanupTarget) -> bool {
+        self.is_complete()
+            || (self.is_complete_for_current_user() && elevation::belongs_to_current_user(target))
     }
 }
 
@@ -722,10 +738,11 @@ pub fn discover_desktop_installs_with_evidence()
             }
         }
     }
-    scan_msi_products(&mut entries, &mut issues);
+    let other_accounts_unread = scan_msi_products(&mut entries, &mut issues);
     Ok(DesktopInstallDiscovery {
         entries: finalize_desktop_install_entries(entries),
         issues,
+        other_accounts_unread,
     })
 }
 
@@ -1062,7 +1079,11 @@ pub fn desktop_install_discovery_from_fixture_document(
             )
         })
         .collect();
-    Ok(DesktopInstallDiscovery { entries, issues })
+    Ok(DesktopInstallDiscovery {
+        entries,
+        issues,
+        other_accounts_unread: false,
+    })
 }
 
 pub fn load_desktop_install_discovery_fixture(
@@ -1190,33 +1211,49 @@ fn stable_install_id(
     stable_hex_digest(identity.as_bytes())
 }
 
-fn scan_msi_products(entries: &mut Vec<InstallEntry>, issues: &mut Vec<String>) {
-    scan_msi_context(MSIINSTALLCONTEXT_MACHINE, None, entries, issues);
-    let all_users = w!("s-1-1-0");
-    let mut scanned_user_context = false;
+/// Returns whether Windows refused to list what other accounts installed.
+fn scan_msi_products(entries: &mut Vec<InstallEntry>, issues: &mut Vec<String>) -> bool {
+    let everyone = w!("s-1-1-0");
+    collect_msi_products(entries, issues, |context, all_users| {
+        scan_msi_context_records_detailed(context, all_users.then_some(everyone))
+    })
+}
+
+fn collect_msi_products(
+    entries: &mut Vec<InstallEntry>,
+    issues: &mut Vec<String>,
+    mut scan: impl FnMut(MSIINSTALLCONTEXT, bool) -> MsiContextRecordScan,
+) -> bool {
+    let machine = scan(MSIINSTALLCONTEXT_MACHINE, false);
+    add_msi_records(MSIINSTALLCONTEXT_MACHINE, machine, entries, issues);
+    let mut other_accounts_unread = false;
     for context in [
         MSIINSTALLCONTEXT_USERMANAGED,
         MSIINSTALLCONTEXT_USERUNMANAGED,
     ] {
-        scanned_user_context |= scan_msi_context(context, Some(all_users), entries, issues);
-    }
-    if !scanned_user_context {
-        for context in [
-            MSIINSTALLCONTEXT_USERMANAGED,
-            MSIINSTALLCONTEXT_USERUNMANAGED,
-        ] {
-            scan_msi_context(context, None, entries, issues);
+        let mut everyone = scan(context, true);
+        let denied = everyone.error_status == Some(ERROR_ACCESS_DENIED.0);
+        if denied {
+            other_accounts_unread = true;
+            everyone.error_status = None;
+        }
+        // The user's own products can be read without admin rights. A failure
+        // here is still a gap in the inventory.
+        let own = (denied || !everyone.saw_success).then(|| scan(context, false));
+        add_msi_records(context, everyone, entries, issues);
+        if let Some(own) = own {
+            add_msi_records(context, own, entries, issues);
         }
     }
+    other_accounts_unread
 }
 
-fn scan_msi_context(
+fn add_msi_records(
     context: MSIINSTALLCONTEXT,
-    user_sid: Option<PCWSTR>,
+    scan: MsiContextRecordScan,
     entries: &mut Vec<InstallEntry>,
     issues: &mut Vec<String>,
-) -> bool {
-    let scan = scan_msi_context_records_detailed(context, user_sid);
+) {
     if let Some(status) = scan.error_status {
         issues.push(format!(
             "msi enumeration unavailable for context {}: status {status}",
@@ -1237,7 +1274,6 @@ fn scan_msi_context(
             context.0
         ));
     }
-    scan.saw_success
 }
 
 struct MsiContextRecordScan {
@@ -15381,6 +15417,39 @@ name"
             matches!(&error, VendorUninstallPlanError::UnsafeCommand(message) if message.contains("redirected") || message.contains("reparse")),
             "unexpected redirected error: {error}"
         );
+    }
+
+    #[test]
+    fn a_refused_look_at_other_accounts_is_no_gap_for_this_user() {
+        let answer = |status: Option<u32>| super::MsiContextRecordScan {
+            saw_success: false,
+            records: vec![],
+            error_status: status,
+        };
+        let denied = Some(super::ERROR_ACCESS_DENIED.0);
+        for (everyone, own, unread, gaps) in [
+            (None, None, false, 0),
+            (denied, None, true, 0),
+            // The user's own products are unreadable too.
+            (denied, denied, true, 2),
+            // Any other failure is still a gap.
+            (Some(1610), None, false, 2),
+        ] {
+            let mut issues = vec![];
+            let found = super::collect_msi_products(&mut vec![], &mut issues, |context, all| {
+                answer(match (context, all) {
+                    (super::MSIINSTALLCONTEXT_MACHINE, _) => None,
+                    (_, true) => everyone,
+                    (_, false) => own,
+                })
+            });
+            assert_eq!((found, issues.len()), (unread, gaps), "{issues:?}");
+        }
+        let mut issues = vec![];
+        super::collect_msi_products(&mut vec![], &mut issues, |context, _| {
+            answer(denied.filter(|_| context == super::MSIINSTALLCONTEXT_MACHINE))
+        });
+        assert_eq!(issues.len(), 1, "the computer's own list must be readable");
     }
 
     #[test]

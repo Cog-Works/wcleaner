@@ -114,7 +114,7 @@ Settings (including product updates and diagnostics), `Ctrl+Alt+T` opens Trace
 Logs, and `Ctrl+L` opens the monitored-install dialog. `F2` opens leftover
 review for the program in the side pane. That review traps focus and blocks
 navigation and refresh. In it, use `F3` for registry/files, `F4` for scope,
-`F6` for intensity, `F7` to toggle a row, `F8` to mark eligible items, `F9` to
+`F6` for intensity, `F7` to toggle a row, `F8` to select everything that can be removed, in both lists, `F9` to
 clear, `F10` for summary and `Esc` to back out. Approving the reviewed summary
 does not apply it.
 

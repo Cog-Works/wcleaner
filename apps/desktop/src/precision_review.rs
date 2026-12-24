@@ -163,6 +163,9 @@ fn disposition(item: &Item, language: &str) -> &'static str {
         }
         return phrase(language, "Eligible", "Auswählbar");
     }
+    if item.follows_its_contents() {
+        return phrase(language, "Goes when empty", "Entfällt, wenn leer");
+    }
     for r in &item.assessment.reasons {
         match r {
             ProtectedRoot | UserData | RedirectedPath => {
@@ -782,6 +785,18 @@ impl Panel<'_> {
             )
     }
 
+    fn all_items(&self) -> impl Iterator<Item = &Item> {
+        let review = &self.screen.review;
+        review
+            .items(Tree::Registry)
+            .iter()
+            .chain(review.items(Tree::Files))
+    }
+
+    fn nothing_to_select(&self) -> bool {
+        self.all_items().next().is_some() && !self.all_items().any(Item::selectable)
+    }
+
     fn tree(&self, mut list: View) -> View {
         let s = self.screen;
         let c = colors();
@@ -823,6 +838,21 @@ impl Panel<'_> {
             return list
                 .child(self.bind(action(self.tr("Rescan", "Erneut suchen")), Command::Rescan));
         }
+        if self.nothing_to_select() {
+            list = list.child(
+                caption(
+                    self.tr(
+                        "Nothing can be selected. Each row says why it is locked, and the scan notes have the details.",
+                        "Nichts ist auswählbar. Der Grund steht in jeder Zeile, Einzelheiten stehen in den Suchhinweisen.",
+                    ),
+                    14.,
+                    c.secondary,
+                )
+                .w_full()
+                .text_wrap(true)
+                .mb(space::RELATED),
+            );
+        }
         let start = s.cursor / TREE_PAGE * TREE_PAGE;
         if items.len() > TREE_PAGE {
             list = list.child(
@@ -856,6 +886,8 @@ impl Panel<'_> {
                 mark = mark.child(icon("check", c.on_accent(), 14.));
             }
             mark
+        } else if item.follows_its_contents() {
+            icon("folder", c.muted, 16.)
         } else {
             icon("lock-keyhole", c.caution, 16.)
         };
@@ -903,6 +935,8 @@ impl Panel<'_> {
             );
         let (ink, bg) = if eligible {
             (c.safe, c.safe_soft)
+        } else if item.follows_its_contents() {
+            (c.secondary, c.elevated)
         } else {
             (c.caution, c.caution_soft)
         };
@@ -1238,8 +1272,7 @@ impl Panel<'_> {
                 Command::Summary,
             ));
         } else {
-            let items = s.review.items(s.tree);
-            if items.iter().any(|i| i.selected()) {
+            if self.all_items().any(Item::selected) {
                 buttons = buttons.child(self.bind(
                     action(self.tr("Clear (F9)", "Abwählen (F9)")),
                     Command::Clear,
@@ -1247,23 +1280,23 @@ impl Panel<'_> {
             }
             buttons = buttons.child(
                 self.bind(
-                    control(self.tr("Select Eligible (F8)", "Auswählbare (F8)"), false)
+                    control(self.tr("Select all (F8)", "Alle auswählen (F8)"), false)
                         .id("review-select-all")
                         .child(icon("list-checks", c.primary, 17.))
                         .child(
                             caption(
-                                self.tr("Select eligible   F8", "Auswählbare   F8"),
+                                self.tr("Select all   F8", "Alle auswählen   F8"),
                                 14.,
                                 c.primary,
                             )
                             .font_weight(600),
                         )
-                        .disabled(!items.iter().any(|i| i.selectable() && !i.selected())),
+                        .disabled(!self.all_items().any(|i| i.selectable() && !i.selected())),
                     Command::SelectAll,
                 )
                 .tooltip(self.tr(
-                    "Select every eligible item in this tree only (F8).",
-                    "Alle zulässigen Einträge der aktuellen Ansicht auswählen (F8).",
+                    "Select every registry key and file that can be removed (F8).",
+                    "Alle Registrierungsschlüssel und Dateien auswählen, die entfernt werden können (F8).",
                 )),
             );
         }
@@ -1467,6 +1500,61 @@ mod tests {
         ));
         review.select(Tree::Registry, Some(1), true);
         assert!(review.approved(101).is_none());
+    }
+
+    #[test]
+    fn an_uninstalled_programs_files_can_all_be_selected_and_a_lock_stops_that() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("fixture-updater");
+        std::fs::create_dir_all(root.join("pending")).unwrap();
+        for file in ["a.bin", "pending/b.bin"] {
+            std::fs::write(root.join(file), b"synthetic").unwrap();
+        }
+        let mut review = Review::new(ReviewOptions {
+            scope: AccountScope::CurrentUser,
+            intensity: ScanIntensity::Moderate,
+            exclusions: vec![],
+        });
+        review.scan(
+            vec![wcleaner_scanner::FileScanRoot {
+                path: root.clone(),
+                evidence: vec![OwnershipEvidence {
+                    kind: EvidenceKind::DisplayName,
+                    confidence: Confidence::Medium,
+                    detail: "Synthetic name".into(),
+                }],
+                similar_name_only: false,
+                shared_dependency: false,
+            }],
+            vec![],
+            &Provider,
+            Arc::default(),
+        );
+        review.set_uninstalled_roots(vec![root.to_string_lossy().into_owned()]);
+        let items = review.items(Tree::Files);
+        let (files, folders): (Vec<_>, Vec<_>) = items.iter().partition(|i| i.selectable());
+        assert_eq!((files.len(), folders.len()), (2, 2));
+        for folder in folders {
+            assert!(folder.follows_its_contents());
+            assert_eq!(disposition(folder, "en"), "Goes when empty");
+        }
+        review.select(Tree::Files, None, true);
+        assert_eq!(
+            review
+                .items(Tree::Files)
+                .iter()
+                .filter(|i| i.selected())
+                .count(),
+            2
+        );
+
+        review.lock("Owner unknown · locked");
+        review.select(Tree::Files, None, true);
+        for item in review.items(Tree::Files) {
+            assert!(!item.selectable() && !item.selected());
+            assert!(subtitle(item).starts_with("Owner unknown · locked"));
+            assert_eq!(disposition(item, "en"), "Review only");
+        }
     }
 
     #[test]
