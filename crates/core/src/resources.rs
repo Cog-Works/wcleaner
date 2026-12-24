@@ -79,6 +79,18 @@ const EN: &[(&str, &str)] = &[
     ("programs.sort-descending", "Descending"),
     ("action.confirm-uninstall", "Confirm uninstall"),
     (
+        "action.confirm-unsigned-uninstall",
+        "Run unsigned uninstaller",
+    ),
+    (
+        "programs.unsigned-found",
+        "The uninstaller for {} was not started, because it has no digital signature. Choose Uninstall again to review and continue.",
+    ),
+    (
+        "programs.unsigned-armed",
+        "The uninstaller for {} has no digital signature, so Windows cannot confirm who made it. Continue only if you trust this program.",
+    ),
+    (
         "programs.running-vendor-uninstall",
         "Running vendor uninstaller for {}...",
     ),
@@ -635,6 +647,10 @@ Matches: {} (ambiguous)",
         "Press U again to confirm uninstalling {}",
     ),
     (
+        "picker.confirm-unsigned-uninstall",
+        "The uninstaller for {} has no digital signature, so Windows cannot confirm who made it. Press U again to run it anyway",
+    ),
+    (
         "picker.confirm-forced",
         "Press F again to confirm forced removal of {} ({})",
     ),
@@ -737,6 +753,18 @@ const DE: &[(&str, &str)] = &[
     ("programs.sort-ascending", "Aufsteigend"),
     ("programs.sort-descending", "Absteigend"),
     ("action.confirm-uninstall", "Deinstallation bestätigen"),
+    (
+        "action.confirm-unsigned-uninstall",
+        "Unsigniertes Programm ausführen",
+    ),
+    (
+        "programs.unsigned-found",
+        "Das Deinstallationsprogramm für {} wurde nicht gestartet, weil es keine digitale Signatur hat. Wählen Sie erneut Deinstallieren, um dies zu prüfen und fortzufahren.",
+    ),
+    (
+        "programs.unsigned-armed",
+        "Das Deinstallationsprogramm für {} hat keine digitale Signatur. Windows kann den Hersteller daher nicht bestätigen. Fahren Sie nur fort, wenn Sie diesem Programm vertrauen.",
+    ),
     (
         "programs.running-vendor-uninstall",
         "Hersteller-Deinstallationsprogramm für {} wird ausgeführt...",
@@ -1343,6 +1371,10 @@ Treffer: {} (mehrdeutig)",
     (
         "picker.confirm-uninstall",
         "Zum Bestätigen der Deinstallation von {} erneut U drücken",
+    ),
+    (
+        "picker.confirm-unsigned-uninstall",
+        "Das Deinstallationsprogramm für {} hat keine digitale Signatur. Windows kann den Hersteller daher nicht bestätigen. Zum Ausführen erneut U drücken",
     ),
     (
         "picker.confirm-forced",

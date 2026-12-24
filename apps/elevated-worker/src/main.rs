@@ -296,11 +296,6 @@ fn spawn_vendor_child(
 ) -> Result<(std::process::Child, Option<JobProcessObservation>), String> {
     use std::os::windows::process::CommandExt as _;
 
-    // Unit tests launch the host PowerShell as a synthetic vendor executable;
-    // some CI images only expose a catalog-signed host binary that the embedded
-    // Authenticode check rejects. Production (non-test) worker builds always
-    // revalidate the exact approved executable and publisher signature.
-    #[cfg(not(test))]
     wcleaner_windows::revalidate_vendor_uninstall_invocation(invocation)?;
     let job = observe_process_tree.then(create_vendor_job).flatten();
     let mut command = std::process::Command::new(&invocation.program);
@@ -2504,6 +2499,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                     CleanupTarget::InstallEntry {
                         stable_id: approved_stable_id,
                         expected_identity_sha256,
+                        ..
                     } if approved_stable_id == stable_id => {
                         Some((approved_stable_id.clone(), expected_identity_sha256.clone()))
                     }
@@ -2540,7 +2536,20 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             resolution.and_then(|invocations| {
                 let mut results = Vec::new();
                 let mut stopped_after_failure = false;
-                for invocation in invocations {
+                for mut invocation in invocations {
+                    // Consent to an unsigned uninstaller comes only from the
+                    // approved plan, never from fresh resolution.
+                    invocation.approved_unsigned_sha256 =
+                        request.plan.targets.iter().find_map(|target| match target {
+                            CleanupTarget::InstallEntry {
+                                stable_id,
+                                approved_unsigned_sha256,
+                                ..
+                            } if *stable_id == invocation.stable_id => {
+                                approved_unsigned_sha256.clone()
+                            }
+                            _ => None,
+                        });
                     if forced_msi {
                         validate_forced_msi_installation_context(&invocation)?;
                     }
@@ -2745,19 +2754,68 @@ const IPC_HANDSHAKE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::fr
 const IPC_REQUEST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const IPC_RESPONSE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Shortens long lists and strings so a finished operation's outcome still
+/// fits in one frame. Object keys and scalar values, including `status`,
+/// backup ids and `cancelled`, are kept.
+fn shorten_ipc_value(value: &serde_json::Value, max_items: usize) -> serde_json::Value {
+    const MAX_STRING_CHARS: usize = 4096;
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .take(max_items)
+            .map(|item| shorten_ipc_value(item, max_items))
+            .collect(),
+        serde_json::Value::Object(object) => object
+            .iter()
+            .map(|(key, item)| (key.clone(), shorten_ipc_value(item, max_items)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        serde_json::Value::String(text) => text
+            .chars()
+            .take(MAX_STRING_CHARS)
+            .collect::<String>()
+            .into(),
+        other => other.clone(),
+    }
+}
+
+/// Encodes a response within the frame limit. The operation has already run by
+/// now, so an oversized report must keep its real status: answering "rejected"
+/// would record completed changes as if nothing had happened.
+fn bounded_ipc_response(value: &serde_json::Value, max_bytes: usize) -> anyhow::Result<String> {
+    let line = serde_json::to_string(value).context("failed to encode IPC response")?;
+    if line.len() <= max_bytes {
+        return Ok(line);
+    }
+    for max_items in [1000, 100, 10, 0] {
+        let mut shortened = shorten_ipc_value(value, max_items);
+        if let Some(object) = shortened.as_object_mut() {
+            object.insert("response_shortened".into(), true.into());
+        }
+        let line = serde_json::to_string(&shortened).context("failed to encode IPC response")?;
+        if line.len() <= max_bytes {
+            return Ok(line);
+        }
+    }
+    let mut minimal = serde_json::json!({
+        "status": value.get("status").cloned().unwrap_or(serde_json::Value::Null),
+        "detail": "the operation finished, but its report exceeded the IPC frame limit and was omitted",
+        "response_shortened": true,
+    });
+    for pointer in ["/cancelled", "/result/cancelled"] {
+        if value.pointer(pointer) == Some(&serde_json::Value::Bool(true)) {
+            minimal["cancelled"] = true.into();
+        }
+    }
+    Ok(minimal.to_string())
+}
+
 fn write_ipc_response(
     writer: &mut TcpStream,
     value: &serde_json::Value,
     deadline: std::time::Instant,
 ) -> anyhow::Result<()> {
-    let mut line = serde_json::to_string(value).context("failed to encode IPC response")?;
-    if line.len() > wcleaner_windows::IPC_MAX_FRAME_BYTES {
-        line = serde_json::json!({
-            "status": "rejected",
-            "detail": "IPC response exceeded the bounded frame limit"
-        })
-        .to_string();
-    }
+    let line = bounded_ipc_response(value, wcleaner_windows::IPC_MAX_FRAME_BYTES)?;
     wcleaner_windows::write_bounded_ipc_line(
         writer,
         &line,
@@ -3168,35 +3226,95 @@ fn sqlite_companion_sidecar_exists(path: &std::path::Path) -> bool {
         .any(|suffix| parent.join(format!("{file_name}{suffix}")).exists())
 }
 
-fn require_multifile_crash_atomic_journal(
+fn set_sqlite_journal_mode(
     connection: &rusqlite::Connection,
+    schema: &str,
+    mode: &str,
+) -> Result<(), String> {
+    let actual: String = connection
+        .query_row(&format!("PRAGMA {schema}.journal_mode={mode}"), [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| error.to_string())?;
+    if actual.eq_ignore_ascii_case(mode) {
+        Ok(())
+    } else {
+        Err(format!("journal mode stayed {actual}"))
+    }
+}
+
+/// Holds the Firefox databases in rollback-journal mode for one transaction
+/// and returns them to WAL when dropped. Firefox also selects WAL itself each
+/// time it opens them, so a failed return is harmless.
+struct FirefoxRollbackJournal<'connection> {
+    connection: &'connection rusqlite::Connection,
+    restore_wal: Vec<&'static str>,
+}
+
+impl Drop for FirefoxRollbackJournal<'_> {
+    fn drop(&mut self) {
+        for schema in &self.restore_wal {
+            let _ = set_sqlite_journal_mode(self.connection, schema, "wal");
+        }
+    }
+}
+
+/// Make one transaction across places.sqlite and favicons.sqlite atomic across
+/// a crash. SQLite guarantees that only with rollback journals, through a
+/// super-journal; in WAL mode, which Firefox uses, each file commits on its
+/// own. So checkpoint both files and switch them to rollback journals first.
+fn require_multifile_crash_atomic_journal<'connection>(
+    connection: &'connection rusqlite::Connection,
     places_path: &std::path::Path,
     favicons_path: Option<&std::path::Path>,
-) -> Result<(), String> {
+) -> Result<Option<FirefoxRollbackJournal<'connection>>, String> {
     let Some(favicons_path) = favicons_path else {
-        return Ok(());
+        return Ok(None);
     };
+    // Take and release the write lock on both files, so that a file in use
+    // elsewhere is a refusal before either file changes.
+    connection
+        .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+        .map_err(|error| {
+            format!(
+                "Firefox databases are in use; close Firefox and retry; no rows mutated: {error}"
+            )
+        })?;
+    let mut journal = FirefoxRollbackJournal {
+        connection,
+        restore_wal: Vec::new(),
+    };
+    for (schema, name) in [("main", "places.sqlite"), ("favicons", "favicons.sqlite")] {
+        let mode: String = connection
+            .query_row(&format!("PRAGMA {schema}.journal_mode"), [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| {
+                format!("{name} journal mode unavailable; no rows mutated: {error}")
+            })?;
+        if mode.eq_ignore_ascii_case("wal") {
+            set_sqlite_journal_mode(connection, schema, "delete").map_err(|error| {
+                format!("{name} could not leave WAL mode; close Firefox and retry; no rows mutated: {error}")
+            })?;
+            journal.restore_wal.push(schema);
+        } else if !["delete", "truncate", "persist"]
+            .iter()
+            .any(|durable| mode.eq_ignore_ascii_case(durable))
+        {
+            return Err(format!(
+                "Firefox multi-file cleanup refused: {name} uses journal mode {mode}, which cannot recover from a crash; no rows mutated"
+            ));
+        }
+    }
     if sqlite_companion_sidecar_exists(places_path)
         || sqlite_companion_sidecar_exists(favicons_path)
     {
         return Err(
-            "Firefox multi-file cleanup refused: a SQLite WAL/journal sidecar exists beside places.sqlite or favicons.sqlite; close Firefox and reconcile the database pair before retrying"
+            "Firefox multi-file cleanup refused: a SQLite WAL/journal sidecar exists beside places.sqlite or favicons.sqlite; open and close Firefox cleanly before retrying; no rows mutated"
                 .into(),
         );
     }
-    let places_mode: String = connection
-        .query_row("PRAGMA main.journal_mode", [], |row| row.get(0))
-        .map_err(|error| format!("places.sqlite journal mode unavailable: {error}"))?;
-    let favicons_mode: String = connection
-        .query_row("PRAGMA favicons.journal_mode", [], |row| row.get(0))
-        .map_err(|error| format!("favicons.sqlite journal mode unavailable: {error}"))?;
-    if places_mode.eq_ignore_ascii_case("wal") || favicons_mode.eq_ignore_ascii_case("wal") {
-        return Err(
-            "Firefox multi-file cleanup refused: places.sqlite and favicons.sqlite use SQLite WAL, where one transaction cannot guarantee crash consistency across both files; close Firefox and use single-file recovery rather than cross-file row deletion"
-                .into(),
-        );
-    }
-    Ok(())
+    Ok(Some(journal))
 }
 
 fn clean_firefox_places_history_rows(
@@ -3324,7 +3442,9 @@ fn clean_firefox_places_history_rows(
         None
     };
     let favicons_enabled = favicons_columns_by_table.is_some();
-    require_multifile_crash_atomic_journal(&connection, database_path, favicons_database_path)?;
+    // Declared before the transaction, so it is dropped after it ends.
+    let _rollback_journal =
+        require_multifile_crash_atomic_journal(&connection, database_path, favicons_database_path)?;
 
     let transaction = connection.unchecked_transaction().map_err(|error| {
         format!("Firefox database transaction failed; no rows mutated: {error}")
@@ -3670,6 +3790,7 @@ mod tests {
             msi_product_code: None,
             quiet_command: false,
             executable,
+            approved_unsigned_sha256: None,
         }
     }
 
@@ -3871,6 +3992,41 @@ mod tests {
     }
 
     #[test]
+    fn oversized_ipc_response_keeps_the_finished_outcome() {
+        let small = serde_json::json!({"status": "completed", "result": {"items": [1, 2]}});
+        assert_eq!(
+            bounded_ipc_response(&small, 4096).unwrap(),
+            small.to_string()
+        );
+
+        let entries = (0..5000)
+            .map(|index| serde_json::json!({"path": format!("C:/fixture/{index}")}))
+            .collect::<Vec<_>>();
+        let large = serde_json::json!({
+            "status": "completed",
+            "result": {"file_backup": {"backup_id": "backup-1", "entries": entries}},
+        });
+        let line = bounded_ipc_response(&large, 4096).unwrap();
+        assert!(line.len() <= 4096);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["status"], "completed");
+        assert_eq!(value["response_shortened"], true);
+        assert_eq!(value["result"]["file_backup"]["backup_id"], "backup-1");
+
+        let wide = (0..500)
+            .map(|index| (format!("key-{index}"), serde_json::json!("x".repeat(50))))
+            .collect::<serde_json::Map<_, _>>();
+        let failed = serde_json::json!({
+            "status": "failed", "result": {"cancelled": true, "wide": wide},
+        });
+        let line = bounded_ipc_response(&failed, 1024).unwrap();
+        assert!(line.len() <= 1024);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["status"], "failed");
+        assert_eq!(value["cancelled"], true);
+    }
+
+    #[test]
     fn ipc_server_rejects_bad_secret_and_malformed_requests() {
         use std::io::{BufReader, Write as _};
 
@@ -4011,55 +4167,82 @@ mod tests {
         }
     }
 
-    #[test]
-    fn firefox_multifile_wal_and_sidecars_are_refused() {
-        let temp = tempfile::tempdir().unwrap();
-        let places = temp.path().join("places.sqlite");
-        let favicons = temp.path().join("favicons.sqlite");
-        {
-            let connection = rusqlite::Connection::open(&places).unwrap();
+    fn firefox_pair_fixture(
+        directory: &std::path::Path,
+        mode: &str,
+    ) -> (rusqlite::Connection, std::path::PathBuf, std::path::PathBuf) {
+        let places = directory.join("places.sqlite");
+        let favicons = directory.join("favicons.sqlite");
+        for path in [&places, &favicons] {
+            let connection = rusqlite::Connection::open(path).unwrap();
+            set_sqlite_journal_mode(&connection, "main", mode).unwrap();
             connection
-                .execute_batch("PRAGMA journal_mode=WAL;")
-                .unwrap();
-            let connection = rusqlite::Connection::open(&favicons).unwrap();
-            connection
-                .execute_batch("PRAGMA journal_mode=WAL;")
+                .execute_batch("CREATE TABLE fixture(id INTEGER); INSERT INTO fixture VALUES (1);")
                 .unwrap();
         }
         let connection = rusqlite::Connection::open(&places).unwrap();
-        let escaped = favicons.display().to_string().replace('\'', "''");
         connection
-            .execute_batch(&format!("ATTACH DATABASE '{escaped}' AS favicons"))
+            .execute(
+                "ATTACH DATABASE ?1 AS favicons",
+                [favicons.to_str().unwrap()],
+            )
             .unwrap();
-        let error = require_multifile_crash_atomic_journal(&connection, &places, Some(&favicons))
-            .unwrap_err();
-        assert!(
-            error.contains("WAL") || error.contains("sidecar"),
-            "{error}"
-        );
+        (connection, places, favicons)
+    }
+
+    fn firefox_journal_modes(connection: &rusqlite::Connection) -> [String; 2] {
+        ["main", "favicons"].map(|schema| {
+            connection
+                .query_row(&format!("PRAGMA {schema}.journal_mode"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        })
     }
 
     #[test]
-    fn firefox_multifile_rollback_journal_is_accepted() {
+    fn firefox_multifile_wal_uses_a_rollback_journal_then_returns_to_wal() {
         let temp = tempfile::tempdir().unwrap();
-        let places = temp.path().join("places.sqlite");
-        let favicons = temp.path().join("favicons.sqlite");
-        {
-            let connection = rusqlite::Connection::open(&places).unwrap();
-            connection
-                .execute_batch("PRAGMA journal_mode=DELETE;")
-                .unwrap();
-            let connection = rusqlite::Connection::open(&favicons).unwrap();
-            connection
-                .execute_batch("PRAGMA journal_mode=DELETE;")
-                .unwrap();
-        }
-        let connection = rusqlite::Connection::open(&places).unwrap();
-        let escaped = favicons.display().to_string().replace('\'', "''");
+        let (connection, places, favicons) = firefox_pair_fixture(temp.path(), "wal");
+        assert_eq!(firefox_journal_modes(&connection), ["wal", "wal"]);
+        let journal =
+            require_multifile_crash_atomic_journal(&connection, &places, Some(&favicons)).unwrap();
+        assert_eq!(firefox_journal_modes(&connection), ["delete", "delete"]);
         connection
-            .execute_batch(&format!("ATTACH DATABASE '{escaped}' AS favicons"))
+            .execute_batch("BEGIN; DELETE FROM main.fixture; DELETE FROM favicons.fixture; COMMIT;")
             .unwrap();
-        require_multifile_crash_atomic_journal(&connection, &places, Some(&favicons)).unwrap();
+        drop(journal);
+        assert_eq!(firefox_journal_modes(&connection), ["wal", "wal"]);
+    }
+
+    #[test]
+    fn firefox_multifile_rollback_journal_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let (connection, places, favicons) = firefox_pair_fixture(temp.path(), "delete");
+        drop(
+            require_multifile_crash_atomic_journal(&connection, &places, Some(&favicons)).unwrap(),
+        );
+        assert_eq!(firefox_journal_modes(&connection), ["delete", "delete"]);
+    }
+
+    #[test]
+    fn firefox_multifile_database_in_use_is_refused_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let (connection, places, favicons) = firefox_pair_fixture(temp.path(), "wal");
+        connection
+            .busy_timeout(std::time::Duration::from_millis(10))
+            .unwrap();
+        // An open reader blocks leaving WAL mode; a writer blocks earlier.
+        for hold in ["BEGIN; SELECT * FROM fixture;", "BEGIN IMMEDIATE;"] {
+            let other = rusqlite::Connection::open(&favicons).unwrap();
+            other.execute_batch(hold).unwrap();
+            let error =
+                require_multifile_crash_atomic_journal(&connection, &places, Some(&favicons))
+                    .err()
+                    .expect("a database in use must be refused");
+            assert!(error.contains("no rows mutated"), "{error}");
+            assert_eq!(firefox_journal_modes(&connection), ["wal", "wal"]);
+        }
     }
 
     #[test]

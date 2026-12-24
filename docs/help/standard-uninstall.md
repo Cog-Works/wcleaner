@@ -35,6 +35,8 @@ Omitting `--approve` stops before mutation. The workflow revalidates the target,
 
 Do not add `--approve-automatic-cleanup` unless you reviewed the exact automatic cleanup targets in the preview. Manual-review, protected, shared, redirected, or ambiguous items are not cleanup consent.
 
+If the uninstaller has no digital signature, the command stops before starting anything, because Windows cannot confirm who made it. If you trust the program, repeat the command with `--allow-unsigned-uninstaller`. The desktop app asks for a second confirmation instead. An uninstaller whose signature is present but bad is always refused.
+
 ## 4. If the operation is interrupted
 
 Do not repeat the uninstall blindly. Reconcile the same history database first:

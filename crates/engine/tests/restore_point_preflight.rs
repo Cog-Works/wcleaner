@@ -44,6 +44,7 @@ fn plan(id: &str) -> OperationPlan {
         targets: vec![CleanupTarget::InstallEntry {
             stable_id: "synthetic-install".into(),
             expected_identity_sha256: "synthetic-identity".into(),
+            approved_unsigned_sha256: None,
         }],
         requested_by_sid: "S-1-5-synthetic-user".into(),
         created_epoch_seconds: 1,

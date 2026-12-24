@@ -893,6 +893,7 @@ struct DesktopExec {
     inventory_view: Signal<wcleaner_core::inventory_view::InventoryViewState>,
     status: Signal<String>,
     running: Signal<bool>,
+    unsigned_uninstall: Signal<Option<programs::UnsignedUninstall>>,
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
 }
 
@@ -1362,10 +1363,11 @@ pub(crate) fn execute_journaled_process_termination(
 /// automatic cleanup candidates exactly as the CLI forced-scan workflow
 /// does, and executes them through the same shared engine path with a
 /// typed plan recorded in the operation journal. Never a shell-out.
+/// The second value says why files were left out when the scan was incomplete.
 pub(crate) fn forced_scan_targets(
     entry: &InstallEntry,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> Vec<wcleaner_core::CleanupTarget> {
+) -> (Vec<wcleaner_core::CleanupTarget>, Option<String>) {
     let file_roots = wcleaner_windows::file_scan_roots_for_install(entry);
     let registry_roots = wcleaner_windows::registry_scan_roots_for_install(entry);
     let intensity = wcleaner_core::ScanIntensity::Safe;
@@ -1394,7 +1396,10 @@ pub(crate) fn forced_scan_targets(
             },
         )
     };
-    wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report)
+    (
+        wcleaner_scanner::automatic_cleanup_targets(&file_report, &registry_report),
+        wcleaner_scanner::file_cleanup_withheld_reason(&file_report),
+    )
 }
 
 /// Open one read-only history snapshot for a background poll task.
@@ -1422,7 +1427,7 @@ pub(crate) fn execute_journaled_forced_removal(
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     operation_id_slot: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 ) -> Result<String, String> {
-    let targets = forced_scan_targets(entry, None);
+    let (targets, files_withheld) = forced_scan_targets(entry, None);
     let actual_fingerprint = wcleaner_core::cleanup_target_set_fingerprint(&targets);
     if actual_fingerprint != reviewed_fingerprint {
         return Err(format!(
@@ -1430,7 +1435,8 @@ pub(crate) fn execute_journaled_forced_removal(
         ));
     }
     if targets.is_empty() {
-        return Err("no automatic cleanup candidates — nothing safe to remove".into());
+        return Err(files_withheld
+            .unwrap_or_else(|| "no automatic cleanup candidates — nothing safe to remove".into()));
     }
     let user_sid = wcleaner_windows::current_user_sid()
         .ok_or_else(|| "current user SID unavailable".to_string())?;
@@ -1508,9 +1514,36 @@ pub(crate) fn execute_journaled_forced_removal(
     ))
 }
 
-fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String> {
+#[derive(Clone)]
+enum VendorUninstallOutcome {
+    Completed(String),
+    /// Nothing was started: the uninstaller has no digital signature and the
+    /// user has not yet approved this exact file.
+    UnsignedNeedsApproval {
+        sha256: String,
+    },
+}
+
+fn execute_vendor_uninstall_entry(
+    entry: &InstallEntry,
+    approved_unsigned_sha256: Option<&str>,
+) -> Result<VendorUninstallOutcome, String> {
     if entry.uninstall_command.is_none() && entry.quiet_uninstall_command.is_none() {
         return Err("entry has no uninstall command; use forced removal analysis instead".into());
+    }
+    let unsigned_sha256 = wcleaner_windows::resolve_vendor_uninstall_invocation(
+        std::slice::from_ref(entry),
+        &entry.stable_id,
+    )
+    .map_err(|error| error.to_string())?
+    .unsigned_sha256()
+    .map(str::to_owned);
+    if let Some(sha256) = &unsigned_sha256
+        && approved_unsigned_sha256 != Some(sha256.as_str())
+    {
+        return Ok(VendorUninstallOutcome::UnsignedNeedsApproval {
+            sha256: sha256.clone(),
+        });
     }
     let user_sid = wcleaner_windows::current_user_sid()
         .ok_or_else(|| "current user SID unavailable".to_string())?;
@@ -1518,7 +1551,7 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
         .as_secs();
-    let target = wcleaner_core::install_entry_cleanup_target(entry);
+    let target = wcleaner_core::install_entry_target_allowing_unsigned(entry, unsigned_sha256);
     let plan = wcleaner_core::OperationPlan {
         id: format!(
             "desktop-vendor-uninstall-{}",
@@ -1566,13 +1599,14 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
         ),
         other => other.to_string(),
     })?;
-    vendor_uninstall_outcome(&execution.vendor, &entry.display_name)
+    vendor_report_message(&execution.vendor, &entry.display_name)
+        .map(VendorUninstallOutcome::Completed)
 }
 
 /// Only `Ok` may continue to a leftover scan. Files that the vendor scheduled
 /// for removal at restart still exist until then, so a pending restart stops
 /// here even though the uninstaller itself succeeded.
-fn vendor_uninstall_outcome(
+fn vendor_report_message(
     report: &wcleaner_engine::ExecutionReport,
     display_name: &str,
 ) -> Result<String, String> {
@@ -1602,25 +1636,25 @@ fn vendor_uninstall_pending_restart_never_continues_to_leftovers() {
         cancelled: false,
         pending_restart: false,
     };
-    assert!(vendor_uninstall_outcome(&report, "Example").is_ok());
+    assert!(vendor_report_message(&report, "Example").is_ok());
 
     let restart = wcleaner_engine::ExecutionReport {
         pending_restart: true,
         ..report.clone()
     };
-    let message = vendor_uninstall_outcome(&restart, "Example").unwrap_err();
+    let message = vendor_report_message(&restart, "Example").unwrap_err();
     assert!(message.contains("Example") && message.contains("restart"));
 
     let cancelled = wcleaner_engine::ExecutionReport {
         cancelled: true,
         ..report.clone()
     };
-    assert!(vendor_uninstall_outcome(&cancelled, "Example").is_err());
+    assert!(vendor_report_message(&cancelled, "Example").is_err());
     let failed = wcleaner_engine::ExecutionReport {
         failed_items: 1,
         ..report
     };
-    assert!(vendor_uninstall_outcome(&failed, "Example").is_err());
+    assert!(vendor_report_message(&failed, "Example").is_err());
 }
 
 fn completed_operation_detail(
@@ -2963,7 +2997,8 @@ fn execute_hunter_uninstall(
     pid: u32,
     creation_filetime: u64,
     expected_id: String,
-) -> Result<String, String> {
+    approved_unsigned_sha256: Option<&str>,
+) -> Result<VendorUninstallOutcome, String> {
     let entries =
         wcleaner_windows::discover_desktop_installs().map_err(|error| error.to_string())?;
     let windows = wcleaner_windows::enumerate_hunter_window_identities(&entries);
@@ -2991,7 +3026,7 @@ fn execute_hunter_uninstall(
         ));
     }
     let entry = matches[0].clone();
-    execute_vendor_uninstall_entry(&entry)
+    execute_vendor_uninstall_entry(&entry, approved_unsigned_sha256)
 }
 
 thread_local! {
@@ -3496,6 +3531,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     inventory_view: inventory_view_state.clone(),
                     status: inventory_status.clone(),
                     running: scan_running.clone(),
+                    unsigned_uninstall: cx.ui.signal(None),
                     cancel_state: cancel_state.clone(),
                 })
             });

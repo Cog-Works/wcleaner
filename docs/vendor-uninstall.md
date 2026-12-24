@@ -16,11 +16,21 @@ Vendor uninstall strings are parsed with the operating system's `CommandLineToAr
 
 The typed worker operation can resolve approved install-entry targets against a fresh inventory snapshot, reject system components, repair/modify/ambiguous MSI commands, script or DLL interpreters, missing executables, relative non-MSI paths, and missing commands, then run each vendor executable without a shell. The worker assigns the child to a job object where possible and waits for the observed process tree rather than trusting immediate parent exit; exit codes 1641/3010 map to `reboot_required` and 1602/1223 map to cancellation. Execution is bounded by a 30-minute process-tree timeout.
 
+## Signature policy
+
+The worker checks the uninstaller's digital signature again just before it starts it:
+
+- A valid signature runs.
+- A program with no signature runs only after the user is warned and chooses to continue. In the desktop app that is a second confirmation. In the CLI it is `--allow-unsigned-uninstaller`; without it, the command exits with `approval_required` before anything starts.
+- A changed, revoked, distrusted, untrusted or unreadable signature is always refused, including one that has expired without a timestamp. There is no override.
+
+Consent is stored in the approved plan as the SHA-256 of the file, so it does not cover the file after it changes, and a resumed batch keeps it. A signature that was removed completely looks the same as a program that never had one, so WCleaner treats it as unsigned. Repair and modify programs still need a valid signature.
+
 ## Validation boundary
 
 - Synthetic fixtures now cover quoted paths, absent commands, detached launchers, cancellation, failure, and reboot return mapping; the WC-20 fixture contract is closed.
 - Real third-party vendor uninstallers (MSI/InstallShield/Inno and their reboot/UI variants) still require resettable VM validation.
-- Environment-variable expansion, relative executable resolution, and signer/trust policy are not implemented.
+- Environment-variable expansion and relative executable resolution are not implemented.
 
 The engine now has a journaled vendor-uninstall stage that accepts only install-entry targets, validates approval before mutation, records in-progress/completed/failed checkpoints, and rejects mixed leftover-cleanup targets. Unit tests cover successful journaling and mixed-target rejection without running a real uninstaller. `wcleaner-cli uninstall execute-vendor` exposes that stage behind explicit `--approve`; omitting approval was locally verified to fail before inventory, worker launch, database mutation, or uninstall execution. Post-uninstall leftover scanning/execution still requires separate guided review and is not implied by vendor completion.
 

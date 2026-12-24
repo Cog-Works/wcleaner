@@ -92,6 +92,8 @@ All remaining privileged CLI execution/resume paths now use the shared Ctrl-C ca
 `backup storage-info` read-only reports effective vault path, vault source, catalog counts (including copy-only database backups), corrupt backup counts, vault bytes, and the current storage policy surface. Verified vault backup is the default for recoverable cleanup, Recycle Bin fallback is best-effort only, there is no automatic retention timer, and manual `purge-older-than` protects active recovery sets across file, copy-only, registry-value, and hive catalogs, including backups whose rollback is started, failed, or conflicted after the source operation finishes. `purge-copy` is the typed manual purge companion for copy-only backups. `WCLEANER_BACKUP_VAULT` selects the CLI/desktop catalog vault and is passed explicitly to the elevated worker as a validated typed `--vault` argument; actual UAC cleanup use remains unverified. Relative, root, traversal, quoted, or control-character vault paths fail before access.
 `browser profiles` provides the machine-readable browser/profile list used before profile-scoped cleanup or extension review, including running browser process IDs for race/policy decisions.
 Operation JSON is printed before failure classification: any nested execution report with `cancelled: true` exits `6`, and any nested nonzero `failed_items` count exits `1`. This preserves machine-readable per-item outcomes on stdout while making batch failure/cancellation visible to scripts.
+`uninstall execute`, `uninstall execute-vendor` and `hunter uninstall` stop with `approval_required` when the uninstaller has no digital signature. If you trust the program, add `--allow-unsigned-uninstaller`. It covers only the file as it is at that moment, and never a file whose signature is present but bad.
+
 `uninstall execute-vendor --prefer-quiet` and `plan-vendor-batch --prefer-quiet` use documented quiet uninstall commands when present, including during elevated-worker revalidation; absent quiet metadata keeps the reviewed normal command as the fallback rather than inventing silent switches.
 `uninstall plan-vendor-batch --stable-id <id> [--stable-id <id>...] [--forced-msi]` is the read-only batch review companion to `execute-vendor`. It emits exact identities, account scopes, registry views, and resolved invocation data without creating a plan or starting elevation. Duplicate, ambiguous, mixed-scope, missing, or unsafe/unsupported uninstall commands fail before review output. Forced MSI review emits the typed `/x{PRODUCT-GUID} /qn /norestart` invocation using the fixed System32/Sysnative `msiexec.exe` path and never reuses a registered `/i` repair/modify command. Local negative evidence: a batch containing Cloudbase-Init and Docker Desktop failed closed because one command resolved as repair/modify/ambiguous rather than uninstall.
 Inventory wildcard matching is Unicode-character based and case-insensitive. `*` matches any sequence and `?` matches one Unicode character; prefix either with a backslash (or escape a trailing backslash) to match it literally. Unit evidence covers Unicode matching plus escaped `*`, `?`, and backslash literals.
@@ -779,8 +781,10 @@ before the update can be considered complete:
   development only. Producers sign with `update sign-manifest` using a seed
   that must never ship with the client; operators pin the key id and verifying
   key (interactively or in validated settings for scheduled checks).
-- Downloaded packages are size- and SHA-256-verified before any bytes reach
-  disk, then staged inertly; nothing is ever executed at download time.
+- Downloads stream to a temporary file. Size and SHA-256 are verified and the
+  file is flushed before an atomic rename publishes it as the staged package,
+  so a failed download never replaces an earlier one. Nothing is ever executed
+  at download time.
 - `update apply` requires explicit `--confirm`, re-hashes the staged bytes
   immediately before execution, and verifies the package with the platform
   Authenticode runtime: unsigned, tampered, untrusted, or wrong-signer
