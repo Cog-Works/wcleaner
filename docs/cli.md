@@ -779,8 +779,10 @@ before the update can be considered complete:
   development only. Producers sign with `update sign-manifest` using a seed
   that must never ship with the client; operators pin the key id and verifying
   key (interactively or in validated settings for scheduled checks).
-- Downloaded packages are size- and SHA-256-verified before any bytes reach
-  disk, then staged inertly; nothing is ever executed at download time.
+- Downloads stream to a temporary file. Size and SHA-256 are verified and the
+  file is flushed before an atomic rename publishes it as the staged package,
+  so a failed download never replaces an earlier one. Nothing is ever executed
+  at download time.
 - `update apply` requires explicit `--confirm`, re-hashes the staged bytes
   immediately before execution, and verifies the package with the platform
   Authenticode runtime: unsigned, tampered, untrusted, or wrong-signer

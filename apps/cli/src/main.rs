@@ -5328,7 +5328,7 @@ fn select_update_package(
     Ok((parsed, package))
 }
 
-const MAX_IN_MEMORY_UPDATE_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_UPDATE_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UpdatePackageKind {
@@ -5481,7 +5481,7 @@ fn staged_update_package_json(staged: &StagedUpdatePackage) -> serde_json::Value
         "sha256": staged.sha256,
         "staged_path": staged.staged_path,
         "package_kind": staged.package_kind,
-        "note": "bytes verified before persistence; staging itself executes nothing",
+        "note": "bytes verified before the staged file is published; staging itself executes nothing",
     })
 }
 
@@ -5494,10 +5494,75 @@ fn stage_update_package_details(
     stage_selected_update_package(&package)
 }
 
+/// Stream a package to a temporary file beside its final path, verify the
+/// exact size and SHA-256, flush it, and only then publish it by an atomic
+/// rename. A failed or interrupted download never replaces `staged_path`.
+fn persist_verified_update_package(
+    mut reader: impl std::io::Read,
+    staged_path: &std::path::Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> anyhow::Result<()> {
+    use sha2::Digest;
+    use std::io::Write;
+    let staging_root = staged_path
+        .parent()
+        .ok_or_else(|| operational_trace_error("update staging path has no parent directory"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(staging_root)
+        .map_err(|error| operational_trace_error(format!("update staging file failed: {error}")))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut total_bytes = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(operational_trace_error(format!(
+                    "update package read failed: {error}"
+                )));
+            }
+        };
+        total_bytes = total_bytes.saturating_add(read as u64);
+        if total_bytes > expected_size {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        temporary.write_all(&buffer[..read]).map_err(|error| {
+            operational_trace_error(format!("update package staging write failed: {error}"))
+        })?;
+    }
+    if total_bytes != expected_size {
+        return Err(operational_trace_error(format!(
+            "update package verification failed: size mismatch: expected {expected_size} bytes, got {}{total_bytes}",
+            if total_bytes > expected_size {
+                "at least "
+            } else {
+                ""
+            }
+        )));
+    }
+    if !wcleaner_core::hex_lower(&hasher.finalize()).eq_ignore_ascii_case(expected_sha256) {
+        return Err(operational_trace_error(
+            "update package verification failed: sha256 mismatch; package was not staged",
+        ));
+    }
+    temporary.as_file().sync_all().map_err(|error| {
+        operational_trace_error(format!("update package staging sync failed: {error}"))
+    })?;
+    temporary.persist(staged_path).map_err(|error| {
+        operational_trace_error(format!(
+            "update package staging write failed: {}",
+            error.error
+        ))
+    })?;
+    Ok(())
+}
+
 fn stage_selected_update_package(
     package: &wcleaner_core::update::UpdatePackage,
 ) -> anyhow::Result<StagedUpdatePackage> {
-    use sha2::Digest;
     let kind = UpdatePackageKind::from_url(&package.url)?;
     if !package
         .version
@@ -5508,10 +5573,10 @@ fn stage_selected_update_package(
             "update package version contains unsupported path characters",
         ));
     }
-    if package.size_bytes == 0 || package.size_bytes > MAX_IN_MEMORY_UPDATE_PACKAGE_BYTES {
+    if package.size_bytes == 0 || package.size_bytes > MAX_UPDATE_PACKAGE_BYTES {
         return Err(operational_trace_error(format!(
-            "update package size {} bytes is outside the supported in-memory verification budget of {} bytes",
-            package.size_bytes, MAX_IN_MEMORY_UPDATE_PACKAGE_BYTES
+            "update package size {} bytes is outside the supported limit of {} bytes",
+            package.size_bytes, MAX_UPDATE_PACKAGE_BYTES
         )));
     }
     let staging_root = std::env::var_os("LOCALAPPDATA")
@@ -5540,33 +5605,12 @@ fn stage_selected_update_package(
     let mut response = agent.get(&package.url).call().map_err(|error| {
         operational_trace_error(format!("update package download failed: {error}"))
     })?;
-    let bytes = response
+    let reader = response
         .body_mut()
         .with_config()
         .limit(package.size_bytes.saturating_add(16))
-        .read_to_vec()
-        .map_err(|error| operational_trace_error(format!("update package read failed: {error}")))?;
-    if bytes.len() as u64 != package.size_bytes {
-        return Err(operational_trace_error(format!(
-            "update package verification failed: size mismatch: expected {} bytes, got {}",
-            package.size_bytes,
-            bytes.len()
-        )));
-    }
-    let digest = sha2::Sha256::digest(&bytes);
-    let hex = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    if hex != package.sha256 {
-        return Err(operational_trace_error(
-            "update package verification failed: sha256 mismatch; package never persisted",
-        ));
-    }
-    // Verification passed before any bytes are persisted.
-    std::fs::write(&staged_path, &bytes).map_err(|error| {
-        operational_trace_error(format!("update package staging write failed: {error}"))
-    })?;
+        .reader();
+    persist_verified_update_package(reader, &staged_path, package.size_bytes, &package.sha256)?;
     Ok(StagedUpdatePackage {
         version: package.version.clone(),
         size_bytes: package.size_bytes,
@@ -18353,6 +18397,79 @@ mod tests {
             digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn update_staging_publishes_only_verified_packages() {
+        const SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        struct FailingReader(bool);
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("connection lost"));
+                }
+                buffer[..2].copy_from_slice(b"ab");
+                Ok(2)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("wcleaner-update-1.exe");
+        std::fs::write(&staged, b"previous package").unwrap();
+        let assert_untouched = |detail: &str| {
+            assert_eq!(
+                std::fs::read(&staged).unwrap(),
+                b"previous package",
+                "{detail}"
+            );
+            assert_eq!(
+                std::fs::read_dir(temp.path()).unwrap().count(),
+                1,
+                "{detail}: temporary file left behind"
+            );
+        };
+
+        for (bytes, size) in [(&b"ab"[..], 3), (&b"abcd"[..], 3)] {
+            let error = persist_verified_update_package(bytes, &staged, size, SHA256).unwrap_err();
+            assert!(error.to_string().contains("size mismatch"), "{error}");
+            assert_untouched("size mismatch");
+        }
+        let error = persist_verified_update_package(&b"abd"[..], &staged, 3, SHA256).unwrap_err();
+        assert!(error.to_string().contains("sha256 mismatch"), "{error}");
+        assert_untouched("sha256 mismatch");
+        let error =
+            persist_verified_update_package(FailingReader(false), &staged, 3, SHA256).unwrap_err();
+        assert!(error.to_string().contains("connection lost"), "{error}");
+        assert_untouched("interrupted download");
+
+        persist_verified_update_package(&b"abc"[..], &staged, 3, SHA256).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"abc");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    /// Runs both checks `update apply` makes before launch, on a real signed
+    /// Windows program, without starting an installer or touching update state.
+    #[test]
+    fn staged_signed_package_passes_the_apply_checks_for_both_path_forms() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("wcleaner-update-1.exe");
+        let source = std::fs::File::open(r"C:\Windows\System32\notepad.exe").unwrap();
+        let (size, sha256) =
+            sha256_file_hex(std::path::Path::new(r"C:\Windows\System32\notepad.exe")).unwrap();
+        persist_verified_update_package(source, &staged, size, &sha256).unwrap();
+        let signer = wcleaner_windows::authenticode_signature(&staged)
+            .unwrap()
+            .signer_thumbprint
+            .expect("Windows programs are signed");
+        let canonical = std::fs::canonicalize(&staged).unwrap();
+        for path in [&staged, &canonical] {
+            assert_eq!(
+                verify_staged_update_package(path, &sha256, &signer).unwrap(),
+                UpdatePackageKind::Exe
+            );
+            let error = verify_staged_update_package(path, &sha256, &"0".repeat(40)).unwrap_err();
+            assert!(error.to_string().contains("signer mismatch"), "{error}");
+        }
     }
 
     #[test]
