@@ -36,7 +36,7 @@ def rgb(value):
 # background, middle of the glow, outer glow, horizon, strength of the grid
 THEMES = {
     "dark": (rgb("101115"), rgb("F2662C"), rgb("B8390C"), rgb("FFA26E"), 0.16),
-    "light": (rgb("F5F7FA"), rgb("FF8450"), rgb("FFB48C"), rgb("FF8450"), 0.20),
+    "light": (rgb("EDF1F6"), rgb("FF8450"), rgb("FFB48C"), rgb("FF8450"), 0.20),
 }
 GRID = rgb("8A90A8")
 
