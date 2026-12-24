@@ -24,7 +24,7 @@ Destructive operations use different approval forms deliberately. Examples inclu
 
 ## Database and vault paths
 
-Most journaled commands default to `%LOCALAPPDATA%\WCleaner\history.db` when `LOCALAPPDATA` is available, falling back to `wcleaner-history.db`. Backup commands default to `C:\ProgramData\WCleaner\BackupVault`. Pass the same non-default `--database` or `--vault` consistently across execution, history, recovery, restore, and purge commands.
+Most journaled commands default to `%LOCALAPPDATA%\WCleaner\history.db` when `LOCALAPPDATA` is available, falling back to `wcleaner-history.db`. Backup commands default to `%LOCALAPPDATA%\WCleaner\BackupVault`, and to `C:\ProgramData\WCleaner\BackupVault` in an elevated terminal, because changes that needed admin rights keep their backups there. Pass the same non-default `--database` or `--vault` consistently across execution, history, recovery, restore, and purge commands.
 
 ## Stable exit-code classes
 

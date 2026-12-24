@@ -27,11 +27,16 @@ use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 
 mod background_powershell;
+mod elevation;
 mod icons;
 mod recycle_bin;
 mod restore_point;
 mod store_app_inventory;
 mod store_app_operations;
+pub use elevation::{
+    default_backup_vault, ensure_backup_vault, machine_backup_vault, plan_needs_admin,
+    user_backup_vault,
+};
 pub use icons::{
     PROGRAM_ICON_SIZE, apply_window_icons, has_program_icon_fallback, program_icon,
     program_icon_for_entry,
@@ -8128,8 +8133,11 @@ pub fn bundled_elevated_worker_path() -> Result<std::path::PathBuf, String> {
     Ok(directory.join("wcleaner-elevated-worker.exe"))
 }
 
+/// Starts the helper. Windows asks for admin rights only with
+/// `needs_admin`; otherwise the helper gets the rights of this process.
 pub fn launch_bundled_elevated_worker(
     secret_path: &std::path::Path,
+    needs_admin: bool,
 ) -> Result<ElevatedWorkerLaunch, ElevatedLaunchError> {
     use windows_sys::Win32::Foundation::ERROR_CANCELLED;
     use windows_sys::Win32::UI::Shell::{
@@ -8141,7 +8149,7 @@ pub fn launch_bundled_elevated_worker(
         return Err(ElevatedLaunchError::WorkerMissing(worker));
     }
     let worker_wide = registry_wide(&worker.to_string_lossy());
-    let verb_wide = registry_wide("runas");
+    let verb_wide = registry_wide(if needs_admin { "runas" } else { "open" });
     let vault_parameter = match std::env::var_os("WCLEANER_BACKUP_VAULT") {
         Some(path) => {
             let path = std::path::PathBuf::from(path);
@@ -8180,7 +8188,8 @@ pub fn launch_bundled_elevated_worker(
         lpFile: worker_wide.as_ptr(),
         lpParameters: parameters_wide.as_ptr(),
         lpDirectory: directory_wide.as_ptr(),
-        nShow: 1,
+        // The helper has no window of its own.
+        nShow: if needs_admin { 1 } else { 0 },
         ..Default::default()
     };
     // SAFETY: `info` is a correctly sized structure. All wide strings are
@@ -9364,6 +9373,7 @@ pub fn ipc_response_timeout(operation: &wcleaner_core::PrivilegedOperation) -> s
         | Operation::ApplyReviewedLeftover { .. }
         | Operation::DeleteApprovedTargets { .. }
         | Operation::QuarantineFile { .. }
+        | Operation::DeleteJunkFile { .. }
         | Operation::RestoreQuarantinedFile { .. }
         | Operation::CleanBrowserProfileCategory { .. }
         | Operation::BackupRegistryHives { .. }
@@ -9703,8 +9713,8 @@ pub fn launch_authenticated_worker_session(
         .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
 
     let result = (|| {
-        let worker =
-            launch_bundled_elevated_worker(&secret_path).map_err(ElevatedIpcError::Launch)?;
+        let worker = launch_bundled_elevated_worker(&secret_path, plan_needs_admin(plan))
+            .map_err(ElevatedIpcError::Launch)?;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let port = loop {

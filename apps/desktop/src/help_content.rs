@@ -44,12 +44,12 @@ fn steps(module: &DesktopModule, lang: &str) -> [&'static str; 4] {
                 "Wähle eine Datei oder ihren farbigen Sektor. In der Mitte steht die Größe der Auswahl.",
             ),
             t(
-                "Choose Review cleanup, check the file paths and approve the list. Approving moves nothing.",
-                "Öffne die Vorschau, prüfe die Pfade und gib die Liste frei. Die Freigabe verschiebt nichts.",
+                "Choose Review cleanup, check the file paths and approve the list. Approving deletes nothing.",
+                "Öffne die Vorschau, prüfe die Pfade und gib die Liste frei. Die Freigabe löscht nichts.",
             ),
             t(
-                "Move the files to the backup vault or Recycle Bin. You can restore them from there.",
-                "Verschiebe die Dateien in Sicherungsspeicher oder Papierkorb. Dort lassen sie sich wiederherstellen.",
+                "Choose Delete to remove the files for good. They have no backup and can't be restored.",
+                "Mit Löschen entfernst du die Dateien endgültig. Es gibt keine Sicherung und keine Wiederherstellung.",
             ),
         ],
         DesktopModule::Programs => [
@@ -488,11 +488,11 @@ impl Contents {
              t("WCleaner skips system files, shared data and items whose ownership cannot be verified. They are not part of cleanup.",
                "WCleaner überspringt Systemdateien, gemeinsam genutzte Daten und Einträge mit unklarer Zuordnung.")),
             (t("Can I restore deleted files?", "Kann ich gelöschte Dateien wiederherstellen?"),
-             t("Check Backup Manager for a verified recovery point. Quarantined files may be recoverable. Not every removal can be undone.",
-               "Suche im Sicherungsmanager einen geprüften Wiederherstellungspunkt. Nicht jeder Vorgang ist umkehrbar.")),
+             t("Junk files are deleted for good and can't be restored. For leftovers and other changes, check Backup Manager for a verified recovery point. Not every removal can be undone.",
+               "Junk-Dateien werden endgültig gelöscht. Für Rückstände und andere Änderungen suche im Sicherungsmanager einen geprüften Wiederherstellungspunkt. Nicht jeder Vorgang ist umkehrbar.")),
             (t("What does unelevated mean?", "Was bedeutet „ohne erhöhte Rechte“?"),
-             t("WCleaner is running with your current Windows permissions. Some actions may need a separate administrator prompt.",
-               "WCleaner verwendet deine aktuellen Windows-Rechte. Manche Aktionen erfordern eine eigene Administratorbestätigung.")),
+             t("WCleaner uses your current Windows permissions. Windows asks for administrator rights only when a change needs them, such as uninstalling a program or changing a service.",
+               "WCleaner verwendet deine aktuellen Windows-Rechte. Windows fragt nur nach Administratorrechten, wenn eine Änderung sie braucht, etwa beim Deinstallieren oder bei Diensten.")),
         ].into_iter().enumerate() {
             if !matches(&query,&[title,answer]) { continue; }
             has_questions = true;

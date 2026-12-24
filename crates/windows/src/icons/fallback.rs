@@ -1,5 +1,6 @@
-use super::{location, program_icon};
+use super::{location, on_fixed_drive, program_icon};
 use crate::{canonical_msi_product_code, current_user_sid, wide_null, wide_string};
+use std::path::Path;
 use wcleaner_core::{AccountScope, InstallEntry, InstallKind, RegistryView};
 
 #[derive(Clone, Copy)]
@@ -152,15 +153,16 @@ fn msi_icon(code: &str, user: bool) -> Option<Vec<u8>> {
     let system = std::env::var("SystemRoot")
         .ok()
         .map(|root| format!(r"{}\Installer", root.trim_end_matches('\\')));
-    let local = if user {
-        std::env::var("LOCALAPPDATA").ok()
-    } else {
-        None
-    }
-    .map(|root| format!(r"{}\Microsoft\Installer", root.trim_end_matches('\\')));
+    // A package can keep its icon in the profile of whoever installed it, also
+    // when it is registered for the whole machine.
+    let own = ["APPDATA", "LOCALAPPDATA"].map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|root| format!(r"{}\Microsoft\Installer", root.trim_end_matches('\\')))
+    });
     if !system
         .iter()
-        .chain(local.iter())
+        .chain(own.iter().flatten())
         .any(|root| same_or_child(&path, root))
     {
         return None;
@@ -231,6 +233,113 @@ pub fn has_program_icon_fallback(entry: &InstallEntry) -> bool {
     family(entry).is_some()
         || (entry.kind == InstallKind::Msi
             && entry.product_id.as_deref().is_some_and(|id| id.len() == 38))
+        || entry.install_location.is_some()
+        || uninstaller(entry).is_some()
+}
+
+/// The registered uninstaller, when it is the program's own file. Windows
+/// tools such as msiexec.exe or rundll32.exe show the wrong icon.
+fn uninstaller(entry: &InstallEntry) -> Option<String> {
+    let command = entry
+        .uninstall_command
+        .as_deref()
+        .or(entry.quiet_uninstall_command.as_deref())?
+        .trim();
+    let program = if let Some(quoted) = command.strip_prefix('"') {
+        quoted.split_once('"')?.0
+    } else {
+        // An unquoted path with spaces ends at its extension.
+        let end = command.to_ascii_lowercase().find(".exe")? + 4;
+        command.get(..end)?
+    };
+    let (path, _) = location::parse(program, |name| std::env::var(name).ok())?;
+    let windows = std::env::var("SystemRoot").ok()?;
+    (!same_or_child(&path, windows.trim_end_matches('\\'))).then_some(path)
+}
+
+fn letters(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// How well a file name fits the program's name. Lower is better, and `None`
+/// is no match. A folder can hold many tools, so an unrelated one never
+/// lends its icon.
+fn name_rank(display_name: &str, file_stem: &str) -> Option<u8> {
+    let (name, stem) = (letters(display_name), letters(file_stem));
+    if stem.len() < 3
+        || name.len() < 3
+        || ["unins", "setup", "update", "crash", "helper"]
+            .iter()
+            .any(|word| stem.contains(word) && !name.contains(word))
+    {
+        return None;
+    }
+    let first = letters(display_name.split_whitespace().next().unwrap_or_default());
+    if stem == name {
+        Some(0)
+    } else if stem.starts_with(&name) {
+        Some(1)
+    } else if name.starts_with(&stem) {
+        Some(2)
+    } else if first.len() >= 4 && stem.starts_with(&first) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Programs in `folder` that carry the program's name, best match first.
+fn named_programs(folder: &str, display_name: &str) -> Vec<String> {
+    const MAX_LISTED: usize = 512;
+    const MAX_TRIED: usize = 4;
+    // The same rules as for a registered icon, before the folder is touched.
+    let folder = folder.trim().trim_matches('"').replace('/', r"\");
+    let Some(probe) = child(&folder, "a.exe") else {
+        return Vec::new();
+    };
+    if !on_fixed_drive(&probe) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(folder.trim_end_matches('\\')) else {
+        return Vec::new();
+    };
+    let mut found = entries
+        .take(MAX_LISTED)
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (stem, extension) = name.rsplit_once('.')?;
+            let rank = extension
+                .eq_ignore_ascii_case("exe")
+                .then(|| name_rank(display_name, stem))??;
+            Some((rank, name.len(), child(&folder, &name)?))
+        })
+        .collect::<Vec<_>>();
+    found.sort();
+    found.truncate(MAX_TRIED);
+    found.into_iter().map(|(.., path)| path).collect()
+}
+
+/// The program next to its registration: in the install folder, beside the
+/// uninstaller, or at last the uninstaller itself.
+fn nearby_icon(entry: &InstallEntry) -> Option<Vec<u8>> {
+    let uninstaller = uninstaller(entry);
+    let beside = uninstaller
+        .as_deref()
+        .and_then(|path| Path::new(path).parent())
+        .map(|folder| folder.to_string_lossy().into_owned());
+    // The path is quoted because program_icon reads a trailing ",1" as an index.
+    let icon = |path: String| program_icon(&format!("\"{path}\""));
+    entry
+        .install_location
+        .iter()
+        .chain(beside.iter())
+        .flat_map(|folder| named_programs(folder, &entry.display_name))
+        .find_map(icon)
+        .or_else(|| uninstaller.clone().and_then(icon))
 }
 
 pub fn program_icon_for_entry(entry: &InstallEntry, display_icon: Option<&str>) -> Option<Vec<u8>> {
@@ -245,13 +354,18 @@ pub fn program_icon_for_entry(entry: &InstallEntry, display_icon: Option<&str>) 
     if !(user || machine) {
         return None;
     }
-    if entry.kind == InstallKind::Msi {
-        let code = corroborated_product_code(entry, user)?;
-        if let Some(icon) = msi_icon(&code, user) {
-            return Some(icon);
-        }
+    if entry.kind == InstallKind::Msi
+        && let Some(code) = corroborated_product_code(entry, user)
+        && let Some(icon) = msi_icon(&code, user)
+    {
+        return Some(icon);
     }
-    let app = family(entry)?;
+    family(entry)
+        .and_then(|app| family_icon(entry, app, user))
+        .or_else(|| nearby_icon(entry))
+}
+
+fn family_icon(entry: &InstallEntry, app: Family<'_>, user: bool) -> Option<Vec<u8>> {
     if let Family::Python { version, tag, x64 } = app {
         return python_icon(entry, version, tag, x64, user);
     }
@@ -347,6 +461,74 @@ mod tests {
             corroborated_product_code(&msi_entry(None, a), false).as_deref(),
             Some(a)
         );
+    }
+
+    #[test]
+    fn a_program_beside_the_registration_must_carry_its_name() {
+        for (name, stem, rank) in [
+            ("Discord", "Discord", Some(0)),
+            ("SignalRgb", "SignalRgbLauncher", Some(1)),
+            ("calibre 64bit", "calibre", Some(2)),
+            ("Monocode Native", "monocode-gpui", Some(3)),
+            ("Discord", "Update", None),
+            ("Monocode Native", "Uninstall", None),
+            ("Neovim", "tee", None),
+            ("Go", "go", None),
+            ("Any Video Tool", "anyone", None),
+        ] {
+            assert_eq!(name_rank(name, stem), rank, "{name} {stem}");
+        }
+    }
+
+    #[test]
+    fn nearby_programs_fill_in_and_windows_tools_never_do() {
+        const ICO: &[u8] = include_bytes!("../../../../installer/WCleaner.ico");
+        let temp = tempfile::tempdir().unwrap();
+        let mut entry = msi_entry(None, "");
+        entry.kind = InstallKind::Exe;
+        entry.product_id = None;
+        entry.display_name = "Fixture App".into();
+        assert!(!has_program_icon_fallback(&entry));
+        assert!(program_icon_for_entry(&entry, None).is_none());
+
+        // The extractor reads the contents, so an icon file stands in for a
+        // program and nothing here can run.
+        std::fs::write(temp.path().join("Other.exe"), ICO).unwrap();
+        entry.install_location = Some(temp.path().display().to_string());
+        assert!(has_program_icon_fallback(&entry));
+        assert!(
+            program_icon_for_entry(&entry, None).is_none(),
+            "an unrelated program lends no icon"
+        );
+        std::fs::write(temp.path().join("FixtureApp.exe"), ICO).unwrap();
+        assert_eq!(
+            named_programs(&temp.path().display().to_string(), "Fixture App"),
+            [temp.path().join("FixtureApp.exe").display().to_string()]
+        );
+        let missing = temp.path().join("gone.ico").display().to_string();
+        assert!(program_icon_for_entry(&entry, Some(&missing)).is_some());
+
+        entry.install_location = None;
+        let own = temp.path().join("remove it.exe");
+        std::fs::write(&own, ICO).unwrap();
+        for command in [
+            format!("\"{}\" /S", own.display()),
+            format!("{} /S", own.display()),
+        ] {
+            entry.uninstall_command = Some(command);
+            assert_eq!(uninstaller(&entry), Some(own.display().to_string()));
+            assert!(program_icon_for_entry(&entry, None).is_some());
+        }
+        let windows = std::env::var("SystemRoot").unwrap();
+        for command in [
+            "MsiExec.exe /X{90632ABF-5B58-497B-AC5D-C2B3A825672B}".to_string(),
+            format!(r"{windows}\System32\rundll32.exe shell32.dll"),
+            r"\\server\share\remove.exe".into(),
+            "winget uninstall fixture".into(),
+        ] {
+            entry.uninstall_command = Some(command);
+            assert_eq!(uninstaller(&entry), None);
+        }
     }
 
     #[test]

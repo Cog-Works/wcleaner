@@ -179,7 +179,8 @@ fn scan_file_roots_with_handle_budget(
             };
             let is_directory = metadata.is_dir() && !metadata.file_type().is_symlink();
             let is_link = metadata.file_type().is_symlink();
-            let logical_bytes = if metadata.is_file() {
+            let mut modified = metadata.modified();
+            let mut logical_bytes = if metadata.is_file() {
                 metadata.len()
             } else {
                 0
@@ -188,6 +189,13 @@ fn scan_file_roots_with_handle_budget(
             if metadata.is_file() && logical_bytes != 0 {
                 match Handle::from_path(path) {
                     Ok(handle) => {
+                        // A directory listing can lag behind a file that was
+                        // written recently. The open handle is exact, and a
+                        // permanent deletion is bound to these values.
+                        if let Ok(exact) = handle.as_file().metadata() {
+                            logical_bytes = exact.len();
+                            modified = exact.modified();
+                        }
                         if seen_files.contains(&handle) {
                             // Another path already accounts for this file identity.
                         } else if seen_files.len() >= max_retained_handles {
@@ -212,7 +220,7 @@ fn scan_file_roots_with_handle_budget(
                     }
                 }
             }
-            let modified_unix_seconds = metadata.modified().ok().and_then(|modified| {
+            let modified_unix_seconds = modified.ok().and_then(|modified| {
                 modified
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()

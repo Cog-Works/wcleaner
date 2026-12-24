@@ -42,6 +42,8 @@ pub(super) fn parse(
     } else {
         raw.to_owned()
     };
+    // Some installers write C:/App/App.exe. Windows reads both the same way.
+    let path = path.replace('/', r"\");
     // Stay within MAX_PATH. Never normalize aliases or accept UNC, devices,
     // alternate data streams, wildcards, traversal or a command suffix.
     if !matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
@@ -67,13 +69,33 @@ pub(super) fn parse(
             return None;
         }
     }
-    if !matches!(
-        path.rsplit_once('.')?.1.to_ascii_lowercase().as_str(),
-        "exe" | "dll" | "ico"
-    ) {
+    let name = path.rsplit('\\').next()?;
+    let known = name.rsplit_once('.').is_some_and(|(_, extension)| {
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "exe" | "dll" | "ico"
+        )
+    });
+    if !known && (name.contains('.') || !in_installer_cache(&path)) {
         return None;
     }
     Some((path, index))
+}
+
+/// Windows Installer keeps a product's icon in `Installer\{product code}` and
+/// uses the name from the package, which often has no extension.
+fn in_installer_cache(path: &str) -> bool {
+    let mut parts = path.rsplit('\\').skip(1);
+    parts.next().is_some_and(|code| {
+        code.len() == 38
+            && code.starts_with('{')
+            && code.ends_with('}')
+            && code[1..37]
+                .bytes()
+                .all(|b| b == b'-' || b.is_ascii_hexdigit())
+    }) && parts
+        .next()
+        .is_some_and(|folder| folder.eq_ignore_ascii_case("Installer"))
 }
 
 /// Reject mapped drives, SUBST and other DOS-device redirects before opening
@@ -112,6 +134,16 @@ mod tests {
                 42,
             ),
             (r"D:\工具\绘图.exe,-1", r"D:\工具\绘图.exe", -1),
+            (
+                "C:/Games/Client/Client.exe",
+                r"C:\Games\Client\Client.exe",
+                0,
+            ),
+            (
+                r"C:\Windows\Installer\{90632ABF-5B58-497B-AC5D-C2B3A825672B}\main_icon",
+                r"C:\Windows\Installer\{90632ABF-5B58-497B-AC5D-C2B3A825672B}\main_icon",
+                0,
+            ),
         ] {
             assert_eq!(
                 parse(raw, |_| Some(r"C:\Windows".into())),
@@ -132,7 +164,13 @@ mod tests {
             r"\\?\UNC\server\share\i.ico",
             r"file:///C:/App.exe",
             "https://example.org/favicon.ico",
-            r"C:/Apps/App.exe",
+            "//server/share/i.ico",
+            "C://Apps/App.exe",
+            "C:/Apps/../App.exe",
+            r"C:\Apps\main_icon",
+            r"C:\Windows\Installer\main_icon",
+            r"C:\Apps\{90632ABF-5B58-497B-AC5D-C2B3A825672B}\main_icon",
+            r"C:\Windows\Installer\{90632ABF-5B58-497B-AC5D-C2B3A825672B}\setup.cmd",
             r"C:\..\A.ico",
             r"C:\.\A.ico",
             r"C:\dir.\a.ico",

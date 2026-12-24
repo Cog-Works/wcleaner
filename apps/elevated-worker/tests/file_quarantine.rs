@@ -146,68 +146,107 @@ fn status(value: &serde_json::Value) -> &str {
     value["status"].as_str().unwrap_or_default()
 }
 
+fn junk_target(path: &Path) -> CleanupTarget {
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    let modified = metadata.modified().unwrap();
+    CleanupTarget::JunkFile {
+        path: path.display().to_string(),
+        size_bytes: metadata.len(),
+        modified_unix_seconds: modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|age| age.as_secs()),
+    }
+}
+
+fn junk_request(plan: &OperationPlan, target: &CleanupTarget) -> PrivilegedRequest {
+    let CleanupTarget::JunkFile {
+        path,
+        size_bytes,
+        modified_unix_seconds,
+    } = target
+    else {
+        panic!("not a junk file")
+    };
+    request(
+        plan,
+        PrivilegedOperation::DeleteJunkFile {
+            operation_id: plan.id.clone(),
+            path: path.clone(),
+            size_bytes: *size_bytes,
+            modified_unix_seconds: *modified_unix_seconds,
+        },
+    )
+}
+
 #[test]
-fn junk_worker_refuses_only_the_locked_source_and_keeps_the_session_usable() {
+fn junk_worker_deletes_for_good_and_steps_over_files_it_must_not_touch() {
     use std::os::windows::fs::OpenOptionsExt;
+    use wcleaner_core::junk::{Refusal, refusal};
     let temp = tempfile::tempdir().unwrap();
     let vault = temp.path().join("vault");
-    let locked = temp.path().join("busy.tmp");
-    let other = temp.path().join("clear.tmp");
-    let changed = temp.path().join("changed.tmp");
-    for file in [&locked, &other, &changed] {
+    let [locked, clear, edited, replaced, unreviewed] =
+        ["busy", "clear", "edited", "replaced", "unreviewed"]
+            .map(|name| temp.path().join(format!("{name}.tmp")));
+    for file in [&locked, &clear, &edited, &replaced, &unreviewed] {
         std::fs::write(file, b"fixture contents").unwrap();
     }
-    let mut plan = quarantine_plan(file_target(&locked));
+    let mut plan = quarantine_plan(junk_target(&locked));
     plan.module = Module::JunkFiles;
     plan.account_scope = AccountScope::CurrentUser;
     plan.targets
-        .extend([file_target(&other), file_target(&changed)]);
+        .extend([&clear, &edited, &replaced].map(|path| junk_target(path)));
     let mut session = Session::start(temp.path(), &vault, &plan);
-    let quarantine = |path: &Path| {
-        request(
-            &plan,
-            PrivilegedOperation::QuarantineFile {
-                operation_id: plan.id.clone(),
-                path: path.display().to_string(),
-            },
-        )
-    };
+
     let held = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
         .open(&locked)
         .unwrap();
-    let first = session.send(&quarantine(&locked));
-    assert!(
-        wcleaner_core::junk::is_source_in_use(&plan.id, &plan.targets[0], &first),
-        "{first}"
+    let busy = session.send(&junk_request(&plan, &plan.targets[0]));
+    assert_eq!(
+        refusal(&plan.id, &plan.targets[0], &busy),
+        Some(Refusal::InUse),
+        "{busy}"
     );
-    assert!(!vault.join("backups").exists());
-    let second = session.send(&quarantine(&other));
-    assert_eq!(status(&second), "completed", "{second}");
-    let id = second["result"]["file_backup"]["backup_id"]
-        .as_str()
-        .unwrap();
-    let manifest = wcleaner_backup::verify_backup(&vault, id).unwrap();
-    assert_eq!(manifest.original_path, other.display().to_string());
-    assert!(!other.exists());
     drop(held);
     assert_eq!(std::fs::read(&locked).unwrap(), b"fixture contents");
 
-    std::fs::remove_file(&changed).unwrap();
-    std::fs::create_dir(&changed).unwrap();
-    std::fs::write(changed.join("keep"), b"not reviewed").unwrap();
-    let refused = session.send(&quarantine(&changed));
-    assert_eq!(status(&refused), "failed", "{refused}");
-    assert!(refused.get("junk_preflight").is_none());
+    let gone = session.send(&junk_request(&plan, &plan.targets[1]));
+    assert_eq!(status(&gone), "completed", "{gone}");
+    assert_eq!(gone["result"]["junk_deletion"]["status"], "deleted");
+    assert_eq!(gone["result"]["junk_deletion"]["size_bytes"], 16);
+    assert!(!clear.exists());
+    let again = session.send(&junk_request(&plan, &plan.targets[1]));
+    assert_eq!(again["result"]["junk_deletion"]["status"], "already_absent");
+
+    std::fs::write(&edited, b"newer and longer user contents").unwrap();
+    let changed = session.send(&junk_request(&plan, &plan.targets[2]));
     assert_eq!(
-        std::fs::read(changed.join("keep")).unwrap(),
+        refusal(&plan.id, &plan.targets[2], &changed),
+        Some(Refusal::Changed),
+        "{changed}"
+    );
+    assert_eq!(
+        std::fs::read(&edited).unwrap(),
+        b"newer and longer user contents"
+    );
+
+    std::fs::remove_file(&replaced).unwrap();
+    std::fs::create_dir(&replaced).unwrap();
+    std::fs::write(replaced.join("keep"), b"not reviewed").unwrap();
+    let refused = session.send(&junk_request(&plan, &plan.targets[3]));
+    assert_eq!(status(&refused), "failed", "{refused}");
+    assert_eq!(refusal(&plan.id, &plan.targets[3], &refused), None);
+    assert_eq!(
+        std::fs::read(replaced.join("keep")).unwrap(),
         b"not reviewed"
     );
 
-    let restored = session.send(&restore_request(&plan, id));
-    assert_eq!(status(&restored), "completed", "{restored}");
-    assert_eq!(std::fs::read(&other).unwrap(), b"fixture contents");
+    let outside = session.send(&junk_request(&plan, &junk_target(&unreviewed)));
+    assert_ne!(status(&outside), "completed", "{outside}");
+    assert!(unreviewed.exists());
+    assert!(!vault.exists(), "junk files leave no backup behind");
 }
 
 fn long_unicode_dir(root: &Path) -> PathBuf {

@@ -112,19 +112,21 @@ pub fn build_junk_preview(
         if candidate.assessment.disposition == CandidateDisposition::Candidate {
             preview.eligible_logical_bytes += candidate.logical_bytes;
             preview.eligible_reclaimable_bytes += candidate.reclaimable_bytes;
-            preview.automatic_targets.push(CleanupTarget::File {
+            preview.automatic_targets.push(CleanupTarget::JunkFile {
                 path: candidate.path.clone(),
+                size_bytes: candidate.logical_bytes,
+                modified_unix_seconds: candidate.modified_unix_seconds,
             });
         }
         preview.candidates.push(candidate.clone());
     }
     preview.automatic_targets.sort_by(|left, right| {
         let left_path = match left {
-            CleanupTarget::File { path } => path,
+            CleanupTarget::JunkFile { path, .. } => path,
             other => unreachable!("junk preview produced non-file target: {other:?}"),
         };
         let right_path = match right {
-            CleanupTarget::File { path } => path,
+            CleanupTarget::JunkFile { path, .. } => path,
             other => unreachable!("junk preview produced non-file target: {other:?}"),
         };
         left_path.cmp(right_path)
@@ -382,7 +384,7 @@ mod tests {
             .automatic_targets
             .iter()
             .map(|target| match target {
-                CleanupTarget::File { path } => path.clone(),
+                CleanupTarget::JunkFile { path, .. } => path.clone(),
                 other => panic!("junk cleanup produced a non-file target: {other:?}"),
             })
             .collect::<Vec<_>>();
@@ -458,7 +460,7 @@ mod tests {
         assert_eq!(preview.eligible_logical_bytes, 11);
         assert_eq!(preview.eligible_reclaimable_bytes, 11);
         assert!(preview.automatic_targets.iter().all(|target| match target {
-            CleanupTarget::File { path } => path.ends_with("automatic.tmp"),
+            CleanupTarget::JunkFile { path, .. } => path.ends_with("automatic.tmp"),
             _ => false,
         }));
         assert!(excluded.join("keep.tmp").exists());
@@ -485,7 +487,7 @@ mod tests {
         assert_eq!(preview.eligible_reclaimable_bytes, 11);
         assert!(matches!(
             &preview.automatic_targets[0],
-            CleanupTarget::File { path } if path.ends_with("automatic.tmp")
+            CleanupTarget::JunkFile { path, .. } if path.ends_with("automatic.tmp")
         ));
     }
 
@@ -554,7 +556,7 @@ mod tests {
         assert_eq!(preview.eligible_logical_bytes, 8);
         assert!(matches!(
             &preview.automatic_targets[0],
-            CleanupTarget::File { path } if path == r"fixture\real.tmp"
+            CleanupTarget::JunkFile { path, .. } if path == r"fixture\real.tmp"
         ));
     }
 
@@ -602,7 +604,7 @@ mod tests {
         assert_eq!(preview.eligible_logical_bytes, 3);
         assert!(matches!(
             &preview.automatic_targets[0],
-            CleanupTarget::File { path } if path.ends_with("old.tmp")
+            CleanupTarget::JunkFile { path, .. } if path.ends_with("old.tmp")
         ));
     }
 

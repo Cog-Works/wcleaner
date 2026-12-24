@@ -102,9 +102,9 @@ fn backup_vault_path() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
         return std::path::PathBuf::from(path);
     }
-    std::path::Path::new(r"C:\ProgramData")
-        .join("WCleaner")
-        .join("BackupVault")
+    // A helper without admin rights can't use the protected machine vault,
+    // and one with admin rights must not trust the folder of a user.
+    wcleaner_windows::default_backup_vault()
 }
 
 fn file_target_for_path(path: &str) -> CleanupTarget {
@@ -872,7 +872,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::RemoveInstallListing { .. }
             | PrivilegedOperation::RenameInstallListing { .. }
     );
-    if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
+    if needs_vault && let Err(error) = wcleaner_windows::ensure_backup_vault(&vault) {
         return serde_json::json!({
             "status": "failed",
             "operation": request.operation,
@@ -995,8 +995,10 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 Err(error) => {
                     if junk
                         && let wcleaner_backup::BackupError::Io(io) = &error
-                        && let Some(code) = io.raw_os_error()
-                        && let Some(refusal) = wcleaner_core::junk::source_in_use(&request.operation, code)
+                        && let Some(kind) =
+                            io.raw_os_error().and_then(wcleaner_core::junk::Refusal::from_os_error)
+                        && let Some(refusal) =
+                            wcleaner_core::junk::refuse(&request.operation, kind)
                     {
                         return refusal;
                     }
@@ -1038,6 +1040,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 })
                 .map_err(|error| error.to_string())
             }
+        }
+        PrivilegedOperation::DeleteJunkFile { .. } => {
+            return wcleaner_backup::junk_delete::respond(&request.operation);
         }
         PrivilegedOperation::RestoreQuarantinedFile {
             operation_id,
@@ -1369,6 +1374,10 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                             .map_err(|error| error.to_string())
                         }
                     }
+                    CleanupTarget::JunkFile { .. } => Err(
+                        "junk files are deleted one at a time, never as part of a batch with backups"
+                            .to_string(),
+                    ),
                     CleanupTarget::RegistryKey { path, view } => {
                         let backup_key = (path.to_ascii_lowercase(), format!("{view:?}"));
                         wcleaner_windows::delete_registry_key(view, path)

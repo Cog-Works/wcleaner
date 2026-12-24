@@ -387,6 +387,7 @@ mod tests {
     #[test]
     fn verification_and_operation_identity_are_independent_requirements() {
         let mut row = BackupRow {
+            vault: std::path::PathBuf::from(r"C:\Fixture\Vault"),
             source: "test".into(),
             detail: String::new(),
             kind: "file",

@@ -1979,7 +1979,7 @@ fn execute_junk_cleanup(
     let mut receipt = precision_cleanup::Receipt::from_records(&plan.id, &plan.targets, &records)
         .ok_or(unverified)?;
     let totals = receipt.totals().ok_or(unverified)?;
-    if totals.moved.checked_add(totals.absent) != Some(report.completed_items)
+    if totals.deleted.checked_add(totals.absent) != Some(report.completed_items)
         || totals.failed != report.failed_items
         || (totals.not_completed > 0
             && !report.cancelled
@@ -2002,21 +2002,22 @@ fn execute_junk_cleanup(
             .as_deref()
             .unwrap_or("Check Operation History before retrying.");
         format!(
-            "Cleanup incomplete. {} of {} moved; {} failed; {} already absent. {detail}",
-            totals.moved,
+            "Cleanup incomplete. {} of {} deleted; {} failed; {} already absent. {detail}",
+            totals.deleted,
             plan.targets.len(),
             totals.failed,
             totals.absent
         )
     } else {
         format!(
-            "Cleanup recorded: {} moved, {} already absent",
-            totals.moved, totals.absent
+            "Cleanup recorded: {} deleted, {} already absent",
+            totals.deleted, totals.absent
         )
     };
-    // No positive movement evidence means no animated failure receipt. A
+    // No proof of a deletion means no animated failure receipt. A
     // legitimate already-absent-only completion still has a static report.
-    if totals.moved == 0 && (totals.failed > 0 || totals.not_completed > 0 || receipt.interrupted) {
+    if totals.deleted == 0 && (totals.failed > 0 || totals.not_completed > 0 || receipt.interrupted)
+    {
         return Err(status);
     }
     Ok((status, receipt))
@@ -2043,13 +2044,7 @@ fn execute_backup_rollback(row: BackupRow, operation_remainder: bool) -> Result<
             row.backup_id
         ));
     }
-    let vault = std::env::var_os("WCLEANER_BACKUP_VAULT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(r"C:\ProgramData")
-                .join("WCleaner")
-                .join("BackupVault")
-        });
+    let vault = row.vault.clone();
     wcleaner_backup::validate_backup_vault_path(&vault).map_err(|error| error.to_string())?;
     // Verify the backup payload on demand, immediately before the mutation.
     // Startup-time verification was dropped from the inventory load because it
@@ -3536,10 +3531,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cx.ui.signal(Vec::<bool>::new()),
                         module.clone(),
                         query.clone(),
-                        (
-                            !hidden_modules.iter().any(|id| id == "history"),
-                            !hidden_modules.iter().any(|id| id == "backups"),
-                        ),
+                        !hidden_modules.iter().any(|id| id == "history"),
                     ),
                     bulk: programs::bulk::BulkUi::new(cx.ui.signal(0_u64), cx.ui.signal(0_f32)),
                     pool: pool.clone(),
@@ -5035,6 +5027,9 @@ struct BrowserPrivacyRow {
 #[derive(Clone)]
 
 struct BackupRow {
+    /// Where this backup is, so that a restore reads the same folder.
+    vault: std::path::PathBuf,
+
     kind: &'static str,
 
     backup_id: String,
@@ -5050,18 +5045,33 @@ struct BackupRow {
     created_epoch_seconds: u64,
 }
 
-fn load_backup_rows() -> Vec<BackupRow> {
-    let vault = std::env::var_os("WCLEANER_BACKUP_VAULT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(r"C:\ProgramData")
-                .join("WCleaner")
-                .join("BackupVault")
-        });
+/// Backups made without admin rights are in the user's own vault, the others
+/// in the protected one, which Windows may not let this process read. With
+/// admin rights, only the protected vault can be trusted.
+fn backup_vaults() -> Vec<std::path::PathBuf> {
+    if let Some(vault) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
+        return vec![vault.into()];
+    }
+    let mut vaults = vec![wcleaner_windows::machine_backup_vault()];
+    if wcleaner_windows::current_process_is_elevated() == Some(false) {
+        vaults.extend(wcleaner_windows::user_backup_vault());
+    }
+    vaults
+}
 
+fn load_backup_rows() -> Vec<BackupRow> {
+    let mut rows = backup_vaults()
+        .iter()
+        .flat_map(|vault| load_vault_rows(vault))
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.created_epoch_seconds));
+    rows
+}
+
+fn load_vault_rows(vault: &std::path::Path) -> Vec<BackupRow> {
     let mut rows = Vec::new();
 
-    if let Ok(catalog) = wcleaner_backup::list_file_backups_unverified(&vault) {
+    if let Ok(catalog) = wcleaner_backup::list_file_backups_unverified(vault) {
         rows.extend(catalog.backups.into_iter().map(|backup| {
             // Verification hashes the full backup payload, so it cannot run
             // inside the startup inventory load: a large vault would block the
@@ -5070,6 +5080,8 @@ fn load_backup_rows() -> Vec<BackupRow> {
             let verification = "deferred".to_string();
 
             BackupRow {
+                vault: vault.to_path_buf(),
+
                 kind: "file",
 
                 backup_id: backup.backup_id,
@@ -5091,6 +5103,8 @@ fn load_backup_rows() -> Vec<BackupRow> {
                 .corrupt_backup_ids
                 .into_iter()
                 .map(|backup_id| BackupRow {
+                    vault: vault.to_path_buf(),
+
                     kind: "file",
 
                     detail: "corrupt backup".into(),
@@ -5108,11 +5122,13 @@ fn load_backup_rows() -> Vec<BackupRow> {
         );
     }
 
-    if let Ok(catalog) = wcleaner_backup::registry::list_registry_backups_unverified(&vault) {
+    if let Ok(catalog) = wcleaner_backup::registry::list_registry_backups_unverified(vault) {
         rows.extend(catalog.backups.into_iter().map(|backup| {
             let verification = "deferred".to_string();
 
             BackupRow {
+                vault: vault.to_path_buf(),
+
                 kind: "registry",
 
                 backup_id: backup.backup_id,
@@ -5134,6 +5150,8 @@ fn load_backup_rows() -> Vec<BackupRow> {
                 .corrupt_backup_ids
                 .into_iter()
                 .map(|backup_id| BackupRow {
+                    vault: vault.to_path_buf(),
+
                     kind: "registry",
 
                     detail: "corrupt backup".into(),
@@ -5150,8 +5168,6 @@ fn load_backup_rows() -> Vec<BackupRow> {
                 }),
         );
     }
-
-    rows.sort_by_key(|row| std::cmp::Reverse(row.created_epoch_seconds));
 
     rows
 }

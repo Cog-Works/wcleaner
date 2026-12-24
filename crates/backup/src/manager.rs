@@ -786,6 +786,12 @@ fn non_reversible_change(target: &CleanupTarget) -> Option<(bool, NonReversibleC
             path.clone(),
             "Secure erasure is intentionally irreversible and is never represented as a recoverable leftover backup.",
         ),
+        CleanupTarget::JunkFile { path, .. } => (
+            false,
+            "junk_file_deletion",
+            path.clone(),
+            "Junk files are deleted for good and have no backup.",
+        ),
         CleanupTarget::ProcessTermination {
             process_id,
             executable_path,

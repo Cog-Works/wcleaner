@@ -1,6 +1,7 @@
 //! Junk Files is a review flow, not a select-and-delete shortcut: choose,
-//! approve, move. Consent belongs to one immutable snapshot; a fresh inventory
-//! or changed mask cannot silently broaden it, and approving moves nothing. A
+//! approve, delete. Consent belongs to one immutable snapshot; a fresh inventory
+//! or changed mask cannot silently broaden it, and approving deletes nothing.
+//! Deleted files have no backup, so a file that changed after the review stays. A
 //! receipt is delivered only by the typed job.
 mod failure;
 mod receipt;
@@ -83,8 +84,13 @@ impl Review {
     fn targets(&self) -> Vec<CleanupTarget> {
         self.rows
             .iter()
-            .map(|i| CleanupTarget::File {
-                path: self.scan.rows[*i].path.clone(),
+            .map(|i| {
+                let file = &self.scan.rows[*i];
+                CleanupTarget::JunkFile {
+                    path: file.path.clone(),
+                    size_bytes: file.logical_bytes,
+                    modified_unix_seconds: file.modified_unix_seconds,
+                }
             })
             .collect()
     }
@@ -151,14 +157,14 @@ impl Completion {
                 return None;
             }
             tiles[index] = match outcome {
-                Outcome::Vault(_) | Outcome::RecycleBin(_) => motion::ReceiptTile::Removed,
+                Outcome::Deleted(_) => motion::ReceiptTile::Removed,
                 Outcome::Failed | Outcome::NotCompleted => motion::ReceiptTile::Unchanged,
                 Outcome::Absent => motion::ReceiptTile::Inactive,
             };
         }
         Some(Self {
             scope: review.scope.clone(),
-            ticket: motion::DustTicket::new(!receipt.interrupted && totals.moved > 0),
+            ticket: motion::DustTicket::new(!receipt.interrupted && totals.deleted > 0),
             receipt,
             totals,
             sizes: Rc::new(sizes),
@@ -186,7 +192,6 @@ pub(super) struct CleanupUi {
     pub(crate) query: Signal<String>,
     offset: Signal<f32>,
     history_available: bool,
-    restore_available: bool,
     state: Rc<RefCell<State>>,
 }
 
@@ -197,7 +202,7 @@ impl CleanupUi {
         selection: Signal<Vec<bool>>,
         route: Signal<DesktopModule>,
         query: Signal<String>,
-        (history_available, restore_available): (bool, bool),
+        history_available: bool,
     ) -> Self {
         Self {
             revision,
@@ -206,7 +211,6 @@ impl CleanupUi {
             query,
             offset,
             history_available,
-            restore_available,
             state: Rc::default(),
         }
     }
@@ -296,7 +300,7 @@ impl CleanupUi {
         let removed = {
             let mut state = self.state.borrow_mut();
             // Dropping presentation does not alter the journal or abort a
-            // verified backup. A late callback may not restart the effect.
+            // deletion. A late callback may not restart the effect.
             let working = state.pending.take().is_some();
             state.receipt.take().is_some() || working
         };
@@ -538,7 +542,7 @@ pub(crate) fn bar(exec: &Rc<DesktopExec>, language: &str) -> (String, Vec<View>)
         }
     };
     if let Some(job) = working {
-        let label = t("Moving files", "Dateien werden verschoben");
+        let label = t("Deleting files", "Dateien werden gelöscht");
         return (
             format!(
                 "{label}: {}, {}",
@@ -555,15 +559,15 @@ pub(crate) fn bar(exec: &Rc<DesktopExec>, language: &str) -> (String, Vec<View>)
             let lang = language.to_owned();
             let label = copy(
                 language,
-                &format!("Move {amount}"),
-                &format!("{amount} verschieben"),
+                &format!("Delete {amount}"),
+                &format!("{amount} löschen"),
             )
             .to_owned();
             let ready = ui.cleared_to_start(zgx::clock::now()).is_some();
             return (
                 t(
-                    "Approved. Nothing has been moved yet.",
-                    "Freigegeben. Es wurde noch nichts verschoben.",
+                    "Approved. Nothing is deleted yet.",
+                    "Freigegeben. Es wurde noch nichts gelöscht.",
                 )
                 .into(),
                 vec![
@@ -584,8 +588,8 @@ pub(crate) fn bar(exec: &Rc<DesktopExec>, language: &str) -> (String, Vec<View>)
         .to_owned();
         return (
             t(
-                "Check the list. Nothing has been moved.",
-                "Prüfen Sie die Liste. Es wurde nichts verschoben.",
+                "Check the list. Nothing is deleted yet.",
+                "Prüfen Sie die Liste. Es wurde noch nichts gelöscht.",
             )
             .into(),
             vec![
@@ -605,14 +609,6 @@ pub(crate) fn bar(exec: &Rc<DesktopExec>, language: &str) -> (String, Vec<View>)
                 bar_button(t("Operation History", "Vorgangsverlauf"), &[], false)
                     .id("cleanup-history")
                     .on_click(move || ui.leave_for(DesktopModule::OperationHistory)),
-            );
-        }
-        if ui.restore_available {
-            let ui = ui.clone();
-            buttons.push(
-                bar_button(t("Restore files", "Dateien wiederherstellen"), &[], false)
-                    .id("cleanup-restore")
-                    .on_click(move || ui.leave_for(DesktopModule::Backups)),
             );
         }
         buttons.push(
@@ -699,17 +695,6 @@ pub(crate) fn menu(exec: &Rc<DesktopExec>, language: &str) -> Vec<Action> {
             },
         ));
     }
-    if ui.restore_available {
-        let ui = ui.clone();
-        menu.push(Action::new(
-            "archive-restore",
-            t(
-                "Restore files from a backup",
-                "Dateien aus einer Sicherung wiederherstellen",
-            ),
-            move || ui.leave_for(DesktopModule::Backups),
-        ));
-    }
     let run = exec.clone();
     let lang = language.to_owned();
     menu.push(Action::new(
@@ -788,20 +773,8 @@ fn cleanup_steps(at: usize, amount: String, language: &str) -> View {
                 .into(),
             ),
             (
-                t("Move", "Verschieben"),
-                t(
-                    "To the backup vault or Recycle Bin",
-                    "In den Sicherungsspeicher oder Papierkorb",
-                )
-                .into(),
-            ),
-            (
-                t("Restore", "Zurückholen"),
-                t(
-                    "From Backup Manager or the bin",
-                    "Aus Sicherung oder Papierkorb",
-                )
-                .into(),
+                t("Delete", "Löschen"),
+                t("For good, without a backup", "Endgültig, ohne Sicherung").into(),
             ),
         ],
         at,
@@ -855,8 +828,17 @@ fn review_page(plan: &Review, approved: bool, language: &str, offset: Signal<f32
         .child(label(
             copy(
                 language,
-                "Moved files may still use disk space until you empty the backup vault or Recycle Bin. Protected and unselected files are left out.",
-                "Verschobene Dateien können Platz belegen, bis Sicherungsspeicher oder Papierkorb geleert sind. Geschützte und nicht ausgewählte Dateien bleiben unberührt.",
+                "These files are deleted for good. They don't go to the Recycle Bin and can't be restored.",
+                "Diese Dateien werden endgültig gelöscht. Sie kommen nicht in den Papierkorb und lassen sich nicht wiederherstellen.",
+            ),
+            14.,
+            c.caution,
+        ))
+        .child(label(
+            copy(
+                language,
+                "Protected files, unselected files and files that change after this review stay where they are.",
+                "Geschützte, nicht ausgewählte und nach dieser Prüfung geänderte Dateien bleiben unberührt.",
             ),
             13.,
             c.secondary,
@@ -911,8 +893,7 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
     let c = colors();
     let receipt = &done.receipt;
     let Totals {
-        moved,
-        recycled,
+        deleted,
         absent: missing,
         failed,
         not_completed,
@@ -924,7 +905,7 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
         && missing == 0
         && failed == 0
         && not_completed == 0
-        && moved > 0;
+        && deleted > 0;
     let (glyph, tone, title, id) = if complete {
         (
             "circle-check",
@@ -940,7 +921,7 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
             "cleanup-receipt",
         )
     };
-    let report_label = copy(language, "Moved", "Verschoben").to_owned();
+    let report_label = copy(language, "Deleted", "Gelöscht").to_owned();
     let (sizes, kinds, tiles, ticket) = (
         done.sizes.clone(),
         done.kinds.clone(),
@@ -968,11 +949,11 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
             .child(label(name, 14., c.primary).grow().min_w(0.))
             .child(label(count.to_string(), 14., c.secondary))
     };
-    let summary = if moved == 0 {
+    let summary = if deleted == 0 {
         copy(
             language,
-            "No files were moved.",
-            "Keine Dateien wurden verschoben.",
+            "No files were deleted.",
+            "Es wurden keine Dateien gelöscht.",
         )
         .to_owned()
     } else {
@@ -980,14 +961,14 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
             "{} ({}). {}",
             copy(
                 language,
-                &format!("{} moved", files(moved, language)),
-                &format!("{} verschoben", files(moved, language)),
+                &format!("{} deleted", files(deleted, language)),
+                &format!("{} gelöscht", files(deleted, language)),
             ),
             size(bytes),
             copy(
                 language,
-                "Nothing was permanently deleted, so the copies may still use disk space.",
-                "Nichts wurde endgültig gelöscht. Die Kopien können weiter Platz belegen.",
+                "They are gone for good and there is no backup.",
+                "Sie sind endgültig gelöscht, es gibt keine Sicherung.",
             )
         )
     };
@@ -1017,8 +998,8 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
         details = details.child(label(
             copy(
                 language,
-                &format!("Already absent: {missing}. Not counted as moved."),
-                &format!("Bereits fehlend: {missing}. Nicht als verschoben gezählt."),
+                &format!("Already absent: {missing}. Not counted as deleted."),
+                &format!("Bereits fehlend: {missing}. Nicht als gelöscht gezählt."),
             ),
             14.,
             c.caution,
@@ -1042,14 +1023,14 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
         column()
             .w_full()
             .child(row_count(
-                "archive-restore",
-                copy(language, "Backup vault", "Sicherungsspeicher"),
-                moved - recycled,
+                "trash-2",
+                copy(language, "Deleted for good", "Endgültig gelöscht"),
+                deleted,
             ))
             .child(row_count(
-                "trash-2",
-                copy(language, "Recycle Bin", "Papierkorb"),
-                recycled,
+                "file-text",
+                copy(language, "Left in place", "Unverändert geblieben"),
+                failed + not_completed,
             ))
             .child(row_count(
                 "lock-keyhole",
@@ -1061,11 +1042,6 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
                 protected,
             )),
     );
-    if moved > 0 {
-        details = details
-            .child(rule())
-            .child(cleanup_steps(3, files(moved, language), language));
-    }
     ui::sweep_workspace(ring, details, exec.cleanup.offset.clone())
 }
 
@@ -1073,6 +1049,14 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
 mod tests {
     use super::*;
     use wcleaner_core::{CandidateAssessment, CandidateDisposition};
+
+    fn junk(path: &str) -> CleanupTarget {
+        CleanupTarget::JunkFile {
+            path: path.into(),
+            size_bytes: 10,
+            modified_unix_seconds: None,
+        }
+    }
 
     fn scan() -> Rc<JunkInventory> {
         let mut scan = JunkInventory {
@@ -1094,7 +1078,7 @@ mod tests {
                 modified_unix_seconds: None,
             });
             if name != "notes.tmp" {
-                scan.automatic_targets.push(CleanupTarget::File { path });
+                scan.automatic_targets.push(junk(&path));
             }
         }
         scan.automatic_targets.reverse();
@@ -1115,12 +1099,12 @@ mod tests {
             runtime.signal(mask),
             runtime.signal(DesktopModule::JunkFiles),
             runtime.signal(String::new()),
-            (true, true),
+            true,
         )
     }
 
     #[test]
-    fn approving_moves_nothing_and_a_double_click_cannot_start_the_move() {
+    fn approving_deletes_nothing_and_a_double_click_cannot_start_it() {
         let runtime = zgx::reactive::Runtime::new();
         let mask = vec![true, false, false, false, false];
         let ui = sample_ui(&runtime, mask.clone());
@@ -1189,7 +1173,7 @@ mod tests {
                 path: path.clone(),
                 ..sample.clone()
             });
-            data.automatic_targets.push(CleanupTarget::File { path });
+            data.automatic_targets.push(junk(&path));
         }
         let plan = Review::selected(scope(), scan, &[true; 199]).unwrap();
         let mut ui = Ui::new(1114., 600.);
@@ -1230,12 +1214,7 @@ mod tests {
         };
         assert!(Review::selected(filtered.clone(), scan.clone(), &mask).is_none());
         let one = Review::selected(filtered, scan, &[false, true, false, false, false]).unwrap();
-        assert_eq!(
-            one.targets(),
-            vec![CleanupTarget::File {
-                path: r"C:\Temp\one.tmp".into()
-            }]
-        );
+        assert_eq!(one.targets(), vec![junk(r"C:\Temp\one.tmp")]);
     }
 
     #[test]
@@ -1280,7 +1259,7 @@ mod tests {
             runtime.signal(vec![]),
             runtime.signal(DesktopModule::JunkFiles),
             runtime.signal("Tmp".to_owned()),
-            (true, true),
+            true,
         );
         let data = DesktopData {
             revision: scope().revision,
@@ -1299,7 +1278,7 @@ mod tests {
         let done = Completion::new(
             &review,
             Receipt {
-                outcomes: vec![Outcome::Vault(42)],
+                outcomes: vec![Outcome::Deleted(42)],
                 ..Receipt::default()
             },
             "1 item processed".into(),
@@ -1325,7 +1304,7 @@ mod tests {
             runtime.signal(mask.clone()),
             runtime.signal(DesktopModule::JunkFiles),
             runtime.signal(String::new()),
-            (true, true),
+            true,
         );
         let scan = scan();
         let old = Rc::new(Review::selected(scope(), scan.clone(), &mask).unwrap());
@@ -1345,14 +1324,14 @@ mod tests {
         let review = Review::selected(scope(), scan(), &[true, false, true, false, false]).unwrap();
         let title = "reported".into();
         let bad = Receipt {
-            outcomes: vec![Outcome::Vault(10)],
+            outcomes: vec![Outcome::Deleted(10)],
             ..Receipt::default()
         };
         assert!(Completion::new(&review, bad, title).is_none());
         let done = Completion::new(
             &review,
             Receipt {
-                outcomes: vec![Outcome::Vault(9), Outcome::Failed],
+                outcomes: vec![Outcome::Deleted(9), Outcome::Failed],
                 ..Receipt::default()
             },
             "reported partial".into(),
@@ -1362,7 +1341,7 @@ mod tests {
         assert!(matches!(done.tiles[0], motion::ReceiptTile::Removed));
         assert!(matches!(done.tiles[1], motion::ReceiptTile::Inactive));
         assert!(matches!(done.tiles[2], motion::ReceiptTile::Unchanged));
-        assert_eq!(done.totals.moved, 1);
+        assert_eq!(done.totals.deleted, 1);
         assert_eq!(done.totals.bytes, 9); // outcome, not the old preview amount
         assert_eq!(done.totals.failed, 1);
     }
@@ -1384,7 +1363,7 @@ mod tests {
             runtime.signal(vec![true, false, false, false, false]),
             route.clone(),
             query.clone(),
-            (true, true),
+            true,
         );
         let make = || {
             Rc::new(

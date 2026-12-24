@@ -53,7 +53,7 @@ pub(crate) fn junk_selection(inventory: &JunkInventory, search: &str) -> Vec<boo
         .automatic_targets
         .iter()
         .filter_map(|target| match target {
-            wcleaner_core::CleanupTarget::File { path } => Some(path.as_str()),
+            wcleaner_core::CleanupTarget::JunkFile { path, .. } => Some(path.as_str()),
             _ => None,
         })
         .collect::<BTreeSet<_>>();
@@ -679,8 +679,14 @@ mod tests {
             },
             modified_unix_seconds: None,
         });
-        scan.automatic_targets
-            .insert(0, wcleaner_core::CleanupTarget::File { path: path.into() });
+        scan.automatic_targets.insert(
+            0,
+            wcleaner_core::CleanupTarget::JunkFile {
+                path: path.into(),
+                size_bytes: 1,
+                modified_unix_seconds: None,
+            },
+        );
     }
 
     #[test]

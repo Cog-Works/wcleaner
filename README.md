@@ -80,9 +80,12 @@ read-only Programs list. Omit the flag to use real Windows inventory.
   search. **Esc** dismisses it. **F5** or **Ctrl+R** refreshes inventory.
 - Tick one or more programs to uninstall them from one list. You approve that
   exact list first, and approving starts nothing. Inspect leftover files and registry entries before authorizing
-  changes. The Junk Files review lists the exact selected paths; its result
-  distinguishes files moved to quarantine from files already absent. Quarantine
-  size is not a claim of physical disk space recovered.
+  changes. The Junk Files review lists the exact selected paths. Delete
+  removes them for good, without a backup, and the result distinguishes
+  deleted files from files already absent.
+- Windows asks for admin rights only when a change needs them, such as an
+  uninstall or a service. Junk files, browser data and your own startup
+  entries don't need them.
 - **Settings → Disk surface** previews the chart using sample sizes. **Reduce
   motion** skips transitions without hiding information. Windows' own reduced
   motion preference and high contrast take precedence.

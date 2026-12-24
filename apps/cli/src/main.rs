@@ -1548,6 +1548,9 @@ fn cleanup_target_identity(target: &wcleaner_core::CleanupTarget) -> String {
         wcleaner_core::CleanupTarget::File { path } => {
             format!("file:{}", wcleaner_core::normalize_path(path))
         }
+        wcleaner_core::CleanupTarget::JunkFile { path, .. } => {
+            format!("file:{}", wcleaner_core::normalize_path(path))
+        }
         wcleaner_core::CleanupTarget::Directory { path } => {
             format!("directory:{}", wcleaner_core::normalize_path(path))
         }
@@ -2190,9 +2193,7 @@ fn default_backup_vault() -> PathBuf {
     if let Some(path) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
         return PathBuf::from(path);
     }
-    std::path::Path::new(r"C:\ProgramData")
-        .join("WCleaner")
-        .join("BackupVault")
+    wcleaner_windows::default_backup_vault()
 }
 
 #[derive(Subcommand)]
@@ -16842,10 +16843,11 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
                     target,
                     wcleaner_core::CleanupTarget::SecureErasure { .. }
                         | wcleaner_core::CleanupTarget::FreeSpaceWipe { .. }
+                        | wcleaner_core::CleanupTarget::JunkFile { .. }
                 )
             }) {
                 return Err(target_invalid(
-                    "irreversible erasure cannot be resumed automatically; review the target and start a new explicit operation with fresh confirmation",
+                    "permanent deletion cannot be resumed automatically; review the target and start a new explicit operation with fresh confirmation",
                 ));
             }
             wcleaner_engine::validate_restart_resume_ready(&store, &operation_id)
