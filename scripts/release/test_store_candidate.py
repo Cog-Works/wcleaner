@@ -41,7 +41,7 @@ class StorePackageTests(TestCase):
         settings = {
             "PRODUCT_SOURCE_SHA": sha, "PRODUCT_REQUESTED_SHA": sha,
             "PRODUCT_SOURCE_LANE": "protected-main", "GITHUB_SHA": sha,
-            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "suryavamsi6/wcleaner",
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "Cog-Works/wcleaner",
             "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true",
             "RELEASE_TAG": "v1.2.8", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
         }

@@ -107,7 +107,7 @@ def promote(api, upload, expected, filename, version):
 
 def main():
     require(os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
-            and os.getenv("GITHUB_REPOSITORY") == "suryavamsi6/wcleaner"
+            and os.getenv("GITHUB_REPOSITORY") == "Cog-Works/wcleaner"
             and os.getenv("GITHUB_REF_PROTECTED") == "true"
             and os.getenv("GITHUB_REF") == "refs/heads/main", "Requires approved protected-main dispatch")
     folder = Path(sys.argv[1])

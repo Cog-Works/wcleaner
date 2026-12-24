@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # This is the only standalone publication entry point. Never run it from PR or tag-push builds.
 set -euo pipefail
-repository=suryavamsi6/wcleaner
+repository=Cog-Works/wcleaner
 [[ "$GITHUB_REPOSITORY" == "$repository" && "$GITHUB_EVENT_NAME" == workflow_dispatch &&
    "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true && "$PUBLIC_PREVIEW" == true &&
    "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVED_SHA" == "$GITHUB_SHA" &&

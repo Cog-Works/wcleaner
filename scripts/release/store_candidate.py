@@ -43,7 +43,7 @@ def info(source, channel="lab"):
                          and os.environ.get("GITHUB_REF_PROTECTED") == "true")
                         or (event == "push" and ref == f"refs/tags/{tag}"))
         need(lane == "protected-main" and valid_source
-             and os.environ.get("GITHUB_REPOSITORY") == "suryavamsi6/wcleaner",
+             and os.environ.get("GITHUB_REPOSITORY") == "Cog-Works/wcleaner",
              "Store package requires reviewed protected-main release provenance")
         need(sha == os.environ.get("GITHUB_SHA") == os.environ.get("PRODUCT_REQUESTED_SHA"),
              "Store request, CI event, and checkout do not name the same source")

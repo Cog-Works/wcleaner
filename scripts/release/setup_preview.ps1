@@ -7,7 +7,7 @@ if (-not $AllowUnsigned) {
     throw 'No trusted Inno signing pipeline is configured. -AllowUnsigned is required for preview builds only.'
 }
 if ($PublicPreRelease -and (
-    $env:GITHUB_REPOSITORY -cne 'suryavamsi6/wcleaner' -or
+    $env:GITHUB_REPOSITORY -cne 'Cog-Works/wcleaner' -or
     $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cne 'refs/heads/main' -or
     $env:GITHUB_REF_PROTECTED -cne 'true' -or $env:APPROVED_SHA -cnotmatch '^[0-9a-f]{40}$' -or
     $env:APPROVED_SHA -cne $env:GITHUB_SHA -or $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
