@@ -28,6 +28,9 @@ pub(super) fn output(script: &str, environment: &[(&str, &str)]) -> io::Result<O
     Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        // A PowerShell 7 parent exports its own module path, which stops Windows
+        // PowerShell from loading built-in modules. Unset, it uses its default.
+        .env_remove("PSModulePath")
         .envs(environment.iter().copied())
         .output()
 }

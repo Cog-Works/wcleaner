@@ -6804,7 +6804,7 @@ pub fn authenticode_signature(path: &std::path::Path) -> Result<AuthenticodeSign
     // Single-quoted PowerShell string literal with embedded quotes doubled;
     // the path can never escape into command position.
     let script = format!(
-        "$s = Get-AuthenticodeSignature -FilePath '{}'; Write-Output $s.Status.ToString(); if ($s.SignerCertificate) {{ Write-Output $s.SignerCertificate.Thumbprint }} else {{ Write-Output 'NONE' }}",
+        "$ErrorActionPreference = 'Stop'; $s = Get-AuthenticodeSignature -FilePath '{}'; Write-Output $s.Status.ToString(); if ($s.SignerCertificate) {{ Write-Output $s.SignerCertificate.Thumbprint }} else {{ Write-Output 'NONE' }}",
         display
     );
     let output = background_powershell::output(&script, &[])
@@ -8301,7 +8301,7 @@ pub fn bind_vendor_executable(program: &str) -> Result<VendorExecutableBinding, 
     let identity_before = vendor_file_identity(&file)?;
     let hash_before = sha256_open_file_hex(&mut file)?;
     // Verify the plain path: PowerShell treats the `?` in a canonical `\\?\`
-    // prefix as a wildcard and would find no file to check.
+    // prefix as a wildcard, so it may not find the file.
     let verbatim = canonical.to_string_lossy();
     let plain = verbatim.strip_prefix(r"\\?\").unwrap_or(&verbatim);
     let signature = authenticode_signature(std::path::Path::new(plain)).map_err(|error| {
