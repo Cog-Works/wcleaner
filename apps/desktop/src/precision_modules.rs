@@ -19,8 +19,9 @@ mod trace;
 pub(super) use apps::{browser_extensions_list, hunter_windows_list, windows_apps_list};
 pub(super) use archive::{backup_list, operation_history_list};
 pub(super) use clean::junk_files_list;
+use clean::{cleanup_footer, sector_card};
 pub(crate) use clean::{
-    cleanup_footer, file_icon, junk_header_tools, junk_selection, sector_card, sweep_workspace,
+    file_kind, junk_selection, kind_dot, kind_heading, kind_name, open_temp_folder, sweep_workspace,
 };
 pub(super) use privacy::browser_privacy_list;
 pub(super) use settings::settings_view;
@@ -64,54 +65,7 @@ pub(crate) fn icon_action(name: &str, label: impl Into<String>, accent: bool) ->
         )
 }
 
-/// The same asynchronous scan path as F5, including the host's busy guard.
-/// Passing an empty short label requests the compact, still named toolbar button.
-pub(crate) fn refresh_control(exec: &Option<Rc<DesktopExec>>, language: &str, label: &str) -> View {
-    let name = tr(language, "action.refresh");
-    let button = if label.is_empty() {
-        control(&name, false)
-            .px(space::RELATED)
-            .child(icon("refresh-cw", colors().primary, 17.))
-    } else {
-        icon_action("refresh-cw", label, false)
-    }
-    .shortcut("F5");
-    let Some(worker) = exec.clone() else {
-        return button
-            .disabled(true)
-            .tooltip(tr(language, "action.refresh-unavailable"));
-    };
-    let running = worker.running.clone();
-    let button = button
-        .disabled_when(move || running.get())
-        .on_click(move || {
-            if worker.running.with_untracked(|busy| *busy) {
-                return;
-            }
-            worker.cleanup.clear_receipt();
-            start_desktop_inventory_load(
-                &worker.pool,
-                &worker.tasks,
-                worker.data.clone(),
-                worker.status.clone(),
-                worker.running.clone(),
-                worker.inventory_view.clone(),
-                worker.cancel_state.clone(),
-            )
-        });
-    if label.is_empty() {
-        button.tooltip(name)
-    } else {
-        button
-    }
-}
-
-fn refresh(exec: &Option<Rc<DesktopExec>>, language: &str) -> View {
-    refresh_control(exec, language, copy(language, "Refresh", "Aktualisieren"))
-}
-
 pub(crate) fn page(
-    heading: impl Into<String>,
     summary: impl Into<String>,
     tools: Option<View>,
     offset: Signal<f32>,
@@ -120,7 +74,7 @@ pub(crate) fn page(
     let mut header = row()
         .id("module-header")
         .w_full()
-        .min_h(66.)
+        .min_h(36.)
         .items_center()
         .gap(space::GROUP)
         .when_container(narrow(856.), |s| {
@@ -132,7 +86,6 @@ pub(crate) fn page(
                 .grow()
                 .gap(space::TIGHT)
                 .when_container(narrow(856.), |s| s.w_full())
-                .child(crate::motion::route_label(headline(heading, 32.)))
                 .child(note(summary).text_size(scaled_font(14.))),
         );
     if let Some(tools) = tools {
@@ -176,7 +129,7 @@ fn card() -> View {
         .rounded(space::PANEL)
         .border_1()
         .border_color(rgb(c.border))
-        .bg(rgb(c.surface))
+        .bg(c.fill(c.surface))
         .overflow_hidden()
 }
 
@@ -195,7 +148,7 @@ fn badge(label: impl Into<String>, fg: u32, bg: u32) -> View {
         .gap(space::TIGHT)
         .px(space::RELATED)
         .py(space::TIGHT)
-        .bg(rgb(bg))
+        .bg(colors().fill(bg))
         .rounded(6.)
         .child(
             note(label)
@@ -212,7 +165,7 @@ fn seal(label: impl Into<String>, glyph: &str, fg: u32, bg: u32) -> View {
         .gap(space::TIGHT)
         .px(space::RELATED)
         .py(space::TIGHT)
-        .bg(rgb(bg))
+        .bg(colors().fill(bg))
         .rounded(6.)
         .child(icon(glyph, fg, 14.))
         .child(
@@ -239,34 +192,65 @@ fn count_badge(count: usize) -> View {
 
 fn choice(label: impl Into<String>, selected: bool) -> View {
     let c = colors();
-    button()
+    let rest = c.fill(if selected { c.selected } else { c.sidebar });
+    choice_on(label, selected, rest)
+}
+
+/// One of a set where exactly one is current; see `tabs`.
+fn choice_in(glide: &crate::motion::Glide, label: impl Into<String>, selected: bool) -> View {
+    let c = colors();
+    let rest = glide.rest(selected, c.fill(c.selected));
+    glide.follow(choice_on(label, selected, rest), move || selected)
+}
+
+fn choice_on(label: impl Into<String>, selected: bool, rest: zgx::scene::Color) -> View {
+    let c = colors();
+    let face = button()
         .px(space::GROUP)
         .py(space::TIGHT)
         .min_h(30.)
         .rounded(6.)
         .border(if c.contrast() && selected { 1. } else { 0. })
-        .bg(rgb(if selected { c.selected } else { c.sidebar }))
+        .bg(rest)
         .border_color(rgb(c.primary))
         .items_center()
         .justify_center()
         .selected_when(move || selected)
-        .hover(move |s| s.bg(rgb(if selected { c.selected } else { c.hover })))
-        .active(move |s| s.bg(rgb(c.selected)))
-        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-        .child(
-            text(label)
-                .text_wrap(true)
-                .text_size(scaled_font(13.))
-                .font_weight(500)
-                .text_color(rgb(if selected { c.primary } else { c.secondary })),
-        )
+        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.));
+    let over = if selected { rest } else { c.fill(c.hover) };
+    crate::motion::touch(face, rest, (over, 6.)).child(
+        text(label)
+            .text_wrap(true)
+            .text_size(scaled_font(13.))
+            .font_weight(500)
+            .text_color(rgb(if selected { c.primary } else { c.secondary })),
+    )
+}
+
+/// Lines are white in high contrast, where a white knob would vanish on them.
+fn switch_track(on: bool) -> u32 {
+    let c = colors();
+    match on {
+        true => c.accent,
+        false if c.contrast() => c.canvas,
+        false => c.strong,
+    }
+}
+
+/// Tabs whose highlight slides to the current one. The name has to be unique,
+/// because it finds the position again when a choice remounts the page.
+fn sliding_tabs(name: &str) -> (crate::motion::Glide, View) {
+    let c = colors();
+    let glide = crate::motion::glide(name, 0);
+    let bar = glide.host(tabs(), c.fill(c.selected), 6.);
+    (glide, bar)
 }
 
 fn tabs() -> View {
     let c = colors();
     cluster()
         .gap(space::TIGHT)
-        .bg(rgb(c.sidebar))
+        .bg(c.fill(c.sidebar))
         .border_1()
         .border_color(rgb(c.border))
         .rounded(9.)
@@ -365,7 +349,7 @@ fn table_header(labels: [&str; 3], middle: f64, launch: bool) -> View {
         .py(space::RELATED)
         .items_center()
         .gap(space::PANEL)
-        .bg(rgb(c.elevated))
+        .bg(c.fill(c.elevated))
         .when_container(narrow(TABLE_FOLD), |s| s.hidden())
         .child(
             note(labels[0])
@@ -386,7 +370,7 @@ fn record() -> View {
     row()
         .w_full()
         .min_h(108.)
-        .bg(rgb(colors().sidebar))
+        .bg(colors().fill(colors().sidebar))
         .items_center()
         .gap(space::PANEL)
         .px(space::PAGE)
@@ -458,6 +442,41 @@ pub(crate) fn instrument(max_diameter: f32, render: impl Fn(f32) -> View + 'stat
     })
 }
 
+/// [`instrument`] for a pane of its own: as large as both sides allow.
+pub(crate) fn fitted(max_diameter: f32, render: impl Fn(f32) -> View + 'static) -> View {
+    component(move |cx| {
+        let viewport = cx.state(None::<Signal<(f32, f32)>>);
+        let slot = viewport.clone();
+        column()
+            .w_full()
+            .h_full()
+            .min_w(0.)
+            .min_h(0.)
+            .items_center()
+            .justify_center()
+            .on_mount(move |node| {
+                slot.mutate(|size| {
+                    *size = node.observe_size();
+                    true
+                });
+            })
+            .child(switch(
+                move || {
+                    let (width, height) = viewport
+                        .with(|size| size.as_ref().map(Signal::get))
+                        .unwrap_or_default();
+                    (width.min(height).min(max_diameter) / space::UNIT).floor() as usize
+                },
+                move |units, _| {
+                    if units == 0 {
+                        return div();
+                    }
+                    render(units as f32 * space::UNIT)
+                },
+            ))
+    })
+}
+
 pub(crate) fn split() -> View {
     row()
         .w_full()
@@ -481,7 +500,7 @@ pub(crate) fn split_body() -> View {
 // timezone the journal can prove without historical offset information.
 fn event(epoch: u64, index: usize, count: usize, card: View, language: &str) -> View {
     let c = colors();
-    let stamp = utc(epoch);
+    let stamp = local(epoch);
     let (date, clock) = stamp.split_once(' ').unwrap_or((&stamp, ""));
     let date = column()
         .w(scaled_font(184.))
@@ -500,7 +519,7 @@ fn event(epoch: u64, index: usize, count: usize, card: View, language: &str) -> 
             div()
                 .w(1.)
                 .h(25.)
-                .bg(rgb(if index == 0 { c.canvas } else { c.border })),
+                .bg(c.fill(if index == 0 { c.panel } else { c.border })),
         )
         .child(
             row()
@@ -542,6 +561,7 @@ fn timeline(
     policy: &str,
 ) -> View {
     let c = colors();
+    let empty = events.is_empty();
     let mut body = stack().child(
         cluster()
             .w_full()
@@ -552,7 +572,7 @@ fn timeline(
             .child(div().grow())
             .child(key),
     );
-    if events.is_empty() {
+    if empty {
         body = body.child(records(events, search, language));
     } else {
         body = body.child(column().w_full().children_vec(events));
@@ -561,7 +581,12 @@ fn timeline(
         column()
             .w_full()
             .gap(space::RELATED)
-            .pl(10. * space::PAGE + space::GROUP)
+            // Line up with the entries, or with the page when there are none.
+            .pl(if empty {
+                0.
+            } else {
+                10. * space::PAGE + space::GROUP
+            })
             .when_container(narrow(952.), |s| s.pl(0.))
             .child(line())
             .child(notice("info", c.secondary, policy)),
@@ -665,8 +690,8 @@ fn records(rows: Vec<View>, search: &str, language: &str) -> View {
         let message = if search.is_empty() {
             copy(
                 language,
-                "No entries available. Refresh to check again.",
-                "Keine Einträge verfügbar. Erneut aktualisieren.",
+                "Nothing to show yet. Press F5 to check again.",
+                "Noch keine Einträge. Mit F5 erneut prüfen.",
             )
         } else {
             copy(
@@ -728,6 +753,25 @@ fn journal_date(date: &str, language: &str) -> String {
 
 // UTC rather than the machine's current offset: historical DST is not known
 // here. Split into Gregorian 400-year cycles, starting from 1 March 0000.
+/// The hour on this PC's clock, from 0 to 23.
+pub(crate) fn hour() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs());
+    let shift = wcleaner_windows::local_offset_seconds(now).unwrap_or(0);
+    now.saturating_add_signed(shift) / 3600 % 24
+}
+
+/// The time on this PC's clock. Falls back to UTC, which says so.
+fn local(seconds: u64) -> String {
+    match wcleaner_windows::local_offset_seconds(seconds) {
+        Some(offset) if seconds > 0 => utc(seconds.saturating_add_signed(offset))
+            .trim_end_matches(" UTC")
+            .to_owned(),
+        _ => utc(seconds),
+    }
+}
+
 fn utc(seconds: u64) -> String {
     if seconds == 0 {
         return "—".into();

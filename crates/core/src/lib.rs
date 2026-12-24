@@ -1,5 +1,6 @@
 pub mod inventory_view;
 pub mod junk;
+pub mod leftovers;
 pub mod resources;
 pub mod restore_point;
 pub mod settings;
@@ -77,7 +78,8 @@ pub fn install_entry_identity_hash(entry: &InstallEntry) -> String {
     )
 }
 
-/// Require an exclusive live registration, even for items selected in Advanced mode.
+/// Require an exclusive live registration, or for a program that is already
+/// uninstalled the rules in [`leftovers::uninstalled_owner_matches`], even for items selected in Advanced mode.
 /// Display-name matches in profile folders and shared Run keys are insufficient.
 pub fn reviewed_owner_matches(
     plan: &OperationPlan,
@@ -87,10 +89,14 @@ pub fn reviewed_owner_matches(
     let CleanupTarget::ReviewedLeftover {
         owner_sha256,
         source,
+        uninstalled_root,
     } = target
     else {
         return false;
     };
+    if uninstalled_root.is_some() {
+        return leftovers::uninstalled_owner_matches(target, entries);
+    }
     let mut owners = entries.iter().filter(|entry| {
         let (path, root) = match source {
             ReviewedSource::File { path, .. } => (path, entry.install_location.as_deref()),
@@ -328,6 +334,10 @@ pub enum CleanupTarget {
     ReviewedLeftover {
         owner_sha256: String,
         source: ReviewedSource,
+        /// Set when the program is no longer registered: the folder or key the
+        /// item was found under. See [`leftovers`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uninstalled_root: Option<String>,
     },
     RegistryKey {
         path: String,
@@ -343,6 +353,15 @@ pub enum CleanupTarget {
     },
     Directory {
         path: String,
+    },
+    /// A reviewed junk file that is deleted for good, without a backup. The
+    /// size and time are what the reviewer saw. A file that changed since is
+    /// left in place.
+    JunkFile {
+        path: String,
+        size_bytes: u64,
+        #[serde(default)]
+        modified_unix_seconds: Option<u64>,
     },
     StartupEntry {
         startup_id: String,
@@ -612,6 +631,13 @@ pub enum PrivilegedOperation {
         operation_id: OperationId,
         path: String,
     },
+    DeleteJunkFile {
+        operation_id: OperationId,
+        path: String,
+        size_bytes: u64,
+        #[serde(default)]
+        modified_unix_seconds: Option<u64>,
+    },
     RestoreQuarantinedFile {
         operation_id: OperationId,
         backup_id: String,
@@ -800,6 +826,7 @@ impl PrivilegedOperation {
             | Self::BackupRegistryHives { operation_id, .. }
             | Self::RehearseRegistryHiveRecovery { operation_id, .. }
             | Self::QuarantineFile { operation_id, .. }
+            | Self::DeleteJunkFile { operation_id, .. }
             | Self::RestoreQuarantinedFile { operation_id, .. }
             | Self::DeleteRegistryKey { operation_id, .. }
             | Self::DeleteRegistryValue { operation_id, .. }
@@ -895,6 +922,34 @@ pub fn validate_privileged_request(
             if !request.plan.targets.iter().any(|target| {
                 matches!(target, CleanupTarget::File { path: approved } if path == approved)
             }) {
+                return Err(PrivilegedRequestError::TargetOutsidePlan);
+            }
+        }
+        PrivilegedOperation::DeleteJunkFile {
+            path,
+            size_bytes,
+            modified_unix_seconds,
+            ..
+        } => {
+            // There is no undo, so nothing short of the exact reviewed file
+            // is accepted, and never a personal document.
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            let approved = request.plan.module == Module::JunkFiles
+                && !name.is_empty()
+                && !is_protected_user_document_name(name)
+                && request.plan.targets.iter().any(|target| {
+                    matches!(
+                        target,
+                        CleanupTarget::JunkFile {
+                            path: approved,
+                            size_bytes: approved_size,
+                            modified_unix_seconds: approved_time,
+                        } if approved == path
+                            && approved_size == size_bytes
+                            && approved_time == modified_unix_seconds
+                    )
+                });
+            if !approved {
                 return Err(PrivilegedRequestError::TargetOutsidePlan);
             }
         }
@@ -2012,6 +2067,7 @@ pub fn cleanup_target_identity(target: &CleanupTarget) -> String {
             ..
         } => format!("registry value: {key_path}\\{value_name}"),
         CleanupTarget::File { path } => format!("file: {path}"),
+        CleanupTarget::JunkFile { path, .. } => format!("junk file, deleted for good: {path}"),
         CleanupTarget::Directory { path } => format!("directory: {path}"),
         CleanupTarget::StartupEntry { name, command, .. } => format!("startup {name}: {command}"),
         other => format!("{other:?}"),
@@ -2197,6 +2253,52 @@ mod tests {
             check(&plan, path),
             Err(PrivilegedRequestError::TargetOutsidePlan)
         );
+    }
+
+    #[test]
+    fn junk_deletion_accepts_only_the_exact_reviewed_file() {
+        let mut plan = plan(AccountScope::CurrentUser);
+        plan.module = Module::JunkFiles;
+        let target = |path: &str| CleanupTarget::JunkFile {
+            path: path.into(),
+            size_bytes: 5,
+            modified_unix_seconds: Some(6),
+        };
+        let path = r"C:\Temp\single.tmp";
+        plan.targets = vec![target(path)];
+        let check = |plan: &OperationPlan, path: &str, size_bytes, time| {
+            validate_privileged_request(&request_for(
+                plan,
+                PrivilegedOperation::DeleteJunkFile {
+                    operation_id: plan.id.clone(),
+                    path: path.into(),
+                    size_bytes,
+                    modified_unix_seconds: time,
+                },
+                100,
+            ))
+        };
+        let refused = Err(PrivilegedRequestError::TargetOutsidePlan);
+        assert_eq!(check(&plan, path, 5, Some(6)), Ok(()));
+        assert_eq!(check(&plan, path, 4, Some(6)), refused);
+        assert_eq!(check(&plan, path, 5, None), refused);
+        assert_eq!(
+            check(&plan, r"C:\Temp\single.tmp\other.tmp", 5, Some(6)),
+            refused
+        );
+        for other in [
+            CleanupTarget::File { path: path.into() },
+            CleanupTarget::Directory { path: path.into() },
+        ] {
+            plan.targets = vec![other];
+            assert_eq!(check(&plan, path, 5, Some(6)), refused);
+        }
+        let document = r"C:\Temp\report.docx";
+        plan.targets = vec![target(document)];
+        assert_eq!(check(&plan, document, 5, Some(6)), refused);
+        plan.targets = vec![target(path)];
+        plan.module = Module::DesktopUninstall;
+        assert_eq!(check(&plan, path, 5, Some(6)), refused);
     }
 
     #[test]

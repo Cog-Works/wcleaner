@@ -588,3 +588,60 @@ fn backup_manager_restores_subset_then_remainder_after_engine_restart() {
     }
     assert!(!f.registry.removed.get());
 }
+
+#[test]
+fn files_of_an_uninstalled_program_take_their_empty_folders_with_them() {
+    let f = Fixture::new();
+    let gone = f.dir.path().join("app/gone");
+    fs::create_dir_all(gone.join("logs/old")).unwrap();
+    fs::write(gone.join("logs/old/a.log"), "log").unwrap();
+    let remove = |file: &Path| {
+        let file = file.canonicalize().unwrap();
+        let source = preview(
+            &CleanupTarget::File {
+                path: file.display().to_string(),
+            },
+            &f.registry,
+        )
+        .unwrap();
+        let target = CleanupTarget::ReviewedLeftover {
+            owner_sha256: install_entry_identity_hash(&f.entry),
+            source,
+            uninstalled_root: Some(gone.canonicalize().unwrap().display().to_string()),
+        };
+        let outcome = Recovery {
+            vault: &f.dir.path().join("vault"),
+            operation_id: "gone",
+            now: 110,
+            space: &Space(true),
+            security: None,
+            registry: &f.registry,
+        }
+        .apply(&target, || Ok(true), |_| panic!("not a key"))
+        .unwrap();
+        let Outcome::Applied { backup_id } = outcome else {
+            panic!("{outcome:?}")
+        };
+        backup_id
+    };
+
+    fs::write(gone.join("other"), "other").unwrap();
+    let log = remove(&gone.join("logs/old/a.log"));
+    assert!(!gone.join("logs").exists());
+    check_file(&gone.join("other"), "other");
+    let other = remove(&gone.join("other"));
+    assert!(!gone.exists());
+    // Nothing above the program's own folder is touched, even when empty.
+    f.check("keep", "keep");
+
+    let vault = f.dir.path().join("vault");
+    for id in [log, other] {
+        wcleaner_backup::restore_backup(&vault, &id, None).unwrap();
+    }
+    check_file(&gone.join("logs/old/a.log"), "log");
+    check_file(&gone.join("other"), "other");
+}
+
+fn check_file(path: &Path, contents: &str) {
+    assert_eq!(fs::read_to_string(path).unwrap(), contents);
+}

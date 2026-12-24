@@ -128,7 +128,7 @@ fn entry(name: &str, publisher: &str, folder: &Path, kind: InstallKind) -> Insta
 }
 
 #[test]
-fn registered_display_icon_wins_and_arbitrary_redlauncher_root_is_refused() {
+fn registered_display_icon_wins_and_the_named_program_fills_in() {
     let fixture = FixtureDir::new();
     let folder = fixture.folder("REDlauncher");
     executable_fixture(&folder, "REDlauncher.exe");
@@ -145,111 +145,84 @@ fn registered_display_icon_wins_and_arbitrary_redlauncher_root_is_refused() {
         Some(expected),
         "an explicit valid registration wins"
     );
-    assert!(program_icon_for_entry(&entry, None).is_none());
-    assert!(
-        program_icon_for_entry(&entry, Some(&display_icon(&folder.join("missing.ico"), 0)))
-            .is_none(),
-        "matching the registered name and filename under TEMP is not sufficient evidence"
-    );
-}
-
-#[test]
-fn matching_riot_and_python_launcher_filenames_in_temp_do_not_count_as_install_evidence() {
-    for (name, publisher, folder_name, filename, kind) in [
-        (
-            "Riot Client",
-            "Riot Games, Inc.",
-            "Riot Client",
-            "RiotClientServices.exe",
-            InstallKind::Exe,
-        ),
-        (
-            "Python Launcher",
-            "Python Software Foundation",
-            "Launcher",
-            "py.exe",
-            InstallKind::Msi,
-        ),
-    ] {
-        let fixture = FixtureDir::new();
-        let folder = fixture.folder(folder_name);
-        executable_fixture(&folder, "unrelated.exe");
-        let entry = entry(name, publisher, &folder, kind);
-        let miss = program_icon_for_entry(&entry, None);
-        assert!(miss.is_none(), "do not guess another executable for {name}");
-        executable_fixture(&folder, filename);
-        assert!(
-            program_icon_for_entry(&entry, None).is_none(),
-            "unverified install directory for {name}"
+    for gone in [None, Some(display_icon(&folder.join("missing.ico"), 0))] {
+        assert_eq!(
+            program_icon_for_entry(&entry, gone.as_deref()).as_ref(),
+            Some(&fallback),
+            "the program of that name in its registered folder fills in"
         );
     }
 }
 
 #[test]
-fn uncertain_identity_or_missing_registry_evidence_has_no_fallback() {
+fn an_unrelated_program_in_the_install_folder_lends_no_icon() {
+    for (name, publisher, kind, related) in [
+        (
+            "Riot Client",
+            "Riot Games, Inc.",
+            InstallKind::Exe,
+            Some("RiotClientServices.exe"),
+        ),
+        (
+            "Python Launcher",
+            "Python Software Foundation",
+            InstallKind::Msi,
+            None,
+        ),
+        ("Other Program", "Other Publisher", InstallKind::Exe, None),
+    ] {
+        let fixture = FixtureDir::new();
+        let folder = fixture.folder("Program");
+        for unrelated in ["unrelated.exe", "py.exe", "Uninstall Other Program.exe"] {
+            executable_fixture(&folder, unrelated);
+        }
+        let entry = entry(name, publisher, &folder, kind);
+        assert!(
+            program_icon_for_entry(&entry, None).is_none(),
+            "do not guess another executable for {name}"
+        );
+        if let Some(related) = related {
+            executable_fixture(&folder, related);
+            assert!(program_icon_for_entry(&entry, None).is_some(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn remote_paths_and_uncertain_owners_have_no_icon() {
     let fixture = FixtureDir::new();
     let folder = fixture.folder("REDlauncher");
     executable_fixture(&folder, "REDlauncher.exe");
     let valid = entry("REDlauncher", "CD Projekt RED", &folder, InstallKind::Exe);
-    assert!(
-        program_icon_for_entry(
-            &InstallEntry {
-                publisher: Some("Other Publisher".into()),
-                ..valid.clone()
-            },
-            None,
-        )
-        .is_none()
-    );
-    let unknown = InstallEntry {
-        display_name: "Other Program".into(),
+    let remote = InstallEntry {
+        install_location: Some(r"\\remote.invalid\Programs".into()),
+        uninstall_command: Some(r"\\remote.invalid\Programs\remove.exe".into()),
         ..valid.clone()
     };
-    assert!(!wcleaner_windows::has_program_icon_fallback(&unknown));
-    assert!(program_icon_for_entry(&unknown, None).is_none());
     assert!(
-        program_icon_for_entry(
-            &unknown,
-            Some(r"\\remote.invalid\Programs\registered.ico,0"),
-        )
-        .is_none(),
+        program_icon_for_entry(&remote, Some(r"\\remote.invalid\Programs\registered.ico,0"))
+            .is_none(),
         "no remote resource is opened; the UI keeps initials"
     );
+    let bare = InstallEntry {
+        install_location: None,
+        ..valid.clone()
+    };
+    assert!(!wcleaner_windows::has_program_icon_fallback(
+        &InstallEntry {
+            display_name: "Other Program".into(),
+            ..bare
+        }
+    ));
     assert!(
         program_icon_for_entry(
             &InstallEntry {
                 owner_sid: Some("S-1-5-21-101-102-103-104".into()),
-                ..valid.clone()
+                ..valid
             },
             None,
         )
         .is_none(),
         "a machine installation cannot simultaneously claim a user SID"
-    );
-
-    let wrong_folder = fixture.folder("Other Install");
-    executable_fixture(&wrong_folder, "REDlauncher.exe");
-    assert!(
-        program_icon_for_entry(
-            &InstallEntry {
-                install_location: Some(wrong_folder.to_str().unwrap().to_owned()),
-                ..valid
-            },
-            None,
-        )
-        .is_none()
-    );
-
-    let python_root = fixture.folder("Python399");
-    executable_fixture(&python_root, "python.exe");
-    let component = entry(
-        "Python 3.99.42 Core Interpreter (64-bit)",
-        "Python Software Foundation",
-        &python_root,
-        InstallKind::Msi,
-    );
-    assert!(
-        program_icon_for_entry(&component, None).is_none(),
-        "a plausible filename without matching PEP 514 registration is not evidence"
     );
 }

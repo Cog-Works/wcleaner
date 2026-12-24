@@ -13,7 +13,11 @@ use std::{
 use wcleaner_core::{
     AccountScope, Approval, CandidateAssessment, CandidateDisposition, CandidateReason,
     CleanupTarget, Confidence, EvidenceKind, Module, OperationPlan, RegistryView, ScanIntensity,
+    normalize_path,
 };
+
+const FOLDER: &str = "Folder · context only";
+const KEY_WITH_SUBKEYS: &str = "Key · context only";
 
 #[derive(Clone, Debug)]
 pub struct ReviewOptions {
@@ -54,6 +58,7 @@ pub struct Review {
     files: Vec<Item>,
     registry: Vec<Item>,
     notices: Vec<String>,
+    uninstalled_roots: Vec<String>,
     approved: Option<(OperationPlan, Approval)>,
 }
 
@@ -64,6 +69,7 @@ impl Review {
             files: vec![],
             registry: vec![],
             notices: vec![],
+            uninstalled_roots: vec![],
             approved: None,
         }
     }
@@ -139,7 +145,7 @@ impl Review {
         for candidate in files.candidates {
             let (parent, name) = split_path(&candidate.path);
             let context = if candidate.is_directory {
-                "Folder · context only"
+                FOLDER
             } else if candidate.is_link || unavailable.contains(&candidate.path) {
                 "Link or unreadable file · skipped"
             } else {
@@ -212,7 +218,7 @@ impl Review {
                     let (parent, name) = split_path(&path);
                     let branch = branches.contains(&identity);
                     let context = if branch {
-                        "Key · context only"
+                        KEY_WITH_SUBKEYS
                     } else {
                         "Key including its values"
                     };
@@ -248,6 +254,22 @@ impl Review {
         }
     }
 
+    /// The program is gone, so its items are bound to the folder or key they
+    /// were found under. Call this after the scan and before the identities.
+    pub fn set_uninstalled_roots(&mut self, roots: Vec<String>) {
+        self.uninstalled_roots = roots.iter().map(|root| normalize_path(root)).collect();
+        for item in &mut self.files {
+            if item.context == FOLDER {
+                item.context = "Folder · removed once it is empty";
+            }
+        }
+        for item in &mut self.registry {
+            if item.context == KEY_WITH_SUBKEYS {
+                item.context = "Key with subkeys · remove those first, then scan again";
+            }
+        }
+    }
+
     /// Bind identity during the background scan, before any selection or consent.
     pub fn capture_identities(
         &mut self,
@@ -262,9 +284,16 @@ impl Review {
             };
             match capture(&target) {
                 Ok(source) => {
+                    let path = normalize_path(&item.path);
+                    let uninstalled_root = self
+                        .uninstalled_roots
+                        .iter()
+                        .find(|root| wcleaner_core::path_is_within_normalized(&path, root))
+                        .cloned();
                     item.target = Some(CleanupTarget::ReviewedLeftover {
                         owner_sha256: owner_sha256.into(),
                         source,
+                        uninstalled_root,
                     })
                 }
                 Err(error) => {

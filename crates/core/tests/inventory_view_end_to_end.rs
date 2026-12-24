@@ -362,9 +362,15 @@ fn empty_and_error_states_are_explicit_and_nondestructive() {
     let projection = project_inventory(&state, &[alpha], &metadata, "no-such-program", 0);
     assert!(projection.rows.is_empty());
     let no_match = inventory_empty_state_message(None, 1, 0, "no-such-program", &state).unwrap();
-    assert!(no_match.contains("No programs match"));
-    assert!(no_match.contains("search"));
-    assert!(no_match.contains("filters"));
+    assert!(no_match.contains("No programs match \u{201c}no-such-program\u{201d}."));
+    assert_eq!(
+        no_match.contains("left out"),
+        !state.include_hidden || !state.include_system
+    );
+    let mut narrowed = state.clone();
+    narrowed.new_only = true;
+    let filtered = inventory_empty_state_message(None, 1, 0, "", &narrowed).unwrap();
+    assert!(filtered.contains("Only New is shown."));
 
     assert!(inventory_empty_state_message(None, 1, 1, "", &state).is_none());
 }

@@ -1,15 +1,15 @@
-//! A completed item can mean “already absent”. Only count removals with
-//! matching recovery evidence. Worker payloads do not measure free space.
+//! A completed item can mean “already absent”. Only count deletions that the
+//! worker reported for this exact reviewed file.
 use std::collections::BTreeMap;
-use wcleaner_core::{CleanupTarget, PrivilegedOperation, stable_hex_digest};
+use wcleaner_core::{CleanupTarget, PrivilegedOperation};
 use wcleaner_storage::{OperationItemRecord, operation_item_key};
 
 /// Exactly one result for each approved target, in approval order. Do not
 /// infer removal from a completed checkpoint, selected bytes or status text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    Vault(u64),
-    RecycleBin(u64),
+    /// Gone for good, with the bytes that no other name keeps.
+    Deleted(u64),
     Absent,
     Failed,
     NotCompleted,
@@ -24,8 +24,7 @@ pub(crate) struct Receipt {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Totals {
-    pub(crate) moved: usize,
-    pub(crate) recycled: usize,
+    pub(crate) deleted: usize,
     pub(crate) absent: usize,
     pub(crate) failed: usize,
     pub(crate) not_completed: usize,
@@ -37,10 +36,9 @@ impl Receipt {
         let mut totals = Totals::default();
         for outcome in &self.outcomes {
             match *outcome {
-                Outcome::Vault(bytes) | Outcome::RecycleBin(bytes) => {
+                Outcome::Deleted(bytes) => {
                     totals.bytes = totals.bytes.checked_add(bytes)?;
-                    totals.moved += 1;
-                    totals.recycled += usize::from(matches!(outcome, Outcome::RecycleBin(_)));
+                    totals.deleted += 1;
                 }
                 Outcome::Absent => totals.absent += 1,
                 Outcome::Failed => totals.failed += 1,
@@ -64,15 +62,12 @@ impl Receipt {
             .collect::<BTreeMap<_, _>>();
         let mut receipt = Self::default();
         for target in targets {
-            let CleanupTarget::File { path } = target else {
-                return None;
-            };
             let item = items.remove(operation_item_key(target).ok()?.as_str())?;
             if serde_json::from_str::<CleanupTarget>(&item.target_json).ok()? != *target {
                 return None;
             }
             let outcome = match item.state.as_str() {
-                "completed" => moved_or_absent(operation, path, item)?,
+                "completed" => deleted_or_absent(operation, target, item)?,
                 "failed" => Outcome::Failed,
                 "pending" | "skipped" | "interrupted" | "pending_restart" => Outcome::NotCompleted,
                 _ => return None,
@@ -87,57 +82,40 @@ impl Receipt {
     }
 }
 
-fn moved_or_absent(operation: &str, path: &str, item: &OperationItemRecord) -> Option<Outcome> {
+fn deleted_or_absent(
+    operation: &str,
+    target: &CleanupTarget,
+    item: &OperationItemRecord,
+) -> Option<Outcome> {
+    let CleanupTarget::JunkFile {
+        path,
+        size_bytes,
+        modified_unix_seconds,
+    } = target
+    else {
+        return None;
+    };
     let payload: serde_json::Value = serde_json::from_str(&item.payload_json).ok()?;
     let command =
         serde_json::from_value::<PrivilegedOperation>(payload["operation"].clone()).ok()?;
-    if payload["status"] != "completed"
-        || !matches!(
-            command, PrivilegedOperation::QuarantineFile { operation_id, path: recorded }
-                if operation_id == operation && recorded == path
-        )
-    {
+    let approved = PrivilegedOperation::DeleteJunkFile {
+        operation_id: operation.to_owned(),
+        path: path.clone(),
+        size_bytes: *size_bytes,
+        modified_unix_seconds: *modified_unix_seconds,
+    };
+    let result = &payload["result"]["junk_deletion"];
+    if payload["status"] != "completed" || command != approved || result["path"] != **path {
         return None;
     }
-    let result = payload.get("result")?;
-    match (result.get("file_backup"), result.get("recycle_bin")) {
-        (Some(backup), None) if backup["status"] == "already_absent" => {
-            (backup["path"].as_str() == Some(path)).then_some(Outcome::Absent)
+    match result["status"].as_str()? {
+        "deleted" => {
+            // A second hard link keeps the contents, so 0 is a valid answer.
+            // Any other size would not be the reviewed file.
+            let bytes = result["size_bytes"].as_u64()?;
+            (bytes == *size_bytes || bytes == 0).then_some(Outcome::Deleted(bytes))
         }
-        (Some(backup), None) => {
-            let manifest: wcleaner_backup::BackupManifest =
-                serde_json::from_value(backup.clone()).ok()?;
-            let [entry] = manifest.entries.as_slice() else {
-                return None;
-            };
-            if manifest.format_version != 1
-                || manifest.operation_id != operation
-                || manifest.original_path != path
-                || manifest.item_key != item.item_key
-                || manifest.original_is_directory
-                || manifest.backup_id
-                    != stable_hex_digest(format!("{operation}:{}", item.item_key).as_bytes())
-                || entry.is_directory
-                || entry.relative_path != "content"
-                || entry.sha256.as_ref().is_none_or(|digest| {
-                    digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-            {
-                return None;
-            }
-            Some(Outcome::Vault(entry.size_bytes))
-        }
-        (None, Some(recycle)) if recycle["disposition"] == "recycle_bin" => {
-            let proof: wcleaner_backup::RecycleBinReceipt =
-                serde_json::from_value(recycle["receipt"].clone()).ok()?;
-            if proof.original_path != path
-                || proof.recycled_path.is_empty()
-                || proof.info_path.is_empty()
-            {
-                return None;
-            }
-            Some(Outcome::RecycleBin(proof.size_bytes))
-        }
+        "already_absent" => Some(Outcome::Absent),
         _ => None,
     }
 }
@@ -147,65 +125,70 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn record(path: &str, result: serde_json::Value) -> (CleanupTarget, OperationItemRecord) {
-        let target = CleanupTarget::File {
+    const SIZE: u64 = 20;
+
+    fn target(path: &str) -> CleanupTarget {
+        CleanupTarget::JunkFile {
             path: path.to_owned(),
-        };
+            size_bytes: SIZE,
+            modified_unix_seconds: Some(7),
+        }
+    }
+
+    fn record(path: &str, result: serde_json::Value) -> (CleanupTarget, OperationItemRecord) {
+        let target = target(path);
         let item = OperationItemRecord {
             item_key: operation_item_key(&target).unwrap(),
             state: "completed".into(),
             target_json: serde_json::to_string(&target).unwrap(),
             payload_json: json!({
                 "status": "completed",
-                "operation": PrivilegedOperation::QuarantineFile { operation_id: "op".into(), path: path.into() },
+                "operation": PrivilegedOperation::DeleteJunkFile {
+                    operation_id: "op".into(),
+                    path: path.into(),
+                    size_bytes: SIZE,
+                    modified_unix_seconds: Some(7),
+                },
                 "result": result
-            }).to_string(),
+            })
+            .to_string(),
             updated_epoch_seconds: 42,
         };
         (target, item)
     }
 
+    fn deleted(path: &str, bytes: u64) -> serde_json::Value {
+        json!({"junk_deletion": {"status": "deleted", "path": path, "size_bytes": bytes}})
+    }
+
+    fn absent(path: &str) -> serde_json::Value {
+        json!({"junk_deletion": {"status": "already_absent", "path": path}})
+    }
+
     #[test]
-    fn counts_only_verified_moved_files_and_not_missing_targets() {
-        let key = operation_item_key(&CleanupTarget::File {
-            path: "a.tmp".into(),
-        })
-        .unwrap();
-        let (a, first) = record(
-            "a.tmp",
-            json!({"file_backup": {
-                "operation_id": "op", "item_key": key, "backup_id": stable_hex_digest(format!("op:{key}").as_bytes()),
-                "original_path": "a.tmp", "format_version": 1, "original_is_directory": false,
-                "created_epoch_seconds":42, "entries":[{"relative_path":"content", "is_directory":false,
-                "size_bytes":20, "readonly":false, "sha256":"5a".repeat(32) }]
-            }}),
-        );
-        let (b, second) = record(
-            "b.tmp",
-            json!({"recycle_bin":{
-                "disposition":"recycle_bin", "receipt":{"original_path":"b.tmp",
-                "recycled_path":"$R", "info_path":"$I", "size_bytes":12}
-            }}),
-        );
-        let (c, third) = record(
-            "c.tmp",
-            json!({"file_backup":{"status":"already_absent","path":"c.tmp"}}),
+    fn counts_only_verified_deletions_and_not_missing_targets() {
+        let (a, first) = record("a.tmp", deleted("a.tmp", SIZE));
+        let (b, second) = record("b.tmp", deleted("b.tmp", 0));
+        let (c, third) = record("c.tmp", absent("c.tmp"));
+        let receipt = Receipt::from_records("op", &[a, b, c], &[third, second, first]).unwrap();
+        assert_eq!(
+            receipt.outcomes,
+            [Outcome::Deleted(SIZE), Outcome::Deleted(0), Outcome::Absent]
         );
         assert_eq!(
-            Receipt::from_records("op", &[a, b, c], &[third, second, first]),
-            Some(Receipt {
-                outcomes: vec![Outcome::Vault(20), Outcome::RecycleBin(12), Outcome::Absent],
-                ..Receipt::default()
+            receipt.totals(),
+            Some(Totals {
+                deleted: 2,
+                absent: 1,
+                bytes: SIZE,
+                ..Totals::default()
             })
         );
     }
 
     #[test]
     fn unknown_skipped_or_mismatched_results_never_become_success() {
-        let (a, mut item) = record(
-            "a.tmp",
-            json!({"file_backup":{"status":"already_absent","path":"a.tmp"}}),
-        );
+        let (a, mut item) = record("a.tmp", absent("a.tmp"));
         let targets = std::slice::from_ref(&a);
         assert!(Receipt::from_records("op", targets, &[]).is_none());
         assert!(Receipt::from_records("other", targets, &[item.clone()]).is_none());
@@ -222,9 +205,12 @@ mod tests {
         );
         for unsupported in [
             json!({}),
-            json!({"file_backup":{"status":"already_absent","path":"b.tmp"}}),
-            json!({"recycle_bin":{"disposition":"recycle_bin","receipt":{}}}),
-            json!({"file_backup":42}),
+            absent("b.tmp"),
+            deleted("b.tmp", SIZE),
+            deleted("a.tmp", SIZE + 1),
+            json!({"junk_deletion": {"status": "deleted", "path": "a.tmp"}}),
+            json!({"junk_deletion": {"status": "moved", "path": "a.tmp"}}),
+            json!({"file_backup": {"status": "already_absent", "path": "a.tmp"}}),
         ] {
             let (_, bad) = record("a.tmp", unsupported);
             assert!(Receipt::from_records("op", targets, &[bad]).is_none());
@@ -232,15 +218,8 @@ mod tests {
     }
 
     #[test]
-    fn partial_journal_keeps_exact_order_without_inventing_moved_files() {
-        let (a, first) = record(
-            "a.tmp",
-            json!({"recycle_bin":{
-                "disposition":"recycle_bin",
-                "receipt":{"original_path":"a.tmp","recycled_path":"$R",
-                "info_path":"$I","size_bytes":12}
-            }}),
-        );
+    fn partial_journal_keeps_exact_order_without_inventing_deletions() {
+        let (a, first) = record("a.tmp", deleted("a.tmp", SIZE));
         let (b, mut second) = record("b.tmp", json!({}));
         second.state = "failed".into();
         let (c, mut third) = record("c.tmp", json!({}));
@@ -250,7 +229,7 @@ mod tests {
         assert_eq!(
             receipt.outcomes,
             [
-                Outcome::RecycleBin(12),
+                Outcome::Deleted(SIZE),
                 Outcome::Failed,
                 Outcome::NotCompleted
             ]
@@ -258,11 +237,10 @@ mod tests {
         assert_eq!(
             receipt.totals(),
             Some(Totals {
-                moved: 1,
-                recycled: 1,
+                deleted: 1,
                 failed: 1,
                 not_completed: 1,
-                bytes: 12,
+                bytes: SIZE,
                 ..Totals::default()
             })
         );
@@ -271,7 +249,7 @@ mod tests {
     #[test]
     fn overflow_or_unrecognized_state_fails_closed() {
         let too_many = Receipt {
-            outcomes: vec![Outcome::Vault(u64::MAX), Outcome::RecycleBin(1)],
+            outcomes: vec![Outcome::Deleted(u64::MAX), Outcome::Deleted(1)],
             ..Receipt::default()
         };
         assert!(too_many.totals().is_none());
@@ -281,32 +259,18 @@ mod tests {
     }
 
     #[test]
-    fn journal_digest_order_cannot_switch_the_file_that_moves() {
+    fn journal_digest_order_cannot_switch_the_file_that_was_deleted() {
         use wcleaner_core::{AccountScope, Module, OperationPlan, ScanIntensity};
         use wcleaner_storage::{OperationItemState, OperationState, Store};
 
-        let (moved, evidence) = record(
-            "moved.tmp",
-            json!({
-                "recycle_bin":{
-                    "disposition":"recycle_bin",
-                    "receipt":{"original_path":"moved.tmp","recycled_path":"$R-fixture",
-                    "info_path":"$I-fixture","size_bytes":2048}
-                }
-            }),
-        );
-        let busy = CleanupTarget::File {
-            path: "held.tmp".into(),
-        };
-        let not_run = CleanupTarget::File {
-            path: "later.tmp".into(),
-        };
+        let (gone, evidence) = record("gone.tmp", deleted("gone.tmp", SIZE));
+        let busy = target("held.tmp");
         let plan = OperationPlan {
             id: "op".into(),
             module: Module::JunkFiles,
             account_scope: AccountScope::CurrentUser,
             scan_intensity: Some(ScanIntensity::Safe),
-            targets: vec![busy.clone(), moved.clone(), not_run],
+            targets: vec![busy.clone(), gone.clone(), target("later.tmp")],
             created_epoch_seconds: 40,
             requested_by_sid: "fixture".into(),
         };
@@ -326,7 +290,7 @@ mod tests {
         store
             .record_item_checkpoint(
                 "op",
-                &moved,
+                &gone,
                 OperationItemState::Completed,
                 &serde_json::from_str(&evidence.payload_json).unwrap(),
                 42,
@@ -338,11 +302,10 @@ mod tests {
             receipt.outcomes,
             [
                 Outcome::Failed,
-                Outcome::RecycleBin(2048),
+                Outcome::Deleted(SIZE),
                 Outcome::NotCompleted
             ]
         );
-        assert_eq!(receipt.totals().unwrap().bytes, 2048);
         let mut mismatched = ordered_by_digest;
         let proof = mismatched
             .iter_mut()

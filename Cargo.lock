@@ -4480,6 +4480,7 @@ dependencies = [
  "wcleaner-junk",
  "wcleaner-scanner",
  "wcleaner-storage",
+ "wcleaner-sunrise",
  "wcleaner-trace-library",
  "wcleaner-windows",
  "zgx",
@@ -4637,6 +4638,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcleaner-setup"
+version = "1.2.8"
+dependencies = [
+ "find-msvc-tools",
+ "tempfile",
+ "wcleaner-sunrise",
+ "wcleaner-windows",
+ "zgx",
+ "zgx-desktop",
+]
+
+[[package]]
 name = "wcleaner-storage"
 version = "1.2.8"
 dependencies = [
@@ -4647,6 +4660,10 @@ dependencies = [
  "thiserror 2.0.21",
  "wcleaner-core",
 ]
+
+[[package]]
+name = "wcleaner-sunrise"
+version = "1.2.8"
 
 [[package]]
 name = "wcleaner-trace-library"

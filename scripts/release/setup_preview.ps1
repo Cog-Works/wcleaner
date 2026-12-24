@@ -72,9 +72,20 @@ try {
     Check 'Read stamped Cargo version'
     if ($version -notmatch '^[1-9]\d{0,2}\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,4})$') { throw 'Invalid setup version' }
     if ($env:RELEASE_TAG -and $env:RELEASE_TAG -ne "v$version") { throw 'Build tag and stamped version differ' }
-    & $iscc "/DAppVersion=$version" "/DPayload=$payload" "/DDrop=$drop" "./installer/setup.iss"
+    $innerDrop = Join-Path $work 'inner'
+    New-Item -ItemType Directory -Path $innerDrop | Out-Null
+    & $iscc "/DAppVersion=$version" "/DPayload=$payload" "/DDrop=$innerDrop" "./installer/setup.iss"
     Check 'Compile Inno Modern Dark setup'
+    $inner = Join-Path $innerDrop "WCleaner-$version-Setup-x64-UNSIGNED.exe"
+    # The window people see. It embeds the installer above and starts it without its pages.
+    $env:WCLEANER_INNER_SETUP = $inner
+    cargo build --profile setup --locked --target x86_64-pc-windows-msvc -p wcleaner-setup
+    Check 'Build the WCleaner setup window'
+    Remove-Item Env:WCLEANER_INNER_SETUP
     $output = Join-Path $drop "WCleaner-$version-Setup-x64-UNSIGNED.exe"
+    Copy-Item -LiteralPath 'target/x86_64-pc-windows-msvc/setup/wcleaner-setup.exe' -Destination $output
+    python -B scripts/release/check_inno_setup.py --window $output $inner
+    Check 'Verify the setup window and the installer inside it'
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($output)
     $fixedVersion = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
     if ($fixedVersion -ne "$version.0") {
@@ -96,6 +107,7 @@ try {
         release_tag = $env:RELEASE_TAG
         installer = 'Inno Setup 6.7.3 / Modern Dark'
         compiler_installer_sha256 = $digest
+        inner_setup_sha256 = (Get-FileHash -LiteralPath $inner -Algorithm SHA256).Hash.ToLowerInvariant()
         sha256 = $sum
         staged_payload_sha256 = $hashes
         status = 'unsigned preview; never publish'

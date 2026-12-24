@@ -1,24 +1,42 @@
-//! Vector port of Pen's file-platter.js and reticle.js. Coordinates below
-//! are the drawing's 448 / 400 point viewBoxes, not layout spacing.
+//! The halftone ring of Junk Files, one arc of fine dots per file, and the
+//! reticle of Hunter Mode (a vector port of Pen's reticle.js, 400 point box).
 use super::Sector;
 use crate::precision::{Colors, Pattern, PatternMode, colors};
 use std::f32::consts::{FRAC_PI_2, TAU};
 use zgx::{compose::prelude::*, scene::Rect};
 
-pub(crate) fn sector_color(index: usize, selected: bool) -> u32 {
+const KINDS: [u32; 4] = [0xf26a35, 0x14b0b8, 0x8a62ee, 0xbf8b00];
+const KINDS_LIGHT: [u32; 4] = [0xd94e1f, 0x0e7fa6, 0x7a4fd0, 0xa87800];
+
+/// The color of a kind of file, in the ring and in every legend next to it.
+pub(crate) fn kind_color(kind: usize) -> u32 {
     let c = colors();
     if c.contrast() {
-        return if selected { c.primary } else { 0x666666 };
+        c.primary
+    } else if c.is_light() {
+        KINDS_LIGHT[kind % KINDS_LIGHT.len()]
+    } else {
+        KINDS[kind % KINDS.len()]
     }
-    if !selected {
-        return if c.canvas > 0x888888 {
-            0xc9cbd1
-        } else {
-            0x44454e
-        };
+}
+
+pub(super) fn idle_color() -> u32 {
+    let c = colors();
+    if c.contrast() {
+        0x666666
+    } else if c.is_light() {
+        0xa3aec0
+    } else {
+        0x5a5d6e
     }
-    let palette = [0xff7848, 0xffb27d, 0xb9aaff, 0x839cff];
-    palette[index % palette.len()]
+}
+
+pub(super) fn mix(from: u32, to: u32, amount: f32) -> u32 {
+    [16, 8, 0].into_iter().fold(0, |out, shift| {
+        let channel = |color: u32| ((color >> shift) & 255) as f32;
+        let value = channel(from) * (1. - amount) + channel(to) * amount;
+        out | ((value.round() as u32) << shift)
+    })
 }
 
 fn circle(c: f32, r: f32) -> Path {
@@ -36,50 +54,25 @@ fn stroke(canvas: &mut Canvas, path: Path, color: u32, width: f32) {
     );
 }
 
-fn ticks(canvas: &mut Canvas, center: f32, scale: f32, n: usize, c: Colors) {
+fn ticks(canvas: &mut Canvas, center: f32, scale: f32, c: Colors) {
     let mut ordinary = Path::builder();
     let mut index = Path::builder();
-    let hunter = n == 120;
-    for i in 0..n {
-        let major = i.is_multiple_of(n / 12);
+    for i in 0..120 {
+        let major = i % 10 == 0;
         let path = if major { &mut index } else { &mut ordinary };
-        let (inside, outside) = if hunter {
-            (if major { 168. } else { 178. }, 184.)
-        } else {
-            (
-                202.,
-                if major {
-                    214.
-                } else if i % 5 == 0 {
-                    211.
-                } else {
-                    206.
-                },
-            )
-        };
-        let (x, y) = (i as f32 * TAU / n as f32).sin_cos();
+        let inside = if major { 168. } else { 178. };
+        let (x, y) = (i as f32 * TAU / 120.).sin_cos();
         path.move_to(center + inside * scale * x, center - inside * scale * y)
-            .line_to(center + outside * scale * x, center - outside * scale * y);
+            .line_to(center + 184. * scale * x, center - 184. * scale * y);
     }
     let (ink, mark) = if c.contrast() {
         (0xffffff, 0xffffff)
-    } else if hunter {
-        (0x62636d, c.accent)
     } else {
-        (0x585a66, 0xb9bbc5)
+        (0x62636d, c.accent)
     };
-    stroke(
-        canvas,
-        ordinary.build().expect("bounded ticks"),
-        ink,
-        scale * if hunter { 1.5 } else { 1. },
-    );
-    stroke(
-        canvas,
-        index.build().expect("bounded marks"),
-        mark,
-        1.5 * scale,
-    );
+    let width = 1.5 * scale;
+    stroke(canvas, ordinary.build().expect("bounded ticks"), ink, width);
+    stroke(canvas, index.build().expect("bounded marks"), mark, width);
 }
 
 pub(super) fn target(diameter: f32, c: Colors) -> Canvas {
@@ -102,192 +95,174 @@ pub(super) fn target(diameter: f32, c: Colors) -> Canvas {
             s * if i == 0 { 2. } else { 1. },
         );
     }
-    ticks(&mut out, diameter * 0.5, s, 120, c);
+    ticks(&mut out, diameter * 0.5, s, c);
     out
 }
 
-pub(super) fn bezel(diameter: f32, c: Colors) -> Canvas {
-    let mut out = Canvas::new();
-    let s = diameter / 448.;
-    let center = diameter * 0.5;
-    let neutral = c.contrast() || c.canvas > 0x888888;
-    let outer = circle(center, 199. * s);
-    out.fill(
-        outer.clone(),
-        rgb(if neutral { c.canvas } else { 0x101116 }),
-    );
-    stroke(
-        &mut out,
-        outer,
-        if neutral { c.strong } else { 0x34343d },
-        s,
-    );
-    ticks(&mut out, center, s, 180, c);
-    out
+/// The ring runs from here to the edge of the drawing.
+pub(super) const INNER: f32 = 0.6;
+const MARGIN: f32 = 2.;
+/// Enough for a 4 px grid at the usual size. A larger ring gets a wider grid,
+/// so neither the static picture nor the dust grows with the display.
+const ACROSS: f32 = 120.;
+
+pub(super) fn radius(diameter: f32) -> f32 {
+    (diameter * 0.5 - MARGIN).max(1.)
 }
 
-fn alpha(pattern: Pattern, path: usize, base: f32) -> u32 {
-    let k = match pattern.mode {
-        PatternMode::Off => 1.,
-        PatternMode::Bayer8 => base,
-        PatternMode::Bayer4 => {
-            if path.is_multiple_of(4) {
-                1.
-            } else {
-                0.56
-            }
-        }
-        PatternMode::Stipple => {
-            if path.is_multiple_of(3) {
-                0.32
-            } else {
-                0.8
-            }
-        }
+/// One halftone dot. Positions are from the center of the ring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Dot {
+    pub x: f32,
+    pub y: f32,
+    pub r: f32,
+    /// Position in the list of sectors, not in the inventory.
+    pub sector: usize,
+    /// How far along its own arc, from zero to one.
+    pub along: f32,
+    pub rim: bool,
+}
+
+/// Stable noise from a position. Files and paths are never a random seed.
+pub(super) fn noise(x: f32, y: f32, seed: f32) -> f32 {
+    let v = (x * 127.1 + y * 311.7 + seed * 74.7).sin() * 43_758.547;
+    v - v.floor()
+}
+
+pub(super) fn dots(diameter: f32, sectors: &[Sector], pattern: Pattern) -> Vec<Dot> {
+    let ring = radius(diameter);
+    let spacing = if pattern.mode == PatternMode::Bayer4 {
+        6.
+    } else {
+        4.
     };
-    (255. * (1. - (1. - k) * f32::from(pattern.intensity.min(100)) / 72.))
-        .round()
-        .clamp(0., 255.) as u32
-}
-
-// Each line is [radius, stroke, approximate block length, normal opacity].
-const BANDS: [[f32; 4]; 8] = [
-    [130., 1., 600., 0.7],
-    [135., 3., 600., 0.95],
-    [142., 6., 17., 0.5],
-    [150., 6., 9., 0.66],
-    [160., 9., 13., 0.85],
-    [170., 8., 6., 0.87],
-    [180., 8., 5., 0.94],
-    [191., 10., 4., 1.],
-];
-
-#[derive(Clone, Copy)]
-pub(super) struct Block {
-    // Path coordinates: angle zero points right; sector zero points up.
-    pub angle: f32,
-    pub sweep: f32,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Ink {
-    pub radius: f32,
-    pub width: f32,
-    pub color: u32,
-    pub alpha: u32,
-    stipple: bool,
-}
-
-impl Ink {
-    pub fn stroke(self, out: &mut Canvas, center: Point, scale: f32, blocks: &[Block]) {
-        let radius = self.radius * scale;
-        let mut path = Path::builder();
-        for &Block { angle, sweep } in blocks {
-            let (sin, cos) = angle.sin_cos();
-            path.move_to(center.x + radius * cos, center.y + radius * sin)
-                .arc(center, radius, angle, sweep);
+    let step = (spacing * (diameter / ACROSS / 4.).max(1.)).max(1.);
+    let size = step * 0.43 * (0.7 + 0.3 * f32::from(pattern.intensity.min(100)) / 72.);
+    let half = (ring / step).ceil() as i32;
+    let mut out = Vec::new();
+    if sectors.is_empty() {
+        return out;
+    }
+    for row in -half..half {
+        for col in -half..half {
+            let (mut x, mut y) = ((col as f32 + 0.5) * step, (row as f32 + 0.5) * step);
+            if pattern.mode == PatternMode::Stipple {
+                let shift = |seed| (noise(x, y, seed) - 0.5) * step * 0.8;
+                (x, y) = (x + shift(3.), y + shift(4.));
+            }
+            let distance = x.hypot(y);
+            let depth = (distance / ring - INNER) / (1. - INNER);
+            if !(0.0..=1.0).contains(&depth) {
+                continue;
+            }
+            let angle = x.atan2(-y).rem_euclid(TAU);
+            let index = sectors.partition_point(|sector| sector.end <= angle);
+            let Some(sector) = sectors.get(index) else {
+                continue;
+            };
+            let span = sector.end - sector.start;
+            let gap = 2.6_f32.min(span * distance * 0.2);
+            let edge = (angle - sector.start).min(sector.end - angle) * distance;
+            if sectors.len() > 1 && edge < gap {
+                continue;
+            }
+            let r = size * (0.97 * (-(depth / 0.62).powf(2.1)).exp()).sqrt();
+            if r < 0.3 {
+                continue;
+            }
+            out.push(Dot {
+                x,
+                y,
+                r,
+                sector: index,
+                along: (angle - sector.start) / span,
+                rim: depth < 0.07,
+            });
         }
-        out.stroke(
-            path.build().expect("bounded file sectors"),
-            rgba((self.color << 8) | self.alpha),
-            Stroke {
-                width: self.width * scale,
-                dash: if self.stipple {
-                    vec![1.5 * scale, 2. * scale]
-                } else {
-                    Vec::new()
-                },
-                ..Stroke::default()
-            },
-        );
+    }
+    out
+}
+
+/// Files of one kind share a hue. Small steps in lightness and a gap keep
+/// neighbours apart.
+pub(super) fn ink(kind: usize, index: usize, rim: bool) -> u32 {
+    let light = colors().is_light();
+    let lift = if rim {
+        if light { 0.2 } else { 0.4 }
+    } else {
+        [0., 0.14, 0.07][index % 3]
+    };
+    mix(kind_color(kind), 0xffffff, lift)
+}
+
+pub(super) fn put(out: &mut Canvas, x: f32, y: f32, r: f32, color: impl Into<Brush>) {
+    if let Ok(path) = Path::ellipse(Rect::new(x - r, y - r, 2. * r, 2. * r)) {
+        out.fill(path, color);
     }
 }
 
-pub(super) fn drawable(sector: &Sector, diameter: f32) -> bool {
-    (sector.end - sector.start) * 191. * (diameter / 448.) >= 0.5
+fn arc(sector: &Sector, diameter: f32) -> Path {
+    let mut path = Path::builder();
+    let middle = radius(diameter) * (1. + INNER) * 0.5;
+    path.arc(
+        Point::new(diameter * 0.5, diameter * 0.5),
+        middle,
+        sector.start - FRAC_PI_2,
+        sector.end - sector.start,
+    );
+    path.build().expect("bounded file sector")
 }
 
-/// Walk the same visible clay-like tiles for interactive charts and receipts.
-/// The texture ordinal advances even if the caller doesn't paint a group:
-/// removing one slice cannot change the Bayer pattern of any other slice.
-pub(super) fn for_each_track(
+fn band(diameter: f32) -> Stroke {
+    Stroke {
+        width: radius(diameter) * (1. - INNER),
+        ..Stroke::default()
+    }
+}
+
+/// `paint` returns a file's color, or `None` for one that isn't drawn here.
+pub(super) fn ring(
     diameter: f32,
     sectors: &[Sector],
-    pattern: Pattern,
-    selected: impl Fn(usize) -> bool,
-    mut track: impl FnMut(&Sector, Ink, &[Block]),
-) {
-    let mut ordinal = 0;
-    for sector in sectors.iter().filter(|sector| drawable(sector, diameter)) {
-        let span = sector.end - sector.start;
-        let color = sector_color(sector.index, selected(sector.index));
-        let gap = 0.026_f32.min(span * 0.25);
-        for (j, [r, width, block, opacity]) in BANDS.iter().copied().enumerate() {
-            let blocks = (((span - gap) * r / block).round() as usize).max(1);
-            let step = (span - gap) / blocks as f32;
-            let sweep = step - if blocks == 1 { 0. } else { 1.6 / r };
-            let mut groups = [Vec::new(), Vec::new()];
-            for k in 0..blocks {
-                let angle = sector.start + gap * 0.5 + step * k as f32 - FRAC_PI_2;
-                let dim = usize::from(
-                    (2..7).contains(&j) && (k * 37 + j * 19 + sector.index * 11) % 17 < 5,
-                );
-                groups[dim].push(Block { angle, sweep });
-            }
-            for (dim, blocks) in groups.into_iter().enumerate() {
-                if blocks.is_empty() {
-                    continue;
-                }
-                let a = alpha(pattern, ordinal, if dim == 0 { opacity } else { 0.28 });
-                ordinal += 1;
-                track(
-                    sector,
-                    Ink {
-                        radius: r,
-                        width,
-                        color,
-                        alpha: a,
-                        stipple: pattern.mode == PatternMode::Stipple,
-                    },
-                    &blocks,
-                );
-            }
+    dots: &[Dot],
+    solid: bool,
+    paint: impl Fn(&Sector, bool) -> Option<(u32, bool)>,
+) -> Canvas {
+    let mut out = Canvas::new();
+    let center = diameter * 0.5;
+    if solid {
+        for sector in sectors {
+            let Some((color, _)) = paint(sector, false) else {
+                continue;
+            };
+            let gap = 0.012_f32.min((sector.end - sector.start) * 0.2);
+            let inset = Sector {
+                start: sector.start + gap,
+                end: sector.end - gap,
+                ..sector.clone()
+            };
+            let inset = if sectors.len() > 1 { &inset } else { sector };
+            out.stroke(arc(inset, diameter), rgb(color), band(diameter));
+        }
+        return out;
+    }
+    for dot in dots {
+        if let Some((color, on)) = paint(&sectors[dot.sector], dot.rim) {
+            let r = if on { dot.r } else { dot.r * 0.72 };
+            put(&mut out, center + dot.x, center + dot.y, r, rgb(color));
         }
     }
-}
-
-pub(super) fn tracks(diameter: f32, sectors: &[Sector], mask: &[bool], pattern: Pattern) -> Canvas {
-    let mut out = Canvas::new();
-    let center = Point::new(diameter * 0.5, diameter * 0.5);
-    for_each_track(
-        diameter,
-        sectors,
-        pattern,
-        |index| mask.get(index) == Some(&true),
-        |_, ink, blocks| ink.stroke(&mut out, center, diameter / 448., blocks),
-    );
     out
 }
 
-// The pointer only invalidates this one small highlight, not the underlying
-// sector geometry. A gap between bands belongs to the same row.
+// The pointer only invalidates this one small highlight, not the dots.
 pub(super) fn highlight(diameter: f32, sector: Option<&Sector>) -> Canvas {
     let mut out = Canvas::new();
     if let Some(sector) = sector {
-        let mut path = Path::builder();
-        path.arc(
-            Point::new(diameter * 0.5, diameter * 0.5),
-            163. * diameter / 448.,
-            sector.start - FRAC_PI_2,
-            sector.end - sector.start,
-        );
         out.stroke(
-            path.build().expect("bounded selection arc"),
-            rgba(0xffffff30),
-            Stroke {
-                width: 67. * diameter / 448.,
-                ..Stroke::default()
-            },
+            arc(sector, diameter),
+            rgba((colors().primary << 8) | 0x2b),
+            band(diameter),
         );
     }
     out

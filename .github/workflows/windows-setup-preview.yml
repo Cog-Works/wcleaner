@@ -12,6 +12,9 @@ on:
       - crates/windows/src/update_channel.rs
       - apps/cli/Cargo.toml
       - apps/desktop/Cargo.toml
+      - apps/setup/**
+      - crates/sunrise/**
+      - crates/windows/src/setup.rs
   workflow_dispatch:
     inputs:
       release_tag:

@@ -10,6 +10,23 @@ pub fn default_patterns() -> Vec<String> {
         .collect()
 }
 
+/// Scan for a preview with the same `patterns`. Only files that can become
+/// cleanup targets are opened, so a full Temp folder stays cheap to scan.
+pub fn scan_junk_roots(
+    options: &wcleaner_scanner::FileScanOptions,
+    patterns: &[String],
+) -> FileScanReport {
+    let patterns = patterns
+        .iter()
+        .map(|pattern| wcleaner_exporters::WildcardPattern::parse(pattern))
+        .collect::<Vec<_>>();
+    wcleaner_scanner::scan_file_roots_identifying(options, &|path| {
+        let path = path.to_string_lossy();
+        let name = file_name(&path);
+        patterns.iter().any(|pattern| pattern.matches(name))
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JunkPreviewSort {
     Size,
@@ -112,19 +129,21 @@ pub fn build_junk_preview(
         if candidate.assessment.disposition == CandidateDisposition::Candidate {
             preview.eligible_logical_bytes += candidate.logical_bytes;
             preview.eligible_reclaimable_bytes += candidate.reclaimable_bytes;
-            preview.automatic_targets.push(CleanupTarget::File {
+            preview.automatic_targets.push(CleanupTarget::JunkFile {
                 path: candidate.path.clone(),
+                size_bytes: candidate.logical_bytes,
+                modified_unix_seconds: candidate.modified_unix_seconds,
             });
         }
         preview.candidates.push(candidate.clone());
     }
     preview.automatic_targets.sort_by(|left, right| {
         let left_path = match left {
-            CleanupTarget::File { path } => path,
+            CleanupTarget::JunkFile { path, .. } => path,
             other => unreachable!("junk preview produced non-file target: {other:?}"),
         };
         let right_path = match right {
-            CleanupTarget::File { path } => path,
+            CleanupTarget::JunkFile { path, .. } => path,
             other => unreachable!("junk preview produced non-file target: {other:?}"),
         };
         left_path.cmp(right_path)
@@ -362,6 +381,39 @@ mod tests {
     }
 
     #[test]
+    fn a_full_temp_folder_is_scanned_to_the_end_and_only_junk_is_opened() {
+        let fixture = RelativeFixtureDir::new();
+        let root = fixture.path.join("Fixture");
+        let deep = root.join("a/b/c/d/e/f/g/h");
+        std::fs::create_dir_all(&deep).unwrap();
+        for index in 0..6_000 {
+            std::fs::write(root.join(format!("{index:05}.js")), b"x").unwrap();
+        }
+        std::fs::write(deep.join("last.dmp"), b"junk").unwrap();
+        std::fs::write(root.join("zz.tmp"), b"junk").unwrap();
+        let options = FileScanOptions {
+            roots: vec![FileScanRoot::owned_install_path(&root, "junk test root")],
+            intensity: wcleaner_core::ScanIntensity::Safe,
+            custom_exclusions: Vec::new(),
+            max_depth: 16,
+            max_entries: 250_000,
+            cancel_after_entries: None,
+            cancel_requested: None,
+        };
+        let report = scan_junk_roots(&options, &default_patterns());
+        assert!(!report.truncated);
+        assert_eq!(wcleaner_scanner::total_reclaimable_bytes(&report), 8);
+        let kept = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path.ends_with("00000.js"))
+            .unwrap();
+        assert_eq!((kept.logical_bytes, kept.reclaimable_bytes), (1, 0));
+        let preview = build_junk_preview(&report, &default_patterns(), &[], None);
+        assert_eq!(preview.automatic_targets.len(), 2);
+    }
+
+    #[test]
     fn broad_pattern_preview_matches_eligible_files_and_bytes_exactly() {
         let fixture = RelativeFixtureDir::new();
         let root = fixture.path.join("Fixture");
@@ -382,7 +434,7 @@ mod tests {
             .automatic_targets
             .iter()
             .map(|target| match target {
-                CleanupTarget::File { path } => path.clone(),
+                CleanupTarget::JunkFile { path, .. } => path.clone(),
                 other => panic!("junk cleanup produced a non-file target: {other:?}"),
             })
             .collect::<Vec<_>>();
@@ -458,7 +510,7 @@ mod tests {
         assert_eq!(preview.eligible_logical_bytes, 11);
         assert_eq!(preview.eligible_reclaimable_bytes, 11);
         assert!(preview.automatic_targets.iter().all(|target| match target {
-            CleanupTarget::File { path } => path.ends_with("automatic.tmp"),
+            CleanupTarget::JunkFile { path, .. } => path.ends_with("automatic.tmp"),
             _ => false,
         }));
         assert!(excluded.join("keep.tmp").exists());
@@ -485,7 +537,7 @@ mod tests {
         assert_eq!(preview.eligible_reclaimable_bytes, 11);
         assert!(matches!(
             &preview.automatic_targets[0],
-            CleanupTarget::File { path } if path.ends_with("automatic.tmp")
+            CleanupTarget::JunkFile { path, .. } if path.ends_with("automatic.tmp")
         ));
     }
 
@@ -554,7 +606,7 @@ mod tests {
         assert_eq!(preview.eligible_logical_bytes, 8);
         assert!(matches!(
             &preview.automatic_targets[0],
-            CleanupTarget::File { path } if path == r"fixture\real.tmp"
+            CleanupTarget::JunkFile { path, .. } if path == r"fixture\real.tmp"
         ));
     }
 
@@ -602,7 +654,7 @@ mod tests {
         assert_eq!(preview.eligible_logical_bytes, 3);
         assert!(matches!(
             &preview.automatic_targets[0],
-            CleanupTarget::File { path } if path.ends_with("old.tmp")
+            CleanupTarget::JunkFile { path, .. } if path.ends_with("old.tmp")
         ));
     }
 

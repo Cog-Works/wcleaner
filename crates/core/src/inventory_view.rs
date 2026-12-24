@@ -481,6 +481,17 @@ pub fn visual_inventory_rows(
     projection: &InventoryProjection,
     mode: InventoryViewMode,
 ) -> Vec<InventoryVisualRow> {
+    visual_inventory_rows_in(projection, mode, INVENTORY_ICON_VIEW_COLUMNS)
+}
+
+/// [`visual_inventory_rows`] with as many cards in a row as the view has room
+/// for.
+pub fn visual_inventory_rows_in(
+    projection: &InventoryProjection,
+    mode: InventoryViewMode,
+    columns: usize,
+) -> Vec<InventoryVisualRow> {
+    let columns = columns.max(1);
     fn flush_icons(visual: &mut Vec<InventoryVisualRow>, pending: &mut Vec<usize>) {
         if !pending.is_empty() {
             visual.push(InventoryVisualRow::IconSet(std::mem::take(pending)));
@@ -500,7 +511,7 @@ pub fn visual_inventory_rows(
             }
             InventoryListRow::Entry(_) if mode == InventoryViewMode::Icons => {
                 pending_icons.push(index);
-                if pending_icons.len() == INVENTORY_ICON_VIEW_COLUMNS {
+                if pending_icons.len() >= columns {
                     flush_icons(&mut visual, &mut pending_icons);
                 }
             }
@@ -992,27 +1003,32 @@ pub fn inventory_empty_state_message(
         );
     }
     if visible_entries == 0 {
-        let mut causes = Vec::new();
-        if !search.trim().is_empty() {
-            causes.push("search");
-        }
+        let search = search.trim();
+        let subject = if search.is_empty() {
+            "No programs to show here.".to_owned()
+        } else {
+            format!("No programs match \u{201c}{search}\u{201d}.")
+        };
+        let mut filters = Vec::new();
         if state.new_only {
-            causes.push("new-install filter");
+            filters.push("New");
         }
         if state.updates_only {
-            causes.push("updates filter");
+            filters.push("Updates");
+        }
+        let mut advice = Vec::new();
+        if !filters.is_empty() {
+            advice.push(format!("Only {} is shown.", filters.join(" and ")));
         }
         if !state.include_hidden || !state.include_system {
-            causes.push("hidden/system visibility filters");
+            advice.push("Hidden or system programs are left out.".to_owned());
         }
-        return Some(format!(
-            "No programs match the composed {}. Clear search or broaden the visibility filters; nothing was changed.",
-            if causes.is_empty() {
-                "filters".to_string()
-            } else {
-                causes.join(" and ")
-            }
-        ));
+        return Some(
+            std::iter::once(subject)
+                .chain(advice)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
     }
     None
 }

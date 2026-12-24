@@ -1,6 +1,8 @@
-//! Junk Files is a review flow, not a select-and-delete shortcut. A portal
-//! owns consent to one immutable snapshot; a fresh inventory or changed mask
-//! cannot silently broaden it. A receipt is delivered only by the typed job.
+//! Junk Files is a review flow, not a select-and-delete shortcut: choose,
+//! approve, delete. Consent belongs to one immutable snapshot; a fresh inventory
+//! or changed mask cannot silently broaden it, and approving deletes nothing.
+//! Deleted files have no backup, so a file that changed after the review stays. A
+//! receipt is delivered only by the typed job.
 mod failure;
 mod receipt;
 pub(super) use failure::failure_detail;
@@ -13,15 +15,13 @@ use super::{
 };
 use crate::{
     motion,
-    precision::{action, colors, control, heading, icon, phrase as copy, rule, space},
+    precision::{Action, bar_button, colors, heading, icon, phrase as copy, rule, space},
     precision_modules::{self as ui, junk_selection, size},
+    programs::bulk::{START_PAUSE, ignore_held_keys, steps},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc, time::Instant};
 use wcleaner_core::{CleanupTarget, is_protected_user_document_name, stable_hex_digest};
-use zgx::{
-    compose::prelude::*, container_query::Query, input::InputEvent, reactive::Signal,
-    semantics::Role,
-};
+use zgx::{compose::prelude::*, input::InputEvent, reactive::Signal, semantics::Role};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Scope {
@@ -35,6 +35,13 @@ impl Scope {
             revision: exec.data.with_untracked(|data| data.revision),
             query: exec.cleanup.search(),
         }
+    }
+
+    /// The host refreshes once after each job, and a refresh publishes twice:
+    /// programs first, then everything else. A receipt stays up through both.
+    /// A manual rescan clears it explicitly.
+    fn outlasts(&self, now: &Self) -> bool {
+        self.query == now.query && now.revision <= self.revision.saturating_add(2)
     }
 }
 
@@ -77,8 +84,13 @@ impl Review {
     fn targets(&self) -> Vec<CleanupTarget> {
         self.rows
             .iter()
-            .map(|i| CleanupTarget::File {
-                path: self.scan.rows[*i].path.clone(),
+            .map(|i| {
+                let file = &self.scan.rows[*i];
+                CleanupTarget::JunkFile {
+                    path: file.path.clone(),
+                    size_bytes: file.logical_bytes,
+                    modified_unix_seconds: file.modified_unix_seconds,
+                }
             })
             .collect()
     }
@@ -106,8 +118,13 @@ impl Review {
 struct State {
     selection_scope: Option<Scope>,
     review: Option<Rc<Review>>,
+    /// Consent to `review`, and when it was given. It starts nothing.
+    approved: Option<Instant>,
     pending: Option<Rc<Review>>,
     receipt: Option<Rc<Completion>>,
+    /// Files the last cleanup couldn't delete. They start unticked until the
+    /// person rescans, so the same failure isn't offered as the next step.
+    stuck: BTreeSet<String>,
 }
 
 struct Completion {
@@ -116,6 +133,7 @@ struct Completion {
     totals: Totals,
     ticket: motion::DustTicket,
     sizes: Rc<Vec<u64>>,
+    kinds: Rc<Vec<usize>>,
     tiles: Rc<Vec<motion::ReceiptTile>>,
     status: String,
     protected: usize,
@@ -142,17 +160,18 @@ impl Completion {
                 return None;
             }
             tiles[index] = match outcome {
-                Outcome::Vault(_) | Outcome::RecycleBin(_) => motion::ReceiptTile::Removed,
+                Outcome::Deleted(_) => motion::ReceiptTile::Removed,
                 Outcome::Failed | Outcome::NotCompleted => motion::ReceiptTile::Unchanged,
                 Outcome::Absent => motion::ReceiptTile::Inactive,
             };
         }
         Some(Self {
             scope: review.scope.clone(),
-            ticket: motion::DustTicket::new(!receipt.interrupted && totals.moved > 0),
+            ticket: motion::DustTicket::new(!receipt.interrupted && totals.deleted > 0),
             receipt,
             totals,
             sizes: Rc::new(sizes),
+            kinds: Rc::new(kinds_of(&review.scan)),
             tiles: Rc::new(tiles),
             status,
             protected: review.scan.protected_documents_excluded,
@@ -161,12 +180,19 @@ impl Completion {
     }
 }
 
+fn kinds_of(scan: &JunkInventory) -> Vec<usize> {
+    scan.rows
+        .iter()
+        .map(|file| ui::file_kind(&file.path))
+        .collect()
+}
+
 #[derive(Clone)]
 pub(super) struct CleanupUi {
     pub(crate) revision: Signal<u64>,
     pub(crate) selection: Signal<Vec<bool>>,
     route: Signal<DesktopModule>,
-    query: Signal<String>,
+    pub(crate) query: Signal<String>,
     offset: Signal<f32>,
     history_available: bool,
     state: Rc<RefCell<State>>,
@@ -190,6 +216,15 @@ impl CleanupUi {
             history_available,
             state: Rc::default(),
         }
+    }
+
+    fn leave_for(&self, module: DesktopModule) {
+        if !self.on_junk_page() {
+            return;
+        }
+        self.clear_receipt();
+        self.query.set(String::new());
+        self.route.set(module);
     }
 
     fn on_junk_page(&self) -> bool {
@@ -237,14 +272,19 @@ impl CleanupUi {
     pub(super) fn invalidate(&self, data: &DesktopData) {
         let changed = {
             let mut state = self.state.borrow_mut();
-            let cleared = state.review.take().is_some();
             let away = !self.on_junk_page();
             let query = self.search();
-            if state.pending.as_ref().is_some_and(|job| {
+            let stale = |job: &Rc<Review>| {
                 away || query != job.scope.query
                     || data.revision != job.scope.revision
                     || !Rc::ptr_eq(&data.junk_inventory, &job.scan)
-            }) {
+            };
+            let cleared = state.review.as_ref().is_some_and(stale);
+            if cleared {
+                state.review = None;
+                state.approved = None;
+            }
+            if state.pending.as_ref().is_some_and(stale) {
                 state.pending = None;
             }
             let discard = away
@@ -263,13 +303,39 @@ impl CleanupUi {
         let removed = {
             let mut state = self.state.borrow_mut();
             // Dropping presentation does not alter the journal or abort a
-            // verified backup. A late callback may not restart the effect.
-            state.pending = None;
-            state.receipt.take().is_some()
+            // deletion. A late callback may not restart the effect.
+            let working = state.pending.take().is_some();
+            state.receipt.take().is_some() || working
         };
         if removed {
             self.redraw();
         }
+    }
+
+    /// A rescan the person asked for: they may have closed the app that kept
+    /// a file open, so every file is offered again.
+    pub(crate) fn rescan(&self) {
+        self.state.borrow_mut().stuck.clear();
+        self.clear_receipt();
+    }
+
+    fn remember_stuck(&self, review: &Review, receipt: &Receipt) {
+        self.state.borrow_mut().stuck = review
+            .rows
+            .iter()
+            .zip(&receipt.outcomes)
+            .filter(|(_, outcome)| **outcome == Outcome::Failed)
+            .map(|(&index, _)| review.scan.rows[index].path.clone())
+            .collect();
+    }
+
+    fn initial_selection(&self, scan: &JunkInventory, query: &str) -> Vec<bool> {
+        let mut mask = junk_selection(scan, query);
+        let state = self.state.borrow();
+        for (checked, file) in mask.iter_mut().zip(&scan.rows) {
+            *checked &= !state.stuck.contains(&file.path);
+        }
+        mask
     }
 
     fn take_pending(&self, job: &Rc<Review>) -> bool {
@@ -283,18 +349,49 @@ impl CleanupUi {
 
     fn take_review(&self, review: &Rc<Review>) -> bool {
         // Comparing the instance as well as the inventory prevents a second
-        // click on a retired portal from consuming a later, identical review.
+        // click on a retired button from consuming a later, identical review.
         let mut state = self.state.borrow_mut();
         if !state.review.as_ref().is_some_and(|r| Rc::ptr_eq(r, review)) {
             return false;
         }
         state.review = None;
+        state.approved = None;
         drop(state);
         self.redraw();
         true
     }
 
-    fn begin(&self, exec: &DesktopExec, review: Rc<Review>, language: &str) {
+    /// Leaves the review without changing the selection.
+    fn close_review(&self) -> bool {
+        let review = self.state.borrow().review.clone();
+        review.is_some_and(|review| self.take_review(&review))
+    }
+
+    fn approve(&self) -> bool {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.review.is_none() || state.approved.is_some() {
+                return false;
+            }
+            state.approved = Some(zgx::clock::now());
+        }
+        self.redraw();
+        true
+    }
+
+    /// The approved snapshot, once a double click can no longer reach here.
+    fn cleared_to_start(&self, now: Instant) -> Option<Rc<Review>> {
+        let state = self.state.borrow();
+        let at = state.approved?;
+        (now.saturating_duration_since(at) >= START_PAUSE)
+            .then(|| state.review.clone())
+            .flatten()
+    }
+
+    fn begin(&self, exec: &DesktopExec, language: &str) {
+        let Some(review) = self.cleared_to_start(zgx::clock::now()) else {
+            return;
+        };
         if !self.take_review(&review) || !review.is_current(exec) {
             return;
         }
@@ -310,6 +407,7 @@ impl CleanupUi {
             move || execute_junk_cleanup(targets, seed),
             move |exec, receipt| {
                 let ui = &exec.cleanup;
+                ui.remember_stuck(&review, &receipt);
                 if !ui.take_pending(&review)
                     || !ui.on_junk_page()
                     || Scope::current(exec) != review.scope
@@ -333,7 +431,6 @@ impl CleanupUi {
 }
 
 pub(super) fn page(
-    cx: &Context,
     exec: Option<&Rc<DesktopExec>>,
     language: &str,
     files: impl FnOnce() -> View,
@@ -341,265 +438,443 @@ pub(super) fn page(
     let Some(exec) = exec else { return files() };
     let ui = &exec.cleanup;
     let scope = Scope::current(exec);
-    let (review, completion) = {
+    let (review, approved, completion) = {
         let mut state = ui.state.borrow_mut();
         if state.selection_scope.as_ref() != Some(&scope) {
             state.selection_scope = Some(scope.clone());
             state.review = None;
+            state.approved = None;
+            drop(state);
             let mask = exec
                 .data
-                .with_untracked(|data| junk_selection(&data.junk_inventory, &scope.query));
-            drop(state);
+                .with_untracked(|data| ui.initial_selection(&data.junk_inventory, &scope.query));
             ui.selection.set(mask);
             state = ui.state.borrow_mut();
         }
-        // The host automatically refreshes once after each job. Preserve
-        // its receipt across that refresh, not a subsequent manual rescan.
-        if state.receipt.as_ref().is_some_and(|done| {
-            done.scope.query != scope.query
-                || scope.revision > done.scope.revision.saturating_add(1)
-        }) {
+        if state
+            .receipt
+            .as_ref()
+            .is_some_and(|done| !done.scope.outlasts(&scope))
+        {
             state.receipt = None;
         }
-        (state.review.clone(), state.receipt.clone())
+        let working = state.pending.is_some();
+        let shown = state.review.clone().or_else(|| state.pending.clone());
+        (
+            shown,
+            working || state.approved.is_some(),
+            state.receipt.clone(),
+        )
     };
     if let Some(done) = completion {
         return completed(exec, &done, language);
     }
-    let page = files();
-    if let Some(review) = review {
-        page.child(dialog(cx, exec, review, language))
-    } else {
-        page
+    match review {
+        Some(review) => review_page(&review, approved, language, ui.offset.clone()),
+        None => files(),
     }
 }
 
-pub(crate) fn review_button(
-    exec: Option<Rc<DesktopExec>>,
-    inventory: Rc<JunkInventory>,
-    selected: Signal<Vec<bool>>,
-    language: &str,
-) -> View {
-    let c = colors();
-    let title = copy(language, "Review cleanup", "Bereinigung prüfen");
-    let prompt = control(title, true)
-        .id("junk-clean")
-        .min_h(48.)
-        .max_w_percent(100.)
-        .px(space::PAGE)
-        .child(icon("trash-2", c.on_accent(), 17.));
-    let Some(exec) = exec else {
-        return prompt.child(text(title)).disabled(true);
-    };
-    let scope = Scope::current(&exec);
-    let scan = inventory.clone();
-    let busy = exec.running.clone();
-    let mask = selected.clone();
-    let title = title.to_owned();
-    let message = copy(
-        language,
-        "The selection changed. Review it again.",
-        "Die Auswahl hat sich geändert. Bitte erneut prüfen.",
-    )
-    .to_owned();
-    prompt
-        .child(
-            text_signal(move || {
-                let bytes = selected.with(|mask| {
-                    mask.iter()
-                        .zip(&scan.rows)
-                        .filter(|(checked, _)| **checked)
-                        .fold(0u64, |sum, (_, row)| {
-                            sum.saturating_add(row.reclaimable_bytes)
-                        })
-                });
-                format!("{title}  ·  {}", size(bytes))
+/// Freeze the ticked files for review. Nothing is approved yet.
+fn open_review(exec: &Rc<DesktopExec>, language: &str) {
+    let ui = &exec.cleanup;
+    if ui.is_open()
+        || ui.state.borrow().receipt.is_some()
+        || exec.running.with_untracked(|busy| *busy)
+        || !ui.on_junk_page()
+    {
+        return;
+    }
+    let scan = exec.data.with_untracked(|data| data.junk_inventory.clone());
+    let plan = ui
+        .selection
+        .with_untracked(|mask| Review::selected(Scope::current(exec), scan, mask))
+        .filter(|plan| plan.is_current(exec));
+    if let Some(plan) = plan {
+        ui.offset.set(0.);
+        let mut state = ui.state.borrow_mut();
+        state.review = Some(Rc::new(plan));
+        state.approved = None;
+        drop(state);
+        ui.redraw();
+    } else {
+        exec.status.set(
+            copy(
+                language,
+                "Choose at least one file first.",
+                "Wählen Sie zuerst mindestens eine Datei aus.",
+            )
+            .into(),
+        );
+    }
+}
+
+fn approve(exec: &Rc<DesktopExec>) {
+    let current = exec
+        .cleanup
+        .state
+        .borrow()
+        .review
+        .as_ref()
+        .is_some_and(|review| review.is_current(exec));
+    if !current || !exec.cleanup.approve() {
+        return;
+    }
+    let ui = exec.cleanup.clone();
+    exec.tasks.spawn(async move {
+        zgx::timer::sleep(START_PAUSE).await;
+        ui.redraw();
+    });
+}
+
+fn chosen(exec: &DesktopExec) -> (usize, u64) {
+    let scan = exec.data.with_untracked(|data| data.junk_inventory.clone());
+    exec.cleanup.selection.with_untracked(|mask| {
+        mask.iter()
+            .zip(&scan.rows)
+            .filter(|(checked, _)| **checked)
+            .fold((0, 0u64), |(count, bytes), (_, file)| {
+                (count + 1, bytes.saturating_add(file.reclaimable_bytes))
             })
-            .text_size(scaled_font(14.))
-            .text_wrap(true)
-            .font_weight(600),
+    })
+}
+
+fn files(count: usize, language: &str) -> String {
+    let noun = if count == 1 {
+        copy(language, "file", "Datei")
+    } else {
+        copy(language, "files", "Dateien")
+    };
+    format!("{count} {noun}")
+}
+
+/// What the action bar says and offers for the current step.
+pub(crate) fn bar(exec: &Rc<DesktopExec>, language: &str) -> (String, Vec<View>) {
+    let t = |en: &'static str, de: &'static str| copy(language, en, de);
+    let ui = exec.cleanup.clone();
+    let (review, approved, working, receipt) = {
+        let state = ui.state.borrow();
+        (
+            state.review.clone(),
+            state.approved.is_some(),
+            state.pending.clone(),
+            state.receipt.is_some(),
         )
-        .disabled_when(move || busy.get() || mask.with(|items| !items.iter().any(|v| *v)))
-        .on_click(move || {
-            let ui = &exec.cleanup;
-            if ui.is_open()
-                || exec.running.with_untracked(|busy| *busy)
-                || !ui.on_junk_page()
-                || scope != Scope::current(&exec)
-            {
-                return;
-            }
-            let plan = ui
-                .selection
-                .with_untracked(|v| Review::selected(scope.clone(), inventory.clone(), v));
-            if let Some(plan) = plan.filter(|p| p.is_current(&exec)) {
-                ui.offset.set(0.);
-                ui.state.borrow_mut().review = Some(Rc::new(plan));
-                ui.redraw();
+    };
+    let back = {
+        let ui = ui.clone();
+        move || {
+            bar_button(t("Back", "Zurück"), &["Esc"], false)
+                .id("cleanup-cancel")
+                .on_click(move || {
+                    ui.close_review();
+                })
+        }
+    };
+    if let Some(job) = working {
+        let label = t("Deleting files", "Dateien werden gelöscht");
+        return (
+            format!(
+                "{label}: {}, {}",
+                files(job.rows.len(), language),
+                size(job.bytes)
+            ),
+            vec![bar_button(label, &[], true).disabled(true)],
+        );
+    }
+    if let Some(review) = review {
+        let amount = files(review.rows.len(), language);
+        let run = exec.clone();
+        if approved {
+            let lang = language.to_owned();
+            let label = copy(
+                language,
+                &format!("Delete {amount}"),
+                &format!("{amount} löschen"),
+            )
+            .to_owned();
+            let ready = ui.cleared_to_start(zgx::clock::now()).is_some();
+            return (
+                t(
+                    "Approved. Nothing is deleted yet.",
+                    "Freigegeben. Es wurde noch nichts gelöscht.",
+                )
+                .into(),
+                vec![
+                    back(),
+                    bar_button(&label, &["Ctrl", "Enter"], true)
+                        .id("cleanup-confirm")
+                        .disabled(!ready)
+                        .on_event(ignore_held_keys)
+                        .on_click(move || run.cleanup.begin(&run, &lang)),
+                ],
+            );
+        }
+        let label = copy(
+            language,
+            &format!("Approve {amount}"),
+            &format!("{amount} freigeben"),
+        )
+        .to_owned();
+        return (
+            t(
+                "Check the list. Nothing is deleted yet.",
+                "Prüfen Sie die Liste. Es wurde noch nichts gelöscht.",
+            )
+            .into(),
+            vec![
+                back(),
+                bar_button(&label, &["Ctrl", "Enter"], true)
+                    .id("cleanup-approve")
+                    .on_event(ignore_held_keys)
+                    .on_click(move || approve(&run)),
+            ],
+        );
+    }
+    if receipt {
+        let mut buttons = Vec::new();
+        if ui.history_available {
+            let ui = ui.clone();
+            buttons.push(
+                bar_button(t("Operation History", "Vorgangsverlauf"), &[], false)
+                    .id("cleanup-history")
+                    .on_click(move || ui.leave_for(DesktopModule::OperationHistory)),
+            );
+        }
+        buttons.push(
+            bar_button(t("Done", "Fertig"), &["Esc"], true)
+                .id("cleanup-back")
+                .on_click(move || ui.clear_receipt()),
+        );
+        return (
+            t("Cleanup recorded", "Bereinigung protokolliert").into(),
+            buttons,
+        );
+    }
+    let (count, bytes) = chosen(exec);
+    let mut buttons = Vec::new();
+    if count > 0 {
+        let mask = ui.selection.clone();
+        buttons.push(
+            bar_button(t("Clear", "Leeren"), &[], false)
+                .id("junk-clear")
+                .on_click(move || {
+                    mask.update(|items| items.fill(false));
+                }),
+        );
+    }
+    let run = exec.clone();
+    let busy = exec.running.clone();
+    let lang = language.to_owned();
+    buttons.push(
+        bar_button(
+            t("Review cleanup", "Bereinigung prüfen"),
+            &["Ctrl", "Enter"],
+            true,
+        )
+        .id("junk-clean")
+        .disabled_when(move || count == 0 || busy.get())
+        .on_click(move || open_review(&run, &lang)),
+    );
+    let summary = if count == 0 {
+        String::new()
+    } else {
+        format!(
+            "{} {}, {}",
+            files(count, language),
+            t("selected", "ausgewählt"),
+            size(bytes)
+        )
+    };
+    (summary, buttons)
+}
+
+pub(crate) fn menu(exec: &Rc<DesktopExec>, language: &str) -> Vec<Action> {
+    let t = |en: &'static str, de: &'static str| copy(language, en, de);
+    let ui = exec.cleanup.clone();
+    let mut menu = Vec::new();
+    if ui.is_open() {
+        let ui = ui.clone();
+        menu.push(
+            Action::new(
+                "chevron-left",
+                t("Back to files", "Zurück zu Dateien"),
+                move || {
+                    ui.close_review();
+                },
+            )
+            .keys(&["Esc"]),
+        );
+    } else if ui.state.borrow().receipt.is_none() && chosen(exec).0 > 0 {
+        let run = exec.clone();
+        let lang = language.to_owned();
+        menu.push(
+            Action::new(
+                "trash-2",
+                t("Review cleanup", "Bereinigung prüfen"),
+                move || open_review(&run, &lang),
+            )
+            .keys(&["Ctrl", "Enter"]),
+        );
+        let mask = ui.selection.clone();
+        menu.push(Action::new(
+            "x",
+            t("Clear selection", "Auswahl löschen"),
+            move || {
+                mask.update(|items| items.fill(false));
+            },
+        ));
+    }
+    let run = exec.clone();
+    let lang = language.to_owned();
+    menu.push(Action::new(
+        "hard-drive",
+        t("Open temp folder", "Temp-Ordner öffnen"),
+        move || ui::open_temp_folder(&run, &lang),
+    ));
+    menu
+}
+
+/// Keyboard steps of the page. Returns whether the key belonged to it.
+pub(crate) fn key(exec: &Rc<DesktopExec>, language: &str, event: &InputEvent) -> bool {
+    use zgx::input::Key;
+    let InputEvent::KeyDown {
+        key,
+        modifiers,
+        repeat,
+    } = event
+    else {
+        return false;
+    };
+    if modifiers.alt || modifiers.meta || modifiers.shift {
+        return false;
+    }
+    let ui = &exec.cleanup;
+    let (review, approved, receipt) = {
+        let state = ui.state.borrow();
+        (
+            state.review.is_some(),
+            state.approved.is_some(),
+            state.receipt.is_some(),
+        )
+    };
+    match (modifiers.control, key) {
+        (true, Key::Enter) => {
+            if *repeat {
+            } else if approved {
+                ui.begin(exec, language);
+            } else if review {
+                approve(exec);
             } else {
-                exec.status.set(message.clone());
+                open_review(exec, language);
             }
-        })
+            true
+        }
+        (false, Key::Escape) if review => !repeat && ui.close_review(),
+        (false, Key::Escape) if receipt => {
+            if !repeat {
+                ui.clear_receipt();
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 fn label(s: impl Into<String>, points: f64, ink: u32) -> View {
     text(s.into())
         .text_color(rgb(ink))
         .text_size(scaled_font(points))
+        .line_height(scaled_font(points * 1.45))
         .text_wrap(true)
 }
 
-fn dialog(cx: &Context, exec: &Rc<DesktopExec>, plan: Rc<Review>, language: &str) -> View {
-    let ui = exec.cleanup.clone();
-    let approval = plan.clone();
-    let worker = exec.clone();
-    let lang = language.to_owned();
-    review_panel(
-        cx,
-        &plan,
-        language,
-        ui.offset.clone(),
-        {
-            let plan = plan.clone();
-            move || {
-                ui.take_review(&plan);
-            }
-        },
-        move || worker.cleanup.begin(&worker, approval.clone(), &lang),
+fn cleanup_steps(at: usize, amount: String, language: &str) -> View {
+    let t = |en: &'static str, de: &'static str| copy(language, en, de);
+    steps(
+        &[
+            (t("Choose", "Auswählen"), amount),
+            (
+                t("Approve", "Freigeben"),
+                t(
+                    "Only the files in this list",
+                    "Nur die Dateien dieser Liste",
+                )
+                .into(),
+            ),
+            (
+                t("Delete", "Löschen"),
+                t("For good, without a backup", "Endgültig, ohne Sicherung").into(),
+            ),
+        ],
+        at,
     )
 }
 
-fn compact() -> Query {
-    Query::new().max_w(scaled_font(544.))
-}
-
-/// ZGX only sends page keys to an unfocused scroll region by default. A
-/// keyboard user must be able to inspect every path in a trapped modal.
-fn review_scroll(offset: Signal<f32>) -> View {
-    use zgx::input::Key;
-    let host = crate::precision::ViewRef::default();
-    let mounted = host.clone();
-    scroll(offset.clone())
-        .overscroll_contain()
-        .on_mount(move |node| *mounted.borrow_mut() = Some(node))
-        .on_event(move |event| {
-            let InputEvent::KeyDown { key, modifiers, .. } = &event.event else {
-                return;
-            };
-            if modifiers.control || modifiers.meta || modifiers.alt || event.default_prevented() {
-                return;
-            }
-            let handle = host.borrow();
-            let Some(node) = handle.as_ref() else { return };
-            let Some((current, limit)) = node.scroll_extent() else {
-                return;
-            };
-            let page = node.window_bounds().map_or(72., |r| r.height * 0.875);
-            let target = match key {
-                Key::ArrowDown => current + 40.,
-                Key::ArrowUp => current - 40.,
-                Key::PageDown => current + page,
-                Key::PageUp => current - page,
-                Key::Home => 0.,
-                Key::End => limit,
-                _ => return,
-            };
-            offset.set(target.clamp(0., limit));
-            event.prevent_default();
-            event.stop_propagation();
-        })
-}
-
-/// Keep the immutable file snapshot in its own focusable scroll region.
-/// The same consent buttons stay mounted across resize, text scaling and
-/// sidebar changes; only their flex direction and the summary placement vary.
-fn review_panel(
-    cx: &Context,
-    plan: &Review,
-    language: &str,
-    offset: Signal<f32>,
-    dismiss: impl Fn() + Clone + 'static,
-    approve: impl Fn() + 'static,
-) -> View {
+/// The frozen list with every full path. The bar owns the consent buttons, so
+/// no path can push them out of the window.
+fn review_page(plan: &Review, approved: bool, language: &str, offset: Signal<f32>) -> View {
     let c = colors();
-    let title = copy(language, "Review cleanup", "Bereinigung prüfen");
-    let count = plan.rows.len();
-    let wide = Query::new()
-        .min_w(scaled_font(732.).max(732.))
-        .min_h(scaled_font(392.).max(392.));
-    let close = copy(language, "Close", "Schließen");
-    let header = row()
-        .w_full()
-        .min_h(40.)
-        .shrink_0()
-        .items_center()
-        .gap(space::GROUP)
-        .child(icon("trash-2", c.accent, 25.))
-        .child(
-            heading(title, 24.)
-                .text_wrap(true)
-                .grow()
-                .min_w(0.)
-                .when_container(compact(), |s| s.text_size(scaled_font(20.))),
-        )
-        .child(
-            button()
-                .id("cleanup-close")
-                .size(36., 36.)
+    let kinds = kinds_of(&plan.scan);
+    let mut sizes = vec![0; plan.scan.rows.len()];
+    let mut mask = vec![false; sizes.len()];
+    let mut groups: [(u64, Vec<View>); 4] = Default::default();
+    for &index in &plan.rows {
+        let file = &plan.scan.rows[index];
+        sizes[index] = file.reclaimable_bytes;
+        mask[index] = true;
+        let (directory, name) = file
+            .path
+            .rsplit_once(['/', '\\'])
+            .unwrap_or(("", &file.path));
+        let group = &mut groups[kinds[index]];
+        group.0 = group.0.saturating_add(file.reclaimable_bytes);
+        group.1.push(
+            row()
+                .w_full()
                 .shrink_0()
-                .p(0.)
-                .border(0.)
-                .rounded(space::RELATED)
-                .bg(rgb(c.sidebar))
                 .items_center()
-                .justify_center()
-                .accessible_label(close)
-                .hover(move |s| s.bg(rgb(c.hover)))
-                .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-                .child(icon("x", c.secondary, 20.))
-                .on_click(dismiss.clone())
-                .tooltip(close),
-        );
-
-    let excluded = || {
-        row()
-            .w_full()
-            .gap(space::RELATED)
-            .child(icon("shield-check", c.safe, 17.))
-            .child(
-                label(
-                    copy(
-                        language,
-                        "Protected and unselected files are excluded.",
-                        "Geschützte und nicht ausgewählte Dateien sind ausgeschlossen.",
-                    ),
-                    13.,
-                    c.secondary,
+                .gap(space::GROUP)
+                .py(space::RELATED)
+                .px(space::TIGHT)
+                .role(Role::ListItem)
+                .child(
+                    column()
+                        .grow()
+                        .flex_basis(0.)
+                        .min_w(0.)
+                        .child(label(name, 14., c.primary).w_full().font_weight(500))
+                        .child(label(directory, 12., c.muted).w_full()),
                 )
-                .grow()
-                .flex_basis(0.)
-                .min_w(0.),
-            )
-    };
-    let consequence = || {
-        label(
+                .child(label(size(file.reclaimable_bytes), 13., c.primary).shrink_0()),
+        );
+    }
+    let amount = format!("{}, {}", files(plan.rows.len(), language), size(plan.bytes));
+    let mut side = column()
+        .id("cleanup-review")
+        .w_full()
+        .gap(space::PANEL)
+        .child(cleanup_steps(if approved { 2 } else { 1 }, amount, language))
+        .child(label(
             copy(
                 language,
-                "Files move to the backup vault or Recycle Bin and may still use disk space.",
-                "Dateien kommen in den Sicherungsspeicher oder Papierkorb und können weiter Platz belegen.",
+                "These files are deleted for good. They don't go to the Recycle Bin and can't be restored.",
+                "Diese Dateien werden endgültig gelöscht. Sie kommen nicht in den Papierkorb und lassen sich nicht wiederherstellen.",
             ),
             14.,
+            c.caution,
+        ))
+        .child(label(
+            copy(
+                language,
+                "Protected files, unselected files and files that change after this review stay where they are.",
+                "Geschützte, nicht ausgewählte und nach dieser Prüfung geänderte Dateien bleiben unberührt.",
+            ),
+            13.,
             c.secondary,
-        )
-        .w_full()
-    };
-    let mut intro = column()
-        .w_full()
-        .gap(space::RELATED)
-        .child(consequence().when_container(wide, |s| s.hidden()))
-        .child(excluded().when_container(wide, |s| s.hidden()));
+        ));
     if plan.scan.truncated || plan.scan.issue_count > 0 {
-        intro = intro.child(label(
+        side = side.child(label(
             copy(
                 language,
                 "Partial scan. Only the listed files are included.",
@@ -608,194 +883,47 @@ fn review_panel(
             13.,
             c.caution,
         ));
-    } else {
-        intro = intro.when_container(wide, |s| s.hidden());
     }
-    let mut list = column().w_full().shrink_0();
-    for &index in &plan.rows {
-        let file = &plan.scan.rows[index];
-        let (directory, name) = file
-            .path
-            .rsplit_once(['/', '\\'])
-            .unwrap_or(("", &file.path));
-        list = list
-            .child(
-                row()
-                    .min_h(72.)
-                    .shrink_0()
-                    .py(space::RELATED)
+    side = side.child(rule());
+    for (kind, (bytes, rows)) in groups.into_iter().enumerate() {
+        if !rows.is_empty() {
+            side = side.child(
+                column()
                     .w_full()
-                    .items_center()
-                    .gap(space::GROUP)
-                    .child(ui::file_icon(index).when_container(compact(), |s| s.hidden()))
-                    .child(
-                        column()
-                            .grow()
-                            .flex_basis(0.)
-                            .min_w(0.)
-                            .gap(space::TIGHT)
-                            .child(label(name, 15., c.primary).w_full().font_weight(500))
-                            .child(label(directory, 13., c.muted).w_full()),
-                    )
-                    .child(label(size(file.reclaimable_bytes), 14., c.primary).shrink_0())
-                    .tooltip(file.path.clone()),
-            )
-            .child(rule());
+                    .role(Role::List)
+                    .accessible_label(ui::kind_name(kind, language))
+                    .child(ui::kind_heading(kind, rows.len(), bytes, language))
+                    .children_vec(rows),
+            );
+        }
     }
-
-    let files = review_scroll(offset)
-        .id("cleanup-review-files")
-        .focusable(true)
-        .accessible_label(copy(language, "Selected files", "Ausgewählte Dateien"))
-        .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-        .min_h(0.)
-        .min_w(0.)
-        .grow()
-        .flex_basis(0.)
-        .scrollbar(true)
-        .scrollbar_style(crate::precision::rail())
-        .child(
-            column()
-                .w_full()
-                .shrink_0()
-                .px(space::RELATED)
-                .child(intro.pb(space::PANEL))
-                .child(rule())
-                .child(list),
-        );
-    let noun = if count == 1 {
-        copy(language, "file", "Datei")
+    let caption = if approved {
+        copy(language, "Approved", "Freigegeben")
     } else {
-        copy(language, "files", "Dateien")
-    };
-    let confirm = copy(
-        language,
-        &format!("Clean {count} {noun}"),
-        &format!("{count} {noun} bereinigen"),
-    )
+        copy(language, "To review", "Zu prüfen")
+    }
     .to_owned();
-    let total = size(plan.bytes);
-    let summary = column()
-        .min_w(0.)
-        .gap(space::TIGHT)
-        .child(label(format!("{count} {noun}"), 14., c.secondary).font_weight(500))
-        .child(
-            heading(total, 22.)
-                .text_wrap(true)
-                .when_container(compact(), |s| s.text_size(scaled_font(15.))),
-        )
-        .when_container(wide, |s| s.w_full());
-    let cancel = action(copy(language, "Cancel", "Abbrechen"))
-        .id("cleanup-cancel")
-        .min_h(44.)
-        .px(space::GROUP)
-        .shrink_0()
-        .when_container(wide, |s| s.w_full())
-        .on_click(dismiss.clone());
-    let clean = crate::precision::danger_control(&confirm)
-        .id("cleanup-confirm")
-        .min_h(44.)
-        .px(space::GROUP)
-        .shrink_0()
-        .when_container(wide, |s| s.w_full())
-        .child(icon("trash-2", c.on_accent(), 17.).when_container(compact(), |s| s.hidden()))
-        .child(
-            text(confirm)
-                .text_size(scaled_font(14.))
-                .font_weight(600)
-                .when_container(compact(), |s| s.hidden()),
-        )
-        .child(
-            text(copy(language, "Clean", "Bereinigen"))
-                .text_size(scaled_font(14.))
-                .font_weight(600)
-                .hidden()
-                .when_container(compact(), |s| s.flex()),
-        )
-        .on_event(|cx| {
-            if matches!(&cx.event, InputEvent::KeyDown { repeat: true, .. }) {
-                cx.prevent_default();
-                cx.stop_propagation();
-            }
+    let ring = component(move |cx| {
+        let mask = cx.state(mask);
+        ui::fitted(560., move |diameter| {
+            motion::platter(
+                diameter,
+                sizes.clone(),
+                kinds.clone(),
+                mask.clone(),
+                &caption,
+                None,
+            )
         })
-        .on_click(approve);
-    let actions = row()
-        .id("cleanup-review-actions")
-        .shrink_0()
-        .gap(space::RELATED)
-        .items_center()
-        .when_container(wide, |s| s.flex_col().w_full())
-        .child(cancel)
-        .child(clean);
-    let rail = row()
-        .id("cleanup-review-summary")
-        .items_center()
-        .shrink_0()
-        .gap(space::RELATED)
-        .bg(rgb(c.surface))
-        .rounded(space::GROUP)
-        .p(space::GROUP)
-        .when_container(wide, |s| {
-            s.flex_col()
-                .w(scaled_font(276.).max(276.))
-                .p(space::SECTION)
-                .gap(space::PANEL)
-                .items_start()
-        })
-        .child(summary)
-        .child(rule().hidden().when_container(wide, |s| s.flex()))
-        .child(consequence().hidden().when_container(wide, |s| s.flex()))
-        .child(excluded().hidden().when_container(wide, |s| s.flex()))
-        .child(div().grow().flex_basis(0.))
-        .child(actions);
-    let width = scaled_font(952.).clamp(952., 1568.);
-    let panel = modal(title, cx.state(true))
-        .id("cleanup-review")
-        .dismiss_on_backdrop(false)
-        .autofocus(false)
-        .on_dismiss(dismiss)
-        .w(width)
-        .h(scaled_font(
-            460. + 72. * count.saturating_sub(4).min(3) as f64,
-        ))
-        .max_w_percent(94.)
-        .max_h_percent(94.)
-        .p(0.)
-        .gap(0.)
-        .rounded(space::PANEL)
-        .overflow_hidden()
-        .bg(rgb(c.sidebar))
-        .border(1.)
-        .border_color(rgb(c.border))
-        .child(
-            column()
-                .w_full()
-                .h_full()
-                .container()
-                .p(space::PANEL)
-                .gap(space::GROUP)
-                .child(header)
-                .child(
-                    column()
-                        .w_full()
-                        .min_h(0.)
-                        .grow()
-                        .flex_basis(0.)
-                        .gap(space::PANEL)
-                        .when_container(wide, |s| s.flex_row())
-                        .child(files)
-                        .child(rail),
-                ),
-        );
-    motion::dialog(crate::precision::clear_caption(cx, panel, width))
+    });
+    ui::sweep_workspace(ring, side, offset)
 }
 
 fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View {
     let c = colors();
     let receipt = &done.receipt;
     let Totals {
-        moved,
-        recycled,
+        deleted,
         absent: missing,
         failed,
         not_completed,
@@ -807,7 +935,7 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
         && missing == 0
         && failed == 0
         && not_completed == 0
-        && moved > 0;
+        && deleted > 0;
     let (glyph, tone, title, id) = if complete {
         (
             "circle-check",
@@ -823,86 +951,68 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
             "cleanup-receipt",
         )
     };
-    let report_label = copy(language, "Moved", "Verschoben").to_owned();
-    let (sizes, tiles, ticket) = (done.sizes.clone(), done.tiles.clone(), done.ticket.clone());
-    let plot = ui::instrument(656., move |diameter| {
+    let report_label = copy(language, "Deleted", "Gelöscht").to_owned();
+    let (sizes, kinds, tiles, ticket) = (
+        done.sizes.clone(),
+        done.kinds.clone(),
+        done.tiles.clone(),
+        done.ticket.clone(),
+    );
+    let ring = ui::fitted(560., move |diameter| {
         motion::receipt_platter(
             diameter,
             sizes.clone(),
+            kinds.clone(),
             tiles.clone(),
             bytes,
-            &report_label,
-            complete,
+            (&report_label, complete),
             ticket.clone(),
         )
     });
     let row_count = |glyph: &str, name: &str, count: usize| {
         row()
             .w_full()
+            .min_h(36.)
             .items_center()
             .gap(space::RELATED)
             .child(icon(glyph, c.secondary, 17.))
             .child(label(name, 14., c.primary).grow().min_w(0.))
             .child(label(count.to_string(), 14., c.secondary))
     };
-    let legend = column()
-        .w_full()
-        .gap(space::RELATED)
-        .child(row_count(
-            "archive-restore",
-            copy(language, "Backup vault", "Sicherungsspeicher"),
-            moved - recycled,
-        ))
-        .child(rule())
-        .child(row_count(
-            "trash-2",
-            copy(language, "Recycle Bin", "Papierkorb"),
-            recycled,
-        ));
-    let count = if moved == 1 {
-        copy(language, "1 file moved", "1 Datei verschoben").to_owned()
-    } else {
+    let summary = if deleted == 0 {
         copy(
             language,
-            &format!("{moved} files moved"),
-            &format!("{moved} Dateien verschoben"),
-        )
-        .to_owned()
-    };
-    let summary = if moved == 0 {
-        copy(
-            language,
-            "No files were moved.",
-            "Keine Dateien wurden verschoben.",
+            "No files were deleted.",
+            "Es wurden keine Dateien gelöscht.",
         )
         .to_owned()
     } else {
         format!(
-            "{count} ({}). {}",
+            "{} ({}). {}",
+            copy(
+                language,
+                &format!("{} deleted", files(deleted, language)),
+                &format!("{} gelöscht", files(deleted, language)),
+            ),
             size(bytes),
             copy(
                 language,
-                "Recovery copies may still use disk space.",
-                "Sicherungen können weiterhin Speicherplatz belegen."
+                "They are gone for good and there is no backup.",
+                "Sie sind endgültig gelöscht, es gibt keine Sicherung.",
             )
         )
     };
-    let mut details = ui::split_body()
-        .min_h(556.)
-        .justify_center()
-        .px(space::PAGE)
-        .gap(space::SECTION)
-        .when_container(Query::new().max_w(scaled_font(1072.)), |s| {
-            s.min_h(0.).px(0.)
-        })
-        .child(icon(glyph, tone, 44.))
+    let mut details = column()
+        .w_full()
+        .gap(space::PANEL)
+        .child(icon(glyph, tone, 38.))
         .child(motion::route_label(
-            heading(title, 32.)
+            heading(title, 28.)
                 .id(id)
                 .text_wrap(true)
                 .role(Role::Status),
         ))
-        .child(label(summary, 16., c.secondary).w_full());
+        .child(label(summary, 15., c.secondary).w_full());
     if done.partial {
         details = details.child(label(
             copy(
@@ -918,164 +1028,65 @@ fn completed(exec: &Rc<DesktopExec>, done: &Completion, language: &str) -> View 
         details = details.child(label(
             copy(
                 language,
-                &format!("Already absent: {missing}. Not counted as moved."),
-                &format!("Bereits fehlend: {missing}. Nicht als verschoben gezählt."),
+                &format!("Already absent: {missing}. Not counted as deleted."),
+                &format!("Bereits fehlend: {missing}. Nicht als gelöscht gezählt."),
             ),
             14.,
             c.caution,
         ));
     }
     if failed + not_completed > 0 || receipt.interrupted {
-        let rest = copy(
-            language, &format!("{failed} failed · {not_completed} not completed. Check Operation History."),
-            &format!("{failed} fehlgeschlagen · {not_completed} nicht abgeschlossen. Prüfen Sie den Vorgangsverlauf."),
-        ).to_owned();
-        details = details.child(label(rest, 14., c.caution).text_wrap(true));
-        if let Some(warning) = &receipt.warning {
-            details = details.child(label(warning, 14., c.caution).text_wrap(true));
-        }
-    }
-    let excluded = copy(
-        language,
-        &format!("Excluded during scan: {protected}"),
-        &format!("Beim Scan ausgeschlossen: {protected}"),
-    )
-    .to_owned();
-    let protected_row = row()
-        .min_h(76.)
-        .w_full()
-        .items_center()
-        .gap(space::PANEL)
-        .when_container(Query::new().max_w(scaled_font(500.)), |s| {
-            s.flex_wrap().gap(space::RELATED)
-        })
-        .child(
-            row()
-                .size(40., 40.)
-                .shrink_0()
-                .rounded(10.)
-                .items_center()
-                .justify_center()
-                .bg(rgb(c.caution_soft))
-                .child(icon("file-text", c.caution, 20.)),
-        )
-        .child(
-            column()
-                .grow()
-                .min_w(0.)
-                .gap(space::TIGHT)
-                .child(
-                    label(
-                        copy(language, "Personal documents", "Persönliche Dokumente"),
-                        15.,
-                        c.primary,
-                    )
-                    .font_weight(500),
-                )
-                .child(label(excluded, 13., c.secondary)),
-        )
-        .child(
-            row()
-                .min_h(26.)
-                .items_center()
-                .gap(space::TIGHT)
-                .px(space::RELATED)
-                .rounded(8.)
-                .bg(rgb(c.caution_soft))
-                .child(icon("lock-keyhole", c.caution, 14.))
-                .child(label(
-                    copy(language, "Protected", "Geschützt"),
-                    12.,
-                    c.caution,
-                )),
-        );
-    details = details.child(rule()).child(protected_row).child(rule());
-    let record = copy(language, "Cleanup recorded", "Bereinigung protokolliert");
-    let body = row()
-        .grow()
-        .min_w(0.)
-        .items_center()
-        .gap(space::PANEL)
-        .child(icon(
-            if complete { "shield-check" } else { glyph },
-            tone,
-            24.,
-        ))
-        .child(
-            column()
-                .grow()
-                .min_w(0.)
-                .gap(space::TIGHT)
-                .child(heading(record, 17.).text_wrap(true))
-                .child(label(
-                    copy(
-                        language,
-                        &format!(
-                            "{count}   ·   {protected} protected   ·   {missing} already absent"
-                        ),
-                        &format!("{count}   ·   {protected} geschützt   ·   {missing} fehlend"),
-                    ),
-                    13.,
-                    c.secondary,
-                )),
-        );
-    let state = exec.cleanup.clone();
-    let actions = if state.history_available {
-        ui::icon_action(
-            "history",
+        details = details.child(label(
             copy(
                 language,
-                "View operation history",
-                "Vorgangsverlauf anzeigen",
+                &format!("{failed} failed, {not_completed} not completed. Check Operation History."),
+                &format!("{failed} fehlgeschlagen, {not_completed} nicht abgeschlossen. Prüfen Sie den Vorgangsverlauf."),
             ),
-            true,
-        )
-        .id("cleanup-history")
-        .min_h(46.)
-        .on_click(move || {
-            if !state.on_junk_page() {
-                return;
-            }
-            state.clear_receipt();
-            state.query.set(String::new());
-            state.route.set(DesktopModule::OperationHistory);
-        })
-    } else {
-        action(copy(language, "Back to files", "Zurück zu Dateien"))
-            .id("cleanup-back")
-            .min_h(46.)
-            .on_click(move || state.clear_receipt())
-    };
-    let subtitle = if failed > 0 || not_completed > 0 || receipt.interrupted {
-        copy(
-            language,
-            "Cleanup incomplete. Review the recorded results.",
-            "Bereinigung unvollständig. Prüfen Sie die protokollierten Ergebnisse.",
-        )
-    } else {
-        copy(
-            language,
-            "Review temporary files before cleaning your drive.",
-            "Prüfen Sie temporäre Dateien vor der Bereinigung.",
-        )
-    };
-    ui::page(
-        copy(language, "Junk Files", "Junk-Dateien"),
-        subtitle,
-        Some(ui::junk_header_tools(&Some(exec.clone()), language)),
-        exec.cleanup.offset.clone(),
-        ui::sweep_workspace(
-            ui::sector_card(plot, legend),
-            details,
-            ui::cleanup_footer(body, actions),
-        ),
-    )
+            14.,
+            c.caution,
+        ));
+        if let Some(warning) = &receipt.warning {
+            details = details.child(label(warning, 14., c.caution));
+        }
+    }
+    details = details.child(rule()).child(
+        column()
+            .w_full()
+            .child(row_count(
+                "trash-2",
+                copy(language, "Deleted for good", "Endgültig gelöscht"),
+                deleted,
+            ))
+            .child(row_count(
+                "file-text",
+                copy(language, "Left in place", "Unverändert geblieben"),
+                failed + not_completed,
+            ))
+            .child(row_count(
+                "lock-keyhole",
+                copy(
+                    language,
+                    "Protected files left out",
+                    "Geschützte Dateien ausgelassen",
+                ),
+                protected,
+            )),
+    );
+    ui::sweep_workspace(ring, details, exec.cleanup.offset.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use wcleaner_core::{CandidateAssessment, CandidateDisposition};
+
+    fn junk(path: &str) -> CleanupTarget {
+        CleanupTarget::JunkFile {
+            path: path.into(),
+            size_bytes: 10,
+            modified_unix_seconds: None,
+        }
+    }
 
     fn scan() -> Rc<JunkInventory> {
         let mut scan = JunkInventory {
@@ -1097,7 +1108,7 @@ mod tests {
                 modified_unix_seconds: None,
             });
             if name != "notes.tmp" {
-                scan.automatic_targets.push(CleanupTarget::File { path });
+                scan.automatic_targets.push(junk(&path));
             }
         }
         scan.automatic_targets.reverse();
@@ -1111,14 +1122,97 @@ mod tests {
         }
     }
 
-    #[test]
-    fn long_review_keeps_consent_outside_the_scroller_across_resizes() {
-        use std::cell::Cell;
-        use zgx::{
-            input::{Key, Modifiers},
-            widgets::Ui,
-        };
+    fn sample_ui(runtime: &zgx::reactive::Runtime, mask: Vec<bool>) -> CleanupUi {
+        CleanupUi::new(
+            runtime.signal(0),
+            runtime.signal(0.),
+            runtime.signal(mask),
+            runtime.signal(DesktopModule::JunkFiles),
+            runtime.signal(String::new()),
+            true,
+        )
+    }
 
+    #[test]
+    fn a_file_that_could_not_be_deleted_starts_unticked_until_a_rescan() {
+        let runtime = zgx::reactive::Runtime::new();
+        let mask = vec![true, true, false, false, false];
+        let ui = sample_ui(&runtime, mask.clone());
+        let scan = scan();
+        let review = Review::selected(scope(), scan.clone(), &mask).unwrap();
+        let receipt = Receipt {
+            outcomes: vec![Outcome::Failed, Outcome::Deleted(10)],
+            ..Receipt::default()
+        };
+        ui.remember_stuck(&review, &receipt);
+        let next = ui.initial_selection(&scan, "");
+        assert!(!next[0], "the file in use is not offered again");
+        assert!(next[1] && next[2], "other files are");
+        ui.clear_receipt();
+        assert!(!ui.initial_selection(&scan, "")[0]);
+        ui.rescan();
+        assert_eq!(ui.initial_selection(&scan, ""), junk_selection(&scan, ""));
+    }
+
+    #[test]
+    fn approving_deletes_nothing_and_a_double_click_cannot_start_it() {
+        let runtime = zgx::reactive::Runtime::new();
+        let mask = vec![true, false, false, false, false];
+        let ui = sample_ui(&runtime, mask.clone());
+        assert!(!ui.approve(), "there is nothing to approve");
+        let review = Rc::new(Review::selected(scope(), scan(), &mask).unwrap());
+        ui.state.borrow_mut().review = Some(review.clone());
+        let later = zgx::clock::now() + 10 * START_PAUSE;
+        assert!(ui.cleared_to_start(later).is_none(), "not approved");
+        assert!(ui.approve());
+        assert!(!ui.approve(), "a second click is not a second consent");
+        assert!(ui.state.borrow().pending.is_none());
+        assert!(ui.state.borrow().receipt.is_none());
+        assert!(ui.cleared_to_start(zgx::clock::now()).is_none());
+        assert!(Rc::ptr_eq(&ui.cleared_to_start(later).unwrap(), &review));
+    }
+
+    #[test]
+    fn going_back_or_a_new_scan_takes_approval_back() {
+        let runtime = zgx::reactive::Runtime::new();
+        let mask = vec![true, false, false, false, false];
+        let ui = sample_ui(&runtime, mask.clone());
+        let data = DesktopData {
+            revision: scope().revision,
+            junk_inventory: scan(),
+            ..DesktopData::empty()
+        };
+        let later = zgx::clock::now() + 10 * START_PAUSE;
+        let approve = |ui: &CleanupUi| {
+            let plan = Review::selected(scope(), data.junk_inventory.clone(), &mask);
+            ui.state.borrow_mut().review = plan.map(Rc::new);
+            assert!(ui.approve());
+            ui.invalidate(&data);
+            assert!(ui.cleared_to_start(later).is_some(), "nothing changed");
+        };
+        approve(&ui);
+        assert!(ui.close_review());
+        assert!(ui.cleared_to_start(later).is_none());
+        for change in 0..3 {
+            approve(&ui);
+            let mut fresh = data.clone();
+            match change {
+                0 => fresh.revision += 1,
+                1 => fresh.junk_inventory = scan(),
+                _ => {
+                    ui.query.set("one".into());
+                }
+            }
+            ui.invalidate(&fresh);
+            assert!(!ui.is_open());
+            assert!(ui.state.borrow().approved.is_none());
+            ui.query.set(String::new());
+        }
+    }
+
+    #[test]
+    fn review_lists_every_file_at_every_window_size() {
+        use zgx::widgets::Ui;
         let mut scan = scan();
         let data = Rc::make_mut(&mut scan);
         let sample = data.rows[0].clone();
@@ -1130,77 +1224,26 @@ mod tests {
                 path: path.clone(),
                 ..sample.clone()
             });
-            data.automatic_targets.push(CleanupTarget::File { path });
+            data.automatic_targets.push(junk(&path));
         }
         let plan = Review::selected(scope(), scan, &[true; 199]).unwrap();
-        let mut ui = Ui::new(1114., 768.);
-        let viewport = ui.signal((1114., 768.));
+        let mut ui = Ui::new(1114., 600.);
         let offset = ui.signal(0.);
-        let scroll = offset.clone();
-        let approved = Rc::new(Cell::new(false));
-        let clicked = approved.clone();
-        let tree = ui.mount(provide(
-            crate::precision::Viewport(viewport.clone()),
-            component(move |cx| {
-                review_panel(cx, &plan, "en", scroll, || {}, move || clicked.set(true))
-            }),
-        ));
-        let settle = |ui: &Ui| {
+        let tree = ui.mount(review_page(&plan, false, "en", offset));
+        for (w, h) in [(1114., 600.), (640., 420.), (3200., 1300.)] {
+            ui.scene.borrow_mut().resize(w, h);
             for _ in 0..4 {
                 ui.prepare_frame();
                 ui.scene.borrow_mut().flush();
             }
-        };
-        let key = |ui: &mut Ui, key, repeat| {
-            ui.dispatch(InputEvent::KeyDown {
-                key,
-                repeat,
-                modifiers: Modifiers::default(),
-            });
-            settle(ui);
-        };
-        let rect = |ui: &Ui, name: &str| {
-            let id = tree.find(name).unwrap();
+            let pane = tree.find("cleanup-results").unwrap();
+            let list = tree.find("cleanup-review").unwrap();
             let scene = ui.scene.borrow();
-            let visible = scene.visible_bounds(id).unwrap();
-            let full = scene.bounds(id);
-            assert!((visible.width - full.width).abs() < 1.);
-            assert!((visible.height - full.height).abs() < 1.);
-            visible
-        };
-        settle(&ui);
-        key(&mut ui, Key::Enter, false);
-        assert!(!approved.get());
-        let confirm = tree.find("cleanup-confirm").unwrap();
-        let files = tree.find("cleanup-review-files").unwrap();
-        ui.input.focus(&ui.scene, Some(files));
-        for (w, h) in [(1114., 768.), (640., 480.), (3440., 1440.)] {
-            ui.scene.borrow_mut().resize(w, h);
-            viewport.set((w, h));
-            settle(&ui);
-            assert_eq!(ui.input.focused(), Some(files));
-            let list = rect(&ui, "cleanup-review-files");
-            let action = rect(&ui, "cleanup-confirm");
-            let cancel = rect(&ui, "cleanup-cancel");
-            assert!(action.width > 72. && action.height >= 40. && cancel.height >= 40.);
-            if w < 800. {
-                assert!(action.y >= list.y + list.height);
-                assert!(action.x >= cancel.x + cancel.width);
-            } else {
-                assert!(action.x >= list.x + list.width);
-            }
-            key(&mut ui, Key::End, false);
-            assert!(offset.get() > h);
-            assert_eq!(action, rect(&ui, "cleanup-confirm"));
-            key(&mut ui, Key::Home, false);
-            assert_eq!(offset.get(), 0.);
-            assert!(!approved.get());
+            let (pane, list) = (scene.bounds(pane), scene.bounds(list));
+            assert!(pane.width >= 340. && pane.height > h * 0.4, "{pane:?}");
+            assert!(list.width <= pane.width);
+            assert!(list.height > 199. * 36., "every path has a line");
         }
-        ui.input.focus(&ui.scene, Some(confirm));
-        key(&mut ui, Key::Enter, true);
-        assert!(!approved.get());
-        key(&mut ui, Key::Enter, false);
-        assert!(approved.get());
     }
 
     #[test]
@@ -1222,12 +1265,7 @@ mod tests {
         };
         assert!(Review::selected(filtered.clone(), scan.clone(), &mask).is_none());
         let one = Review::selected(filtered, scan, &[false, true, false, false, false]).unwrap();
-        assert_eq!(
-            one.targets(),
-            vec![CleanupTarget::File {
-                path: r"C:\Temp\one.tmp".into()
-            }]
-        );
+        assert_eq!(one.targets(), vec![junk(r"C:\Temp\one.tmp")]);
     }
 
     #[test]
@@ -1248,6 +1286,19 @@ mod tests {
         let duplicate = scan.rows[0].path.to_uppercase();
         Rc::make_mut(&mut scan).rows[2].path = duplicate;
         assert!(Review::selected(scope(), scan, &pair).is_none());
+    }
+
+    #[test]
+    fn receipt_survives_both_stages_of_the_refresh_after_its_job() {
+        let done = scope();
+        let at = |revision, query: &str| Scope {
+            revision,
+            query: query.into(),
+        };
+        assert!(done.outlasts(&at(done.revision + 1, &done.query)));
+        assert!(done.outlasts(&at(done.revision + 2, &done.query)));
+        assert!(!done.outlasts(&at(done.revision + 3, &done.query)));
+        assert!(!done.outlasts(&at(done.revision, "other")));
     }
 
     #[test]
@@ -1278,7 +1329,7 @@ mod tests {
         let done = Completion::new(
             &review,
             Receipt {
-                outcomes: vec![Outcome::Vault(42)],
+                outcomes: vec![Outcome::Deleted(42)],
                 ..Receipt::default()
             },
             "1 item processed".into(),
@@ -1295,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn invalidated_or_replaced_portals_cannot_approve_an_identical_plan() {
+    fn invalidated_or_replaced_reviews_cannot_approve_an_identical_plan() {
         let runtime = zgx::reactive::Runtime::new();
         let mask = vec![true, false, false, false, false];
         let ui = CleanupUi::new(
@@ -1324,14 +1375,14 @@ mod tests {
         let review = Review::selected(scope(), scan(), &[true, false, true, false, false]).unwrap();
         let title = "reported".into();
         let bad = Receipt {
-            outcomes: vec![Outcome::Vault(10)],
+            outcomes: vec![Outcome::Deleted(10)],
             ..Receipt::default()
         };
         assert!(Completion::new(&review, bad, title).is_none());
         let done = Completion::new(
             &review,
             Receipt {
-                outcomes: vec![Outcome::Vault(9), Outcome::Failed],
+                outcomes: vec![Outcome::Deleted(9), Outcome::Failed],
                 ..Receipt::default()
             },
             "reported partial".into(),
@@ -1341,7 +1392,7 @@ mod tests {
         assert!(matches!(done.tiles[0], motion::ReceiptTile::Removed));
         assert!(matches!(done.tiles[1], motion::ReceiptTile::Inactive));
         assert!(matches!(done.tiles[2], motion::ReceiptTile::Unchanged));
-        assert_eq!(done.totals.moved, 1);
+        assert_eq!(done.totals.deleted, 1);
         assert_eq!(done.totals.bytes, 9); // outcome, not the old preview amount
         assert_eq!(done.totals.failed, 1);
     }

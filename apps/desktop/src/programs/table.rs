@@ -25,8 +25,8 @@ fn row_surface(body: View, c: Colors, rest: u32, inspected: bool, checked: bool)
     let hovered = if inspected || checked { fill } else { c.hover };
     let body = body
         .relative()
-        .bg(rgb(fill))
-        .hover(move |s| s.bg(rgb(hovered)));
+        .bg(c.fill(fill))
+        .hover(move |s| s.bg(c.fill(hovered)));
     if inspected {
         body.child(
             div()
@@ -44,7 +44,7 @@ fn row_surface(body: View, c: Colors, rest: u32, inspected: bool, checked: bool)
     }
 }
 
-fn check(label: String, checked: bool, partial: bool) -> View {
+pub(super) fn check(label: String, checked: bool, partial: bool) -> View {
     let c = colors();
     let active = checked || partial;
     let mut face = div()
@@ -143,6 +143,27 @@ fn line() -> View {
         .overflow_hidden()
 }
 
+fn new_badge(item: &InventoryRow, language: &str) -> View {
+    let c = colors();
+    mono(
+        tr(
+            language,
+            if item.is_new {
+                "programs.badge-new"
+            } else {
+                "programs.badge-update"
+            },
+        )
+        .to_uppercase(),
+        9.,
+        c.accent,
+    )
+    .rounded(4.)
+    .px(space::TIGHT)
+    .bg(rgb(c.accent_soft))
+    .shrink_0()
+}
+
 fn row_title(item: &InventoryRow, details: bool, language: &str) -> View {
     let c = colors();
     let mut name = row().items_center().min_w(0.).gap(space::RELATED).child(
@@ -155,24 +176,8 @@ fn row_title(item: &InventoryRow, details: bool, language: &str) -> View {
     );
     if item.is_new || item.is_update {
         name = name.child(
-            mono(
-                tr(
-                    language,
-                    if item.is_new {
-                        "programs.badge-new"
-                    } else {
-                        "programs.badge-update"
-                    },
-                )
-                .to_uppercase(),
-                9.,
-                c.accent,
-            )
-            .rounded(4.)
-            .px(space::TIGHT)
-            .bg(rgb(c.accent_soft))
-            .shrink_0()
-            .when_container(Query::new().max_w(scaled_font(400.)), |s| s.hidden()),
+            new_badge(item, language)
+                .when_container(Query::new().max_w(scaled_font(400.)), |s| s.hidden()),
         );
     }
     let mut labels = column()
@@ -238,7 +243,7 @@ impl Programs {
             .gap(space::TIGHT)
             .accessible_label(label.clone())
             .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
-            .hover(move |s| s.bg(rgb(c.hover)))
+            .hover(move |s| s.bg(c.fill(c.hover)))
             .child(
                 text(label)
                     .min_w(0.)
@@ -303,7 +308,7 @@ impl Programs {
         let mut head = line()
             .h(scaled_font(46.).max(46.))
             .shrink_0()
-            .bg(rgb(c.elevated))
+            .bg(c.fill(c.panel))
             .child(master)
             .child(div().w(38.).shrink_0().accessible_hidden());
         if state.view_mode == InventoryViewMode::Details {
@@ -407,7 +412,7 @@ impl Programs {
         row_surface(
             line().child(self.item_check(item)).child(tile).child(cells),
             c,
-            c.sidebar,
+            c.panel,
             focused,
             item.selected,
         )
@@ -415,33 +420,85 @@ impl Programs {
 
     fn icon_card(&self, item: &InventoryRow, focused: bool) -> View {
         let c = colors();
-        let tile = row()
+        let publisher = item.entry.publisher.clone().unwrap_or_default();
+        let small = |label: String, ink: u32| {
+            text(label)
+                .text_size(scaled_font(12.))
+                .text_color(rgb(ink))
+                .min_w(0.)
+                .truncate()
+        };
+        let (fill, edge) = match (item.selected, focused) {
+            (true, _) => (c.accent_soft, c.accent),
+            (false, true) => (c.elevated, c.strong),
+            (false, false) => (c.surface, c.border),
+        };
+        let mut head = row()
+            .w_full()
             .items_center()
+            .gap(space::RELATED)
+            .child(self.program_icon(item, false));
+        if item.is_new || item.is_update {
+            head = head.child(new_badge(item, &self.language));
+        }
+        let plain = !item.selected && !focused;
+        // The card inspects, only the checkbox selects. They are siblings.
+        div()
+            .relative()
             .grow()
             .flex_basis(0.)
             .min_w(0.)
             .h_full()
-            .gap(space::TIGHT)
-            .px(space::RELATED)
+            .rounded(12.)
             .border(1.)
-            .border_color(rgb(c.border))
-            .child(self.item_check(item))
+            .border_color(rgb(edge))
+            .bg(c.fill(fill))
+            .overflow_hidden()
+            .hover(move |s| if plain { s.bg(c.fill(c.hover)) } else { s })
             .child(
                 self.item_focus(item, focused)
+                    .w_full()
+                    .rounded(12.)
                     .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(space::RELATED)
-                    .child(self.program_icon(item, true))
+                    .items_start()
+                    .justify_between()
+                    .p(space::GROUP)
+                    .child(head)
                     .child(
-                        text(item.entry.display_name.clone())
+                        column()
                             .w_full()
-                            .truncate()
-                            .text_color(rgb(c.primary))
-                            .text_size(scaled_font(12.)),
+                            .min_w(0.)
+                            .gap(space::TIGHT)
+                            .child(
+                                text(item.entry.display_name.clone())
+                                    .w_full()
+                                    .truncate()
+                                    .text_color(rgb(c.primary))
+                                    .font_weight(600)
+                                    .text_size(scaled_font(14.)),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(space::RELATED)
+                                    .child(
+                                        small(value_or_dash(publisher), c.secondary)
+                                            .grow()
+                                            .flex_basis(0.),
+                                    )
+                                    .child(
+                                        small(
+                                            value_or_dash(format_size(item.entry.size_bytes)),
+                                            c.primary,
+                                        )
+                                        .font_weight(500)
+                                        .shrink_0(),
+                                    ),
+                            ),
                     ),
-            );
-        row_surface(tile, c, c.surface, focused, item.selected)
+            )
+            .child(self.item_check(item).absolute().top(4.).right(6.).w(32.))
     }
 
     pub(super) fn table(
@@ -452,15 +509,68 @@ impl Programs {
         offset: Signal<f32>,
     ) -> View {
         let mode = state.view_mode;
+        if mode != InventoryViewMode::Icons {
+            return self.rows(projection, detail, state, offset, 1);
+        }
+        // As many cards in a row as fit, so a wide display shows more apps
+        // instead of wider cards.
+        let ctx = self.clone();
+        let projection = projection.clone();
+        let detail = detail.cloned();
+        let state = state.clone();
+        component(move |cx| {
+            let size = cx.state(None::<Signal<(f32, f32)>>);
+            let slot = size.clone();
+            column()
+                .w_full()
+                .grow()
+                .flex_basis(0.)
+                .min_h(0.)
+                .on_mount(move |node| {
+                    slot.mutate(|size| {
+                        *size = node.observe_size();
+                        true
+                    });
+                })
+                .child(switch(
+                    move || {
+                        let width = size
+                            .with(|size| size.as_ref().map(Signal::get))
+                            .map_or(0., |size| size.0);
+                        card_columns(width)
+                    },
+                    move |columns, _| {
+                        ctx.rows(
+                            &projection,
+                            detail.as_ref(),
+                            &state,
+                            offset.clone(),
+                            columns,
+                        )
+                    },
+                ))
+        })
+    }
+
+    fn rows(
+        &self,
+        projection: &Rc<InventoryProjection>,
+        detail: Option<&InventoryRow>,
+        state: &InventoryViewState,
+        offset: Signal<f32>,
+        columns: usize,
+    ) -> View {
+        let mode = state.view_mode;
+        let cards = mode == InventoryViewMode::Icons;
         let specs = layout(&state.visible_columns);
         let header = self.header(projection, state, &specs);
         let projection_owned = Rc::clone(projection);
-        let items = visual_inventory_rows(projection, mode);
+        let items = visual_inventory_rows_in(projection, mode, columns);
         let count = items.len();
         let h = match mode {
-            InventoryViewMode::Details => 83.,
-            InventoryViewMode::List => 52.,
-            InventoryViewMode::Icons => 112.,
+            InventoryViewMode::Details => 64.,
+            InventoryViewMode::List => 46.,
+            InventoryViewMode::Icons => 138.,
         };
         // The one-point rule is part of the row pitch, not a layout gap.
         // The virtual list must use the identical pitch at every text scale.
@@ -484,7 +594,7 @@ impl Programs {
                 };
                 match &items[index] {
                     InventoryVisualRow::GroupHeader { name, count } => line()
-                        .bg(rgb(c.sidebar))
+                        .bg(c.fill(c.panel))
                         .child(caption(format!("{name} ({count})")).truncate()),
                     InventoryVisualRow::Entry(row_index) => {
                         let Some(item) = entry_item(*row_index) else {
@@ -492,13 +602,24 @@ impl Programs {
                         };
                         ctx.item_line(item, focused(item), mode, &specs)
                     }
-                    InventoryVisualRow::IconSet(indices) => row().w_full().h_full().children_vec(
-                        indices
+                    InventoryVisualRow::IconSet(indices) => {
+                        let mut cards = indices
                             .iter()
                             .filter_map(|row_index| entry_item(*row_index))
                             .map(|r| ctx.icon_card(r, focused(r)))
-                            .collect(),
-                    ),
+                            .collect::<Vec<_>>();
+                        // A short last row keeps the width of the others.
+                        while cards.len() < columns {
+                            cards.push(div().grow().flex_basis(0.));
+                        }
+                        row()
+                            .w_full()
+                            .h_full()
+                            .gap(space::GROUP)
+                            .px(space::PANEL)
+                            .pb(space::GROUP)
+                            .children_vec(cards)
+                    }
                 }
             },
         )
@@ -510,21 +631,25 @@ impl Programs {
         .scrollbar(true)
         .scrollbar_style(crate::precision::rail())
         .id("inventory-list");
-        column()
+        let mut table = column()
             .w_full()
             .container()
             .grow()
             .flex_basis(0.)
             .min_h(0.)
-            .max_h(count as f32 * height + scaled_font(46.).max(46.) + 2.)
-            .rounded(13.)
-            .border(1.)
-            .border_color(rgb(c.border))
-            .bg(rgb(c.surface))
-            .overflow_hidden()
-            .child(header)
-            .child(list)
+            .overflow_hidden();
+        if !cards {
+            table = table.child(header);
+        }
+        table.child(list)
     }
+}
+
+/// Cards stay between 210 and about 330 points wide.
+fn card_columns(width: f32) -> usize {
+    ((width - space::PANEL) / scaled_font(250.).max(222.))
+        .floor()
+        .clamp(1., 8.) as usize
 }
 
 #[cfg(test)]

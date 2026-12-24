@@ -30,8 +30,9 @@ fn save(
                 if ui.accent.with_untracked(|a| *a != settings.accent_color) {
                     ui.accent.set(settings.accent_color);
                 }
-                if ui.surface.with_untracked(|s| *s != settings.disk_surface) {
-                    ui.surface.set(settings.disk_surface);
+                let surface = Pattern::from(&settings);
+                if ui.surface.with_untracked(|s| *s != surface) {
+                    ui.surface.set(surface);
                 }
                 if ui
                     .reduce_motion
@@ -211,7 +212,7 @@ fn pattern_settings(
     status: &Signal<String>,
 ) -> View {
     let c = colors();
-    let mut buttons = tabs();
+    let (glide, mut buttons) = sliding_tabs("patterns");
     for mode in [
         PatternMode::Bayer8,
         PatternMode::Bayer4,
@@ -232,7 +233,8 @@ fn pattern_settings(
             "Laufwerksansicht aktualisiert.",
         );
         buttons = buttons.child(
-            choice(
+            choice_in(
+                &glide,
                 caption,
                 if c.contrast() {
                     mode == PatternMode::Off
@@ -293,7 +295,6 @@ fn motion_preference(
     ui: SettingsUiState,
     status: Signal<String>,
 ) -> View {
-    let c = colors();
     let label = copy(language, "Reduce motion", "Bewegung reduzieren");
     let description = copy(
         language,
@@ -309,32 +310,92 @@ fn motion_preference(
     } else {
         copy(language, "Motion reduced.", "Bewegung reduziert.")
     };
+    switch_card(
+        "reduce-motion",
+        label,
+        description,
+        current,
+        true,
+        move || {
+            save(&ui, &status, confirmation, |s| s.reduce_motion = !current);
+        },
+    )
+}
+
+fn glass_preference(
+    language: &str,
+    current: bool,
+    ui: SettingsUiState,
+    status: Signal<String>,
+) -> View {
+    let contrast = colors().contrast();
+    let label = copy(language, "Frosted glass", "Milchglas");
+    let description = if contrast {
+        copy(
+            language,
+            "High contrast keeps every surface solid.",
+            "Hoher Kontrast hält alle Flächen deckend.",
+        )
+    } else {
+        copy(
+            language,
+            "Let the background show softly through the panels. Turn it off for solid panels, or if the app feels slow.",
+            "Der Hintergrund scheint weich durch die Flächen. Für deckende Flächen oder bei langsamer Darstellung ausschalten.",
+        )
+    };
+    let confirmation = if current {
+        copy(language, "Panels are solid.", "Flächen sind deckend.")
+    } else {
+        copy(
+            language,
+            "Panels are frosted glass.",
+            "Flächen sind aus Milchglas.",
+        )
+    };
+    switch_card(
+        "frosted-glass",
+        label,
+        description,
+        current && !contrast,
+        !contrast,
+        move || {
+            save(&ui, &status, confirmation, |s| s.frosted_glass = !current);
+        },
+    )
+}
+
+/// One preference that is either on or off, with what it does underneath.
+fn switch_card(
+    id: &'static str,
+    label: &str,
+    description: &str,
+    current: bool,
+    enabled: bool,
+    toggle: impl Fn() + 'static,
+) -> View {
+    let c = colors();
     let toggle = button()
+        .id(format!("settings-{id}"))
         .flex_row()
         .items_center()
+        .justify_start()
         .shrink_0()
         .size(40., 24.)
         .rounded(12.)
         .p(space::TIGHT)
         .border(if c.contrast() { 1. } else { 0. })
         .border_color(rgb(c.primary))
-        .bg(rgb(if current { c.accent } else { c.strong }))
+        .bg(rgb(switch_track(current)))
         .role(zgx::semantics::Role::Switch)
         .accessible_label(label)
         .accessible_description(description)
         .checked_when(move || current)
+        .disabled(!enabled)
+        .disabled_style(|s| s.opacity(0.58))
         .hover(|s| s.brightness(1.1))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(2.))
-        .on_click(move || {
-            save(&ui, &status, confirmation, |s| s.reduce_motion = !current);
-        });
-    let toggle = if current {
-        toggle.justify_end()
-    } else {
-        toggle.justify_start()
-    };
+        .on_click(toggle);
     card()
-        .min_h(203.)
         .p(space::PAGE)
         .gap(space::PANEL)
         .justify_center()
@@ -345,14 +406,16 @@ fn motion_preference(
                 .gap(space::PANEL)
                 .child(headline(label, 19.).grow().min_w(0.))
                 .child(
-                    toggle.child(
+                    toggle.child(crate::motion::travel(
+                        id,
+                        if current { 16. } else { 0. },
                         div()
                             .size(16., 16.)
                             .rounded(8.)
                             .bg(rgb(if current { c.on_accent() } else { c.primary }))
                             .pointer_events(false)
                             .accessible_hidden(),
-                    ),
+                    )),
                 ),
         )
         .child(
@@ -370,30 +433,16 @@ fn disk_preview(language: &str) -> View {
     let values = vec![412_000_000, 284_000_000, 118_500_000, 96_400_000];
     let disk = component(move |cx| {
         let mask = cx.state(vec![true; values.len()]);
-        crate::motion::platter(448., values, mask, sample, None)
+        crate::motion::platter(448., values, vec![0, 1, 3, 2], mask, sample, None)
     });
     let mut legend = cluster().w_full().justify_between().min_h(40.);
-    for (index, caption) in [
-        "Cache",
-        copy(language, "Dump", "Abbild"),
-        copy(language, "Log", "Protokoll"),
-        "Build",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for kind in 0..4 {
         legend = legend.child(
             row()
                 .items_center()
                 .gap(space::RELATED)
-                .child(
-                    div()
-                        .size(10., 10.)
-                        .rounded(5.)
-                        .bg(rgb(crate::motion::sector_color(index, true)))
-                        .accessible_hidden(),
-                )
-                .child(note(caption)),
+                .child(kind_dot(kind))
+                .child(note(kind_name(kind, language))),
         );
     }
     card()
@@ -401,11 +450,12 @@ fn disk_preview(language: &str) -> View {
         .max_w_percent(100.)
         .shrink_0()
         .min_h(682.)
-        .bg(rgb(c.sidebar))
+        .bg(c.fill(c.sidebar))
         .p(space::PAGE)
         .gap(space::PANEL)
-        .justify_center()
+        .justify_start()
         .items_center()
+        .align_self(zgx::scene::Align::Start)
         .when_container(narrow(1120.), |s| {
             s.min_h(0.).align_self(zgx::scene::Align::Center)
         })
@@ -428,7 +478,7 @@ fn disk_preview(language: &str) -> View {
         .child(legend)
 }
 
-/// Reset just these three cards. Account, module, support and update
+/// Reset just these four cards. Account, module, support and update
 /// preferences live in the same document but are not display defaults.
 fn reset_appearance(settings: &mut UiSettings) {
     let defaults = UiSettings::default();
@@ -436,6 +486,7 @@ fn reset_appearance(settings: &mut UiSettings) {
     settings.accent_color = defaults.accent_color;
     settings.font_scale = defaults.font_scale;
     settings.reduce_motion = defaults.reduce_motion;
+    settings.frosted_glass = defaults.frosted_glass;
     settings.disk_surface = defaults.disk_surface;
 }
 
@@ -482,11 +533,11 @@ fn accent_options(
                 .px(space::GROUP)
                 .py(space::TIGHT)
                 .rounded(8.)
-                .bg(rgb(bg))
+                .bg(c.fill(bg))
                 .border(1.)
                 .border_color(rgb(if selected { c.accent } else { c.strong }))
-                .hover(move |s| s.bg(rgb(if selected { bg } else { c.hover })))
-                .active(move |s| s.bg(rgb(if selected { bg } else { c.selected })))
+                .hover(move |s| s.bg(c.fill(if selected { bg } else { c.hover })))
+                .active(move |s| s.bg(c.fill(if selected { bg } else { c.selected })))
                 .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
                 .child(
                     div()
@@ -561,10 +612,10 @@ pub(crate) fn settings_view(
         })
         .tooltip(copy(
             language,
-            "Reset theme, accent, font scale, disk surface and motion only.",
-            "Nur Design, Akzentfarbe, Schriftgrad, Laufwerksansicht und Bewegung zurücksetzen.",
+            "Reset theme, accent, font scale, disk surface, glass and motion only.",
+            "Nur Design, Akzentfarbe, Schriftgrad, Laufwerksansicht, Milchglas und Bewegung zurücksetzen.",
         ));
-    let mut themes = tabs();
+    let (glide, mut themes) = sliding_tabs("themes");
     for theme in [
         Theme::Dark,
         Theme::Light,
@@ -577,7 +628,7 @@ pub(crate) fn settings_view(
         let ui = settings_ui.clone();
         let theme_signal = theme_signal.clone();
         themes = themes.child(
-            choice(&label, theme == current.theme)
+            choice_in(&glide, &label, theme == current.theme)
                 .accessible_label(trf(language, "settings.theme-option", &[&label]))
                 .on_click(move || {
                     ui.runtime.batch(|| {
@@ -662,6 +713,22 @@ pub(crate) fn settings_view(
         );
     }
     let mut starts = cluster();
+    // Home can be the start page. It can't be hidden, so it is only here.
+    let home = localized_module_label(wcleaner_core::settings::HOME_PAGE_ID, language);
+    let pending = trf(language, "settings.start-module-set", &[&home]);
+    let (ui, state) = (settings_ui.clone(), status.clone());
+    starts = starts.child(
+        choice(
+            &home,
+            current.start_module == wcleaner_core::settings::HOME_PAGE_ID,
+        )
+        .accessible_label(trf(language, "settings.start-module-option", &[&home]))
+        .on_click(move || {
+            save(&ui, &state, pending.clone(), |s| {
+                s.start_module = wcleaner_core::settings::HOME_PAGE_ID.into()
+            });
+        }),
+    );
     let mut visibility = cluster();
     for &id in KNOWN_MODULE_IDS {
         let hidden = current.hidden_modules.iter().any(|value| value == id);
@@ -791,6 +858,12 @@ pub(crate) fn settings_view(
             &settings_ui,
             &status,
         ))
+        .child(glass_preference(
+            language,
+            current.frosted_glass,
+            settings_ui.clone(),
+            status.clone(),
+        ))
         .child(motion_preference(
             language,
             current.reduce_motion,
@@ -875,7 +948,6 @@ pub(crate) fn settings_view(
             panels.diagnostics,
         ));
     page(
-        tr(language, "nav.settings"),
         copy(
             language,
             "Adjust how WCleaner displays your files and moves between views.",
@@ -890,6 +962,7 @@ pub(crate) fn settings_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcleaner_core::settings::DiskSurface;
 
     #[test]
     fn reset_leaves_navigation_and_update_consent_untouched() {
@@ -899,7 +972,8 @@ mod tests {
             font_scale: 1.5,
             font_family: wcleaner_core::settings::UiFontFamily::Georgia,
             reduce_motion: true,
-            disk_surface: Pattern {
+            frosted_glass: false,
+            disk_surface: DiskSurface {
                 mode: PatternMode::Off,
                 intensity: 10,
             },
@@ -918,7 +992,8 @@ mod tests {
             wcleaner_core::settings::UiFontFamily::Georgia
         );
         assert!(!settings.reduce_motion);
-        assert_eq!(settings.disk_surface, Pattern::INITIAL);
+        assert!(settings.frosted_glass);
+        assert_eq!(settings.disk_surface, DiskSurface::INITIAL);
         assert_eq!(settings.language, "de");
         assert!(settings.update_checks_enabled);
         assert_eq!(settings.start_module, "junk-files");

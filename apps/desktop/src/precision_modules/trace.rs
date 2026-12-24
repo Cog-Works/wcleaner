@@ -292,7 +292,6 @@ pub(crate) fn trace_logs_list(
         "traces.counts-note",
         &[&rows.len().to_string(), &filtered.len().to_string()],
     );
-    let refresh_button = refresh(&exec, language);
     let key = cluster()
         .gap(space::PANEL)
         .child(legend(copy(language, "Automatic", "Automatisch"), c.accent))
@@ -352,7 +351,6 @@ pub(crate) fn trace_logs_list(
     } else {
         content = content.child(captures).child(management);
     }
-    let heading = copy(language, "Trace Logs", "Installationsprotokolle").to_owned();
     let summary = copy(
         language,
         "Compare files and registry keys recorded during an installation.",
@@ -360,23 +358,9 @@ pub(crate) fn trace_logs_list(
     )
     .to_owned();
     if let Some(trace) = trace_ui {
-        page(
-            heading,
-            summary,
-            Some(refresh_button),
-            trace.list_scroll,
-            content,
-        )
+        page(summary, None, trace.list_scroll, content)
     } else {
-        component(move |cx| {
-            page(
-                heading,
-                summary,
-                Some(refresh_button),
-                cx.state(0.),
-                content,
-            )
-        })
+        component(move |cx| page(summary, None, cx.state(0.), content))
     }
 }
 
@@ -404,8 +388,8 @@ pub(super) fn disclosure(
                     .items_center()
                     .rounded(0.)
                     .border(0.)
-                    .bg(rgb(c.surface))
-                    .hover(move |s| s.bg(rgb(c.hover)))
+                    .bg(c.fill(c.surface))
+                    .hover(move |s| s.bg(c.fill(c.hover)))
                     .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
                     .accessible_label(caption)
                     .expanded_when(move || expanded.get())
@@ -447,7 +431,7 @@ fn trace_management_panel(
         .w_full()
         .p(space::PANEL)
         .gap(space::RELATED)
-        .bg(rgb(colors().surface))
+        .bg(colors().fill(colors().surface))
         .child(
             text(tr(language, "trace.monitor-title"))
                 .text_size(scaled_font(16.))
@@ -483,7 +467,7 @@ fn trace_management_panel(
                     .w(392.)
                     .max_w_percent(100.)
                     .text_color(rgb(colors().primary))
-                    .bg(rgb(colors().elevated)),
+                    .bg(colors().fill(colors().elevated)),
                 )
                 .child(trace_action_button(
                     tr(language, "trace.browse-installer"),
@@ -529,7 +513,7 @@ fn trace_management_panel(
                     .w(300.)
                     .max_w_percent(100.)
                     .text_color(rgb(colors().primary))
-                    .bg(rgb(colors().elevated)),
+                    .bg(colors().fill(colors().elevated)),
                 )
                 .child(
                     text(tr(language, "trace.rename-note"))
@@ -563,7 +547,7 @@ fn trace_detail_panel(trace: &TraceUi) -> Option<View> {
     let mut panel = card()
         .p(space::PANEL)
         .gap(space::TIGHT)
-        .bg(rgb(colors().surface))
+        .bg(colors().fill(colors().surface))
         .child(
             text(format!("Trace log detail: {log_id}"))
                 .text_size(scaled_font(15.))

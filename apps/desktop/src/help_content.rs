@@ -19,6 +19,21 @@ use zgx::{
 fn steps(module: &DesktopModule, lang: &str) -> [&'static str; 4] {
     let t = |en: &'static str, de: &'static str| phrase(lang, en, de);
     match module {
+        DesktopModule::Home => [
+            t("How do I start?", "Wie fange ich an?"),
+            t(
+                "Type to find a tool, an installed program or a junk file.",
+                "Tippe, um ein Werkzeug, ein Programm oder eine Junk-Datei zu finden.",
+            ),
+            t(
+                "Use the arrow keys to choose, then press Enter to open.",
+                "Wähle mit den Pfeiltasten und öffne mit der Eingabetaste.",
+            ),
+            t(
+                "Opening a result never changes anything on this PC.",
+                "Das Öffnen eines Treffers ändert nichts an diesem PC.",
+            ),
+        ],
         DesktopModule::JunkFiles => [
             t(
                 "How do I clean temporary files?",
@@ -29,19 +44,22 @@ fn steps(module: &DesktopModule, lang: &str) -> [&'static str; 4] {
                 "Wähle eine Datei oder ihren farbigen Sektor. In der Mitte steht die Größe der Auswahl.",
             ),
             t(
-                "Choose Review cleanup and check the file paths. Protected files stay on your drive.",
-                "Öffne die Vorschau und prüfe die Pfade. Geschützte Dateien bleiben auf dem Laufwerk.",
+                "Choose Review cleanup, check the file paths and approve the list. Approving deletes nothing.",
+                "Öffne die Vorschau, prüfe die Pfade und gib die Liste frei. Die Freigabe löscht nichts.",
             ),
             t(
-                "Confirm to move eligible files to quarantine. Open Operation History to check the result.",
-                "Bestätige die Quarantäne für geeignete Dateien. Prüfe das Ergebnis im Verlauf.",
+                "Choose Delete to remove the files for good. They have no backup and can't be restored.",
+                "Mit Löschen entfernst du die Dateien endgültig. Es gibt keine Sicherung und keine Wiederherstellung.",
             ),
         ],
         DesktopModule::Programs => [
-            t("How do I review leftovers?", "Wie prüfe ich Rückstände?"),
             t(
-                "Choose a program to inspect its publisher and installation location.",
-                "Wähle ein Programm und prüfe den Herausgeber und Installationsort.",
+                "How do I uninstall programs?",
+                "Wie deinstalliere ich Programme?",
+            ),
+            t(
+                "Tick one or more programs, check the list and approve it. They are uninstalled one at a time.",
+                "Hake Programme an, prüfe die Liste und gib sie frei. Sie werden nacheinander deinstalliert.",
             ),
             t(
                 "Press F2 to review leftovers and F3 to switch between registry keys and files.",
@@ -235,10 +253,17 @@ fn steps(module: &DesktopModule, lang: &str) -> [&'static str; 4] {
     }
 }
 
-fn shortcuts(lang: &str) -> [(&'static str, &'static str); 15] {
+fn shortcuts(lang: &str) -> [(&'static str, &'static str); 16] {
     let t = |en: &'static str, de: &'static str| phrase(lang, en, de);
     [
-        ("Ctrl K", t("Search WCleaner", "WCleaner durchsuchen")),
+        ("Ctrl+F", t("Search this page", "Diese Seite durchsuchen")),
+        (
+            "Ctrl+K",
+            t(
+                "Open the actions for this page",
+                "Aktionen dieser Seite öffnen",
+            ),
+        ),
         ("F5", t("Refresh this view", "Ansicht aktualisieren")),
         ("F1", t("Open or close Help", "Hilfe öffnen oder schließen")),
         ("Ctrl+1…0", t("Switch modules", "Module wechseln")),
@@ -264,8 +289,8 @@ fn shortcuts(lang: &str) -> [(&'static str, &'static str); 15] {
         (
             "Ctrl+U",
             t(
-                "Arm the focused program's uninstall. Press again to confirm.",
-                "Deinstallation des fokussierten Programms vormerken. Zum Bestätigen erneut drücken.",
+                "Review the uninstall of the ticked programs. Nothing starts yet.",
+                "Deinstallation der angehakten Programme prüfen. Es startet noch nichts.",
             ),
         ),
         (
@@ -299,8 +324,8 @@ fn shortcuts(lang: &str) -> [(&'static str, &'static str); 15] {
         (
             "Ctrl+Enter",
             t(
-                "Approve the reviewed selection. Applying it is a separate step.",
-                "Geprüfte Auswahl genehmigen. Die Ausführung ist ein separater Schritt.",
+                "Next step: approve the reviewed list, then start it.",
+                "Nächster Schritt: geprüfte Liste freigeben, dann starten.",
             ),
         ),
         (
@@ -463,11 +488,11 @@ impl Contents {
              t("WCleaner skips system files, shared data and items whose ownership cannot be verified. They are not part of cleanup.",
                "WCleaner überspringt Systemdateien, gemeinsam genutzte Daten und Einträge mit unklarer Zuordnung.")),
             (t("Can I restore deleted files?", "Kann ich gelöschte Dateien wiederherstellen?"),
-             t("Check Backup Manager for a verified recovery point. Quarantined files may be recoverable. Not every removal can be undone.",
-               "Suche im Sicherungsmanager einen geprüften Wiederherstellungspunkt. Nicht jeder Vorgang ist umkehrbar.")),
+             t("Junk files are deleted for good and can't be restored. For leftovers and other changes, check Backup Manager for a verified recovery point. Not every removal can be undone.",
+               "Junk-Dateien werden endgültig gelöscht. Für Rückstände und andere Änderungen suche im Sicherungsmanager einen geprüften Wiederherstellungspunkt. Nicht jeder Vorgang ist umkehrbar.")),
             (t("What does unelevated mean?", "Was bedeutet „ohne erhöhte Rechte“?"),
-             t("WCleaner is running with your current Windows permissions. Some actions may need a separate administrator prompt.",
-               "WCleaner verwendet deine aktuellen Windows-Rechte. Manche Aktionen erfordern eine eigene Administratorbestätigung.")),
+             t("WCleaner uses your current Windows permissions. Windows asks for administrator rights only when a change needs them, such as uninstalling a program or changing a service.",
+               "WCleaner verwendet deine aktuellen Windows-Rechte. Windows fragt nur nach Administratorrechten, wenn eine Änderung sie braucht, etwa beim Deinstallieren oder bei Diensten.")),
         ].into_iter().enumerate() {
             if !matches(&query,&[title,answer]) { continue; }
             has_questions = true;
@@ -777,6 +802,7 @@ mod tests {
     fn help_contains_steps_and_embedded_guides_for_each_module() {
         use DesktopModule::*;
         for module in [
+            Home,
             JunkFiles,
             Programs,
             Hunter,
@@ -794,7 +820,7 @@ mod tests {
             assert!(!topics.is_empty(), "{module:?}");
             for lang in ["en", "de"] {
                 assert!(steps(&module, lang).iter().all(|text| !text.is_empty()));
-                assert!(matches("f5", &[shortcuts(lang)[1].0]));
+                assert!(matches("f5", &[shortcuts(lang)[2].0]));
             }
         }
     }

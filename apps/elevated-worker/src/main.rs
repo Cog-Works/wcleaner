@@ -102,9 +102,9 @@ fn backup_vault_path() -> std::path::PathBuf {
     if let Some(path) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
         return std::path::PathBuf::from(path);
     }
-    std::path::Path::new(r"C:\ProgramData")
-        .join("WCleaner")
-        .join("BackupVault")
+    // A helper without admin rights can't use the protected machine vault,
+    // and one with admin rights must not trust the folder of a user.
+    wcleaner_windows::default_backup_vault()
 }
 
 fn file_target_for_path(path: &str) -> CleanupTarget {
@@ -794,6 +794,40 @@ fn reviewed_leftover_owner_is_current(
         && wcleaner_core::reviewed_owner_matches(plan, target, &discovery.entries)
 }
 
+/// Whether the approved item may be removed now. A live program is looked up
+/// again every time. For a program that is gone, one look at the installed
+/// programs may serve the items of the next few seconds, because a full lookup
+/// twice for each small file would take minutes. The exact file or key is still
+/// compared with the review each time.
+fn leftover_owner_allows(plan: &wcleaner_core::OperationPlan, target: &CleanupTarget) -> bool {
+    use std::time::{Duration, Instant};
+    static RECENT: std::sync::Mutex<Option<(Instant, wcleaner_windows::DesktopInstallDiscovery)>> =
+        std::sync::Mutex::new(None);
+    let discover = wcleaner_windows::discover_desktop_installs_with_evidence;
+    if !matches!(
+        target,
+        CleanupTarget::ReviewedLeftover {
+            uninstalled_root: Some(_),
+            ..
+        }
+    ) {
+        return discover()
+            .is_ok_and(|found| reviewed_leftover_owner_is_current(plan, target, &found));
+    }
+    let mut recent = RECENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if recent
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(3))
+    {
+        *recent = discover().ok().map(|found| (Instant::now(), found));
+    }
+    recent
+        .as_ref()
+        .is_some_and(|(_, found)| reviewed_leftover_owner_is_current(plan, target, found))
+}
+
 fn apply_reviewed_leftover(
     request: &PrivilegedRequest,
     index: usize,
@@ -814,14 +848,9 @@ fn apply_reviewed_leftover(
         Ok::<_, String>(now)
     };
     let now = validate()?;
-    // Both the pre-backup ownership check and the revalidation immediately
-    // before deletion perform a fresh discovery. Incomplete enumeration is
-    // treated as no proof of exclusive ownership, never as a cached answer.
-    let owned = || {
-        wcleaner_windows::discover_desktop_installs_with_evidence().is_ok_and(|discovery| {
-            reviewed_leftover_owner_is_current(&request.plan, target, &discovery)
-        })
-    };
+    // Ownership is checked before the backup and again immediately before the
+    // deletion. Incomplete enumeration is no proof of exclusive ownership.
+    let owned = || leftover_owner_allows(&request.plan, target);
     let outcome = if owned() {
         Recovery {
             vault,
@@ -838,7 +867,18 @@ fn apply_reviewed_leftover(
                 validate()?;
                 Ok(still_owned)
             },
-            wcleaner_windows::delete_reviewed_registry_leaf,
+            |source| {
+                let deleted = wcleaner_windows::delete_reviewed_registry_leaf(source)?;
+                if deleted
+                    && let CleanupTarget::ReviewedLeftover {
+                        uninstalled_root: Some(root),
+                        ..
+                    } = target
+                {
+                    wcleaner_windows::delete_empty_registry_parents(source, root);
+                }
+                Ok(deleted)
+            },
         )?
     } else {
         Outcome::Skipped {
@@ -872,7 +912,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
             | PrivilegedOperation::RemoveInstallListing { .. }
             | PrivilegedOperation::RenameInstallListing { .. }
     );
-    if needs_vault && let Err(error) = wcleaner_windows::ensure_protected_backup_vault(&vault) {
+    if needs_vault && let Err(error) = wcleaner_windows::ensure_backup_vault(&vault) {
         return serde_json::json!({
             "status": "failed",
             "operation": request.operation,
@@ -995,8 +1035,10 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 Err(error) => {
                     if junk
                         && let wcleaner_backup::BackupError::Io(io) = &error
-                        && let Some(code) = io.raw_os_error()
-                        && let Some(refusal) = wcleaner_core::junk::source_in_use(&request.operation, code)
+                        && let Some(kind) =
+                            io.raw_os_error().and_then(wcleaner_core::junk::Refusal::from_os_error)
+                        && let Some(refusal) =
+                            wcleaner_core::junk::refuse(&request.operation, kind)
                     {
                         return refusal;
                     }
@@ -1038,6 +1080,9 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                 })
                 .map_err(|error| error.to_string())
             }
+        }
+        PrivilegedOperation::DeleteJunkFile { .. } => {
+            return wcleaner_backup::junk_delete::respond(&request.operation);
         }
         PrivilegedOperation::RestoreQuarantinedFile {
             operation_id,
@@ -1369,6 +1414,10 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                             .map_err(|error| error.to_string())
                         }
                     }
+                    CleanupTarget::JunkFile { .. } => Err(
+                        "junk files are deleted one at a time, never as part of a batch with backups"
+                            .to_string(),
+                    ),
                     CleanupTarget::RegistryKey { path, view } => {
                         let backup_key = (path.to_ascii_lowercase(), format!("{view:?}"));
                         wcleaner_windows::delete_registry_key(view, path)
@@ -3929,6 +3978,7 @@ mod tests {
                 file_id: "fixture-file-id".into(),
                 sha256: "0".repeat(64),
             },
+            uninstalled_root: None,
         };
         let plan = wcleaner_core::OperationPlan {
             id: "fixture-operation".into(),

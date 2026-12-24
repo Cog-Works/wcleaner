@@ -58,6 +58,16 @@ pub struct QuarantineExecutor<'a> {
 
 impl ItemExecutor for QuarantineExecutor<'_> {
     fn execute(&mut self, target: &CleanupTarget) -> Result<serde_json::Value, String> {
+        if matches!(target, CleanupTarget::JunkFile { .. }) {
+            let operation =
+                privileged_delete_operation_for_target(self.operation_id, target, false)?;
+            let response = wcleaner_backup::junk_delete::respond(&operation);
+            return if response["status"] == "completed" {
+                Ok(response)
+            } else {
+                Err(response.to_string())
+            };
+        }
         let path = match target {
             CleanupTarget::File { path } | CleanupTarget::Directory { path } => path,
             _ => return Err("quarantine executor supports file and directory targets only".into()),
@@ -1095,6 +1105,16 @@ fn privileged_delete_operation_for_target(
                 path: path.clone(),
             })
         }
+        CleanupTarget::JunkFile {
+            path,
+            size_bytes,
+            modified_unix_seconds,
+        } => Ok(PrivilegedOperation::DeleteJunkFile {
+            operation_id: operation_id.into(),
+            path: path.clone(),
+            size_bytes: *size_bytes,
+            modified_unix_seconds: *modified_unix_seconds,
+        }),
         CleanupTarget::RegistryKey { path, view } => Ok(PrivilegedOperation::DeleteRegistryKey {
             operation_id: operation_id.into(),
             key_path: path.clone(),
@@ -1445,7 +1465,9 @@ pub fn execute_plan(
 fn is_irreversible_erasure_target(target: &CleanupTarget) -> bool {
     matches!(
         target,
-        CleanupTarget::SecureErasure { .. } | CleanupTarget::FreeSpaceWipe { .. }
+        CleanupTarget::SecureErasure { .. }
+            | CleanupTarget::FreeSpaceWipe { .. }
+            | CleanupTarget::JunkFile { .. }
     )
 }
 
@@ -1495,10 +1517,12 @@ fn run_plan_items(
 ) -> Result<ExecutionReport, EngineError> {
     let app_batch = is_app_removal_batch(plan);
     let junk_batch = plan.module == wcleaner_core::Module::JunkFiles
-        && plan
-            .targets
-            .iter()
-            .all(|target| matches!(target, CleanupTarget::File { .. }));
+        && plan.targets.iter().all(|target| {
+            matches!(
+                target,
+                CleanupTarget::File { .. } | CleanupTarget::JunkFile { .. }
+            )
+        });
     let mut report = ExecutionReport {
         operation_id: plan.id.clone(),
         completed_items: 0,
@@ -1594,17 +1618,17 @@ fn run_plan_items(
                 report.completed_items += 1;
             }
             Err(error) => {
-                let lock = if junk_batch {
+                let refusal = if junk_batch {
                     serde_json::from_str::<serde_json::Value>(&error)
                         .ok()
                         .filter(|failure| {
-                            wcleaner_core::junk::is_source_in_use(&plan.id, target, failure)
+                            wcleaner_core::junk::refusal(&plan.id, target, failure).is_some()
                         })
                 } else {
                     None
                 };
-                let in_use = lock.is_some();
-                let error = lock.unwrap_or_else(|| executor_error_value(target, &error));
+                let left_in_place = refusal.is_some();
+                let error = refusal.unwrap_or_else(|| executor_error_value(target, &error));
                 let kind = error["store_app_error"]["kind"].as_str();
                 let blocked = app_batch
                     && matches!(
@@ -1612,7 +1636,7 @@ fn run_plan_items(
                         Some("store_app_protected_target" | "store_app_dependency_cascade_risk")
                     );
                 let mut failure = serde_json::json!({"error": error});
-                if in_use {
+                if left_in_place {
                     // Keep the text-only diagnostic export useful as well.
                     failure["message"] = error["detail"].clone();
                 }
@@ -1632,10 +1656,10 @@ fn run_plan_items(
                     continue;
                 }
                 report.failed_items += 1;
-                // A busy source was not touched. Count it as a failed item,
+                // A refused source was not touched. Count it as a failed item,
                 // but don't let it strand other approved files. Never infer
                 // continuability from a generic IO/backup/transport error.
-                if in_use || (app_batch && can_continue_app_removal(&error)) {
+                if left_in_place || (app_batch && can_continue_app_removal(&error)) {
                     continue;
                 }
                 store.update_operation_state(
@@ -1985,7 +2009,7 @@ pub fn resume_interrupted_operation(
     }
     if plan.targets.iter().any(is_irreversible_erasure_target) {
         return Err(EngineError::InvalidResumeState(
-            "irreversible erasure cannot be resumed automatically; start a new explicit operation with fresh confirmation"
+            "permanent deletion cannot be resumed automatically; start a new explicit operation with fresh confirmation"
                 .into(),
         ));
     }
@@ -2267,12 +2291,12 @@ mod tests {
             })
             .collect();
         let lock = |index| {
-            wcleaner_core::junk::source_in_use(
+            wcleaner_core::junk::refuse(
                 &PrivilegedOperation::QuarantineFile {
                     operation_id: plan.id.clone(),
                     path: format!(r"C:\Fixture\{index}.tmp"),
                 },
-                32,
+                wcleaner_core::junk::Refusal::InUse,
             )
             .unwrap()
             .to_string()
@@ -2321,11 +2345,10 @@ mod tests {
             if expected > 0 {
                 let payload: serde_json::Value =
                     serde_json::from_str(&failed.payload_json).unwrap();
-                assert!(wcleaner_core::junk::is_source_in_use(
-                    &plan.id,
-                    &plan.targets[0],
-                    &payload["error"]
-                ));
+                assert_eq!(
+                    wcleaner_core::junk::refusal(&plan.id, &plan.targets[0], &payload["error"]),
+                    Some(wcleaner_core::junk::Refusal::InUse)
+                );
             }
         }
     }
@@ -3324,8 +3347,9 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].state, "completed");
         let payload: serde_json::Value = serde_json::from_str(&items[0].payload_json).unwrap();
-        let backup_id = payload["backup_id"].as_str().unwrap();
-        wcleaner_backup::verify_backup(&vault, backup_id).unwrap();
+        assert_eq!(payload["result"]["junk_deletion"]["status"], "deleted");
+        assert_eq!(payload["result"]["junk_deletion"]["size_bytes"], 11);
+        assert!(!vault.exists(), "junk files leave no backup behind");
     }
 
     #[cfg(windows)]

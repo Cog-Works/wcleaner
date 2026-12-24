@@ -27,17 +27,31 @@ use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE, USERS};
 
 mod background_powershell;
+mod elevation;
 mod icons;
+mod leftovers;
+mod person;
 mod recycle_bin;
 mod restore_point;
+mod setup;
 mod store_app_inventory;
 mod store_app_operations;
+pub use elevation::{
+    default_backup_vault, ensure_backup_vault, machine_backup_vault, plan_needs_admin,
+    user_backup_vault,
+};
 pub use icons::{
     PROGRAM_ICON_SIZE, apply_window_icons, has_program_icon_fallback, program_icon,
     program_icon_for_entry,
 };
+pub use leftovers::{
+    UninstalledLeftovers, delete_empty_registry_parents, leftovers_after_uninstall,
+    uninstalled_search_locations,
+};
+pub use person::signed_in_first_name;
 pub use recycle_bin::WindowsRecycleBinIo;
 pub use restore_point::*;
+pub use setup::*;
 pub use store_app_inventory::*;
 pub use store_app_operations::*;
 
@@ -1075,7 +1089,13 @@ fn scan_uninstall_view(
         RegistryView::X64 => options.wow64_64(),
         RegistryView::X86 => options.wow64_32(),
     };
-    let uninstall = options.open(UNINSTALL_KEY)?;
+    let uninstall = match options.open(UNINSTALL_KEY) {
+        Ok(key) => key,
+        // Nothing is installed for this user or in this view. That is a
+        // complete answer, not a gap in the inventory.
+        Err(error) if registry_error_is_not_found(&error) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
     for child_name in uninstall.keys()? {
         let child = match uninstall.open(&child_name) {
             Ok(child) => child,
@@ -7201,6 +7221,30 @@ pub fn delete_reviewed_registry_leaf(
     Ok(true)
 }
 
+/// Delete one key that has neither values nor subkeys. `false` means that it
+/// holds something and stays.
+fn delete_registry_key_if_empty(view: &RegistryView, key_path: &str) -> Result<bool, String> {
+    validate_registry_delete_path(key_path).map_err(|e| e.to_string())?;
+    let (root, relative) = registry_root_parts(key_path)?;
+    let transaction = windows_registry::Transaction::new().map_err(|e| e.to_string())?;
+    let mut options = root.options();
+    options.read().transaction(&transaction);
+    match view {
+        RegistryView::X64 => options.wow64_64(),
+        RegistryView::X86 => options.wow64_32(),
+    };
+    let key = options.open(&relative).map_err(|e| e.to_string())?;
+    if key.keys().map_err(|e| e.to_string())?.next().is_some()
+        || key.values().map_err(|e| e.to_string())?.next().is_some()
+    {
+        return Ok(false);
+    }
+    drop(key);
+    delete_registry_key_transacted(root, &relative, registry_view_access(view), &transaction)?;
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn delete_registry_key(view: &RegistryView, key_path: &str) -> Result<(), RegistryDeleteError> {
     validate_registry_delete_path(key_path)?;
     match open_registry_path_raw(view, key_path, false) {
@@ -8128,8 +8172,11 @@ pub fn bundled_elevated_worker_path() -> Result<std::path::PathBuf, String> {
     Ok(directory.join("wcleaner-elevated-worker.exe"))
 }
 
+/// Starts the helper. Windows asks for admin rights only with
+/// `needs_admin`; otherwise the helper gets the rights of this process.
 pub fn launch_bundled_elevated_worker(
     secret_path: &std::path::Path,
+    needs_admin: bool,
 ) -> Result<ElevatedWorkerLaunch, ElevatedLaunchError> {
     use windows_sys::Win32::Foundation::ERROR_CANCELLED;
     use windows_sys::Win32::UI::Shell::{
@@ -8141,7 +8188,7 @@ pub fn launch_bundled_elevated_worker(
         return Err(ElevatedLaunchError::WorkerMissing(worker));
     }
     let worker_wide = registry_wide(&worker.to_string_lossy());
-    let verb_wide = registry_wide("runas");
+    let verb_wide = registry_wide(if needs_admin { "runas" } else { "open" });
     let vault_parameter = match std::env::var_os("WCLEANER_BACKUP_VAULT") {
         Some(path) => {
             let path = std::path::PathBuf::from(path);
@@ -8180,7 +8227,8 @@ pub fn launch_bundled_elevated_worker(
         lpFile: worker_wide.as_ptr(),
         lpParameters: parameters_wide.as_ptr(),
         lpDirectory: directory_wide.as_ptr(),
-        nShow: 1,
+        // The helper has no window of its own.
+        nShow: if needs_admin { 1 } else { 0 },
         ..Default::default()
     };
     // SAFETY: `info` is a correctly sized structure. All wide strings are
@@ -9364,6 +9412,7 @@ pub fn ipc_response_timeout(operation: &wcleaner_core::PrivilegedOperation) -> s
         | Operation::ApplyReviewedLeftover { .. }
         | Operation::DeleteApprovedTargets { .. }
         | Operation::QuarantineFile { .. }
+        | Operation::DeleteJunkFile { .. }
         | Operation::RestoreQuarantinedFile { .. }
         | Operation::CleanBrowserProfileCategory { .. }
         | Operation::BackupRegistryHives { .. }
@@ -9703,8 +9752,8 @@ pub fn launch_authenticated_worker_session(
         .map_err(|error| ElevatedIpcError::Io(error.to_string()))?;
 
     let result = (|| {
-        let worker =
-            launch_bundled_elevated_worker(&secret_path).map_err(ElevatedIpcError::Launch)?;
+        let worker = launch_bundled_elevated_worker(&secret_path, plan_needs_admin(plan))
+            .map_err(ElevatedIpcError::Launch)?;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let port = loop {
@@ -11377,6 +11426,10 @@ pub(crate) fn is_system_apps_install_path(path: &str) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoreAppEntry {
     pub name: String,
+    /// The name Start shows. Presentation only: it follows the display
+    /// language and is never part of the approved identity.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
     pub package_full_name: String,
     pub version: String,
     pub publisher: String,
@@ -11413,6 +11466,7 @@ pub struct StoreAppEntry {
 
 pub fn store_app_identity_sha256(entry: &StoreAppEntry) -> String {
     let mut identity = entry.clone();
+    identity.display_name.clear();
     identity.status_ok = None;
     identity.status_details.clear();
     let encoded = serde_json::to_vec(&identity).unwrap_or_default();
@@ -11644,6 +11698,23 @@ fn parse_service_entries_json(value: serde_json::Value) -> Vec<ServiceEntry> {
     entries
 }
 
+/// PowerShell writes the task state enum as its number, not its name. Without
+/// the name a disabled task looked enabled.
+fn scheduled_task_state(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(name)) => name.clone(),
+        Some(serde_json::Value::Number(number)) => match number.as_u64() {
+            Some(1) => "Disabled",
+            Some(2) => "Queued",
+            Some(3) => "Ready",
+            Some(4) => "Running",
+            _ => "Unknown",
+        }
+        .into(),
+        _ => "Unknown".into(),
+    }
+}
+
 fn parse_scheduled_task_entries_json(value: serde_json::Value) -> Vec<ScheduledTaskEntry> {
     let mut entries = json_values(value)
         .iter()
@@ -11651,9 +11722,7 @@ fn parse_scheduled_task_entries_json(value: serde_json::Value) -> Vec<ScheduledT
             Some(ScheduledTaskEntry {
                 task_name: json_string(value, "TaskName")?,
                 task_path: json_string(value, "TaskPath").unwrap_or_default(),
-                state: json_string(value, "State")
-                    .map(|state| state.to_string())
-                    .unwrap_or_default(),
+                state: scheduled_task_state(value.get("State")),
                 author: json_string(value, "Author"),
                 description: json_string(value, "Description"),
             })
@@ -11661,6 +11730,37 @@ fn parse_scheduled_task_entries_json(value: serde_json::Value) -> Vec<ScheduledT
         .collect::<Vec<_>>();
     entries.sort_by_key(|entry| format!("{}{}", entry.task_path, entry.task_name).to_lowercase());
     entries
+}
+
+/// Seconds to add to a UTC time to get the local time then in force, daylight
+/// saving included. `None` when Windows can't tell.
+pub fn local_offset_seconds(epoch_seconds: u64) -> Option<i64> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    };
+
+    const UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
+    let ticks = epoch_seconds
+        .checked_add(UNIX_EPOCH_SECONDS)?
+        .checked_mul(10_000_000)?;
+    let universal = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut system, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let mut shifted = FILETIME::default();
+    // SAFETY: each pointer refers to a live, correctly typed local for the
+    // whole synchronous call. No time zone means the current one.
+    unsafe {
+        FileTimeToSystemTime(&universal, &mut system).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &system, &mut local).ok()?;
+        SystemTimeToFileTime(&local, &mut shifted).ok()?;
+    }
+    let shifted = (u64::from(shifted.dwHighDateTime) << 32) | u64::from(shifted.dwLowDateTime);
+    let shift = i64::try_from(shifted / 10_000_000).ok()?
+        - i64::try_from(epoch_seconds + UNIX_EPOCH_SECONDS).ok()?;
+    Some(shift)
 }
 
 pub fn service_protection_reason(name: &str) -> Option<&'static str> {
@@ -11947,6 +12047,7 @@ pub(crate) fn parse_store_apps_json(bytes: &[u8]) -> Result<Vec<StoreAppEntry>, 
                 .unwrap_or(false);
             Ok(StoreAppEntry {
                 name: json_string(value, "Name").unwrap_or_default(),
+                display_name: String::new(),
                 package_full_name: json_string(value, "PackageFullName").unwrap_or_default(),
                 version: json_string(value, "Version").unwrap_or_default(),
                 publisher: json_string(value, "Publisher").unwrap_or_default(),
@@ -13902,6 +14003,7 @@ mod registry_encoding_tests {
     fn store_app_identity_tracks_exact_inventory_metadata() {
         let entry = StoreAppEntry {
             name: "Fixture".into(),
+            display_name: String::new(),
             package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
             version: "1.0.0.0".into(),
             publisher: "CN=Fixture".into(),
@@ -13924,6 +14026,12 @@ mod registry_encoding_tests {
             non_removable_known: true,
         };
         let mut changed = entry.clone();
+        changed.display_name = "Translated name".into();
+        assert_eq!(
+            store_app_identity_sha256(&entry),
+            store_app_identity_sha256(&changed),
+            "the display name follows the language and is not identity"
+        );
         changed.version = "1.0.0.1".into();
         assert_ne!(
             store_app_identity_sha256(&entry),
@@ -13936,6 +14044,7 @@ mod registry_encoding_tests {
     fn protected_store_app_shapes_are_rejected_before_removal() {
         let base = StoreAppEntry {
             name: "Fixture".into(),
+            display_name: String::new(),
             package_full_name: "Fixture_1.0.0.0_x64__abc".into(),
             version: "1.0.0.0".into(),
             publisher: "CN=Fixture".into(),
@@ -13973,6 +14082,7 @@ mod registry_encoding_tests {
     fn store_app_batch_orders_dependents_before_dependencies() {
         let framework = StoreAppEntry {
             name: "Framework".into(),
+            display_name: String::new(),
             package_full_name: "Framework_1".into(),
             version: "1".into(),
             publisher: "CN=Fixture".into(),
@@ -15043,6 +15153,24 @@ name"
         ]));
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].task_name, "A");
+        // ConvertTo-Json writes the state enum as a number.
+        let tasks = parse_scheduled_task_entries_json(serde_json::json!([
+            {"TaskName":"A","TaskPath":"\\","State":1},
+            {"TaskName":"B","TaskPath":"\\","State":3},
+            {"TaskName":"C","TaskPath":"\\"}
+        ]));
+        let states = tasks
+            .iter()
+            .map(|task| task.state.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(states, ["Disabled", "Ready", "Unknown"]);
+    }
+
+    #[test]
+    fn local_offset_is_a_real_time_zone_shift() {
+        let offset = local_offset_seconds(1_798_000_000).unwrap();
+        assert!(offset.abs() <= 14 * 3600 && offset % 900 == 0);
+        assert!(local_offset_seconds(u64::MAX).is_none());
     }
 
     #[test]

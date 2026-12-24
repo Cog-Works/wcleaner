@@ -29,7 +29,8 @@ WCleaner separates discovery, preview, approval, execution, and recovery. GUI an
 | File quarantine/restore | Never directly in UI | Typed approved path operation only | Yes for deletion; conflicts reviewed on restore | Verified copy, ACL/hash metadata, original path journal |
 | Windows app reset/removal | Supported deployment APIs unelevated when possible | Narrow deployment operation only if required | Yes, with current/all-user scope and data-loss warning | Package state and history journal |
 | Autorun add/enable/disable/remove | Standard user for current-user locations only | Narrow typed location operation only if required | Yes | Original value/state snapshot |
-| Junk/history cleanup | Never directly in UI when protected locations are involved | Typed approved target batch only | Yes, category/item selection | Recoverable removal unless user separately enters irreversible workflow |
+| Junk file cleanup | Never directly in UI; a helper with the user's own rights | Never requested; files that Windows protects stay | Yes, exact files with reviewed size and time, then a separate Delete step | None by design: files are deleted for good. Journaled per item; never resumed automatically |
+| Browser and history cleanup | Never directly in UI | Only if Windows denies this user the change | Yes, category/item selection | Recoverable removal unless user separately enters irreversible workflow |
 | Windows Tools launch | Standard user for tools that do not require elevation | Typed built-in tool ID/options only, re-resolved from the catalog in the worker | Yes for state-changing invocations; UAC consent is separate | Process-start journaled; external tool completion is not recovery or repair evidence |
 | Permanent deletion/free-space privacy cleanup | Never as part of routine cleanup | Dedicated typed irreversible operation only | Distinct explicit confirmation after target/media review | Not recoverable by design; interruption temporary-space recovery still required |
 | Catalog download/cache/update | Standard user | No | No for download; yes before applying a log to cleanup | Signature, revocation and last-known-good validation |
@@ -47,6 +48,15 @@ WCleaner separates discovery, preview, approval, execution, and recovery. GUI an
 8. Journal per-item checkpoints exactly once. Ambiguous, changed, shared, protected, redirected, or unreadable items are skipped and reported, never guessed.
 9. Cancellation leaves an explicit interrupted state. It is never reported as success and never triggers automatic cleanup.
 10. Restart recovery resumes only unfinished items and cannot replay completed checkpoints.
+
+## When Windows asks for admin rights
+
+The same helper runs every approved change, with the same approval checks. It starts with the user's own rights unless `plan_needs_admin` finds a target that strictly needs more. That check is read-only: it asks Windows whether this user could make the change.
+
+- No prompt: junk files, files and folders the user can remove and put back, the user's own registry outside the policy keys, their startup entries, browser data, Store apps and own processes.
+- Prompt: services, scheduled tasks, machine-wide registry and files, program uninstallers (a restore point comes first), free-space wipes, traced installers, changes for all users, and anything the check can't prove.
+
+Backups made without admin rights go to `%LOCALAPPDATA%\WCleaner\BackupVault`. The others stay in `C:\ProgramData\WCleaner\BackupVault`, which only SYSTEM and administrators can open. The helper chooses by the rights it really has. A process with admin rights never uses the user's folder by itself, because any program of that user can write there. Backup Manager lists both when Windows lets it read them.
 
 ## Worker boundary
 
@@ -69,7 +79,7 @@ Windows Tools uses the same rule with a narrower boundary: privileged requests c
 
 ## Cancellation and restart
 
-Cancellation is a first-class terminal state for the current batch. Already completed item checkpoints remain completed; incomplete items become `Interrupted` or `PendingRestart` as appropriate. Nested cancellation results from a worker or target never mark the item completed, including during restart recovery. Irreversible `SecureErasure` and `FreeSpaceWipe` plans are never automatically redispatched by generic resume; they require a fresh reviewed operation with explicit confirmation. A reboot requested by a vendor uninstaller suspends the plan before scanning. On next start, the journal offers continue/postpone/cancel semantics and invalidates approval if any scope or target state changed.
+Cancellation is a first-class terminal state for the current batch. Already completed item checkpoints remain completed; incomplete items become `Interrupted` or `PendingRestart` as appropriate. Nested cancellation results from a worker or target never mark the item completed, including during restart recovery. Irreversible `JunkFile`, `SecureErasure` and `FreeSpaceWipe` plans are never automatically redispatched by generic resume; they require a fresh reviewed operation with explicit confirmation. A reboot requested by a vendor uninstaller suspends the plan before scanning. On next start, the journal offers continue/postpone/cancel semantics and invalidates approval if any scope or target state changed.
 
 ## Storage and privacy
 

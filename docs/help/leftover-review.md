@@ -43,6 +43,14 @@ Do not interpret a matching vendor or product name as exclusive ownership. Unins
 - Do not clean anything while scan output is truncated, cancelled, ambiguous, or manually excluded.
 - Treat descendants of an approved parent as covered by that parent rather than independent additional evidence.
 
+## After an uninstall in the desktop app
+
+Choose **Leftovers** after the uninstaller finishes. The review lists folders and registry keys that carry the exact name of the program, such as its settings, cache and downloaded updates. **Registry keys** and **Files** each show how many items were found.
+
+Nothing is selected in advance. Look through the list first: these folders can hold settings, sign-ins and work that you want to keep. Items that an installed program may use can't be selected. A key with subkeys can be removed after its subkeys are gone, so scan again to finish.
+
+Removed leftovers go to the backup vault first, so they still take up space until the backup is deleted.
+
 ## Current limits
 
 Scan output and ownership policy are infrastructure for reviewed cleanup, not proof that every candidate is safe. Real cleanup validation requires disposable files/registry fixtures and negative controls; do not test destructive cleanup on a developer or production machine.

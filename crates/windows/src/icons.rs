@@ -107,18 +107,23 @@ pub fn apply_window_icons() {
     });
 }
 
-fn local_resource(path: &str) -> Option<Vec<File>> {
+/// `path` starts with a drive letter, a colon and a backslash.
+fn on_fixed_drive(path: &str) -> bool {
     // parse() has established a drive-letter path. Check the kernel mapping
     // before touching the filesystem, even for a perfectly ordinary "Z:\".
     let drive = wide_null(&path[..2]);
     let mut mapping = [0u16; 512];
     // SAFETY: drive is terminated and the writable array has this many units.
     let n = unsafe { QueryDosDeviceW(drive.as_ptr(), mapping.as_mut_ptr(), mapping.len() as u32) };
-    if n == 0 || !location::local_volume(&wide_string(&mapping)?) {
-        return None;
+    if n == 0 || !wide_string(&mapping).is_some_and(|target| location::local_volume(&target)) {
+        return false;
     }
     // SAFETY: NUL-terminated absolute drive root, validated above.
-    if unsafe { GetDriveTypeW(wide_null(&path[..3]).as_ptr()) } != DRIVE_FIXED {
+    unsafe { GetDriveTypeW(wide_null(&path[..3]).as_ptr()) == DRIVE_FIXED }
+}
+
+fn local_resource(path: &str) -> Option<Vec<File>> {
+    if !on_fixed_drive(path) {
         return None;
     }
 

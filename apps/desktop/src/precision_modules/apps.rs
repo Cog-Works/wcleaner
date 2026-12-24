@@ -106,13 +106,13 @@ pub(crate) fn hunter_windows_list(
                 .p(space::SECTION)
                 .rounded(12.)
                 .border_1()
-                .bg(rgb(if active { c.accent_soft } else { c.sidebar }))
+                .bg(c.fill(if active { c.accent_soft } else { c.sidebar }))
                 .border_color(rgb(if active { c.accent } else { c.border }))
                 .hover(move |s| {
                     if active {
                         s.brightness(1.04)
                     } else {
-                        s.bg(rgb(c.hover))
+                        s.bg(c.fill(c.hover))
                     }
                 })
                 .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
@@ -174,7 +174,7 @@ pub(crate) fn hunter_windows_list(
         .p(space::PAGE)
         .items_center()
         .justify_center()
-        .bg(rgb(c.sidebar))
+        .bg(c.fill(c.sidebar))
         .when_container(narrow(1072.), |s| s.w_full().min_h(0.).p(space::PANEL))
         .child(instrument(400., move |diameter| {
             crate::motion::reticle(diameter, target_id)
@@ -382,17 +382,12 @@ pub(crate) fn hunter_windows_list(
         picker = picker.child(records(cards, search, language));
     }
     page(
-        copy(language, "Hunter Mode", "Jägermodus"),
         copy(
             language,
             "Select an open window to identify the installed program behind it.",
             "Wählen Sie ein offenes Fenster, um das zugehörige Programm zu identifizieren.",
         ),
-        Some(refresh_control(
-            &exec,
-            language,
-            copy(language, "Refresh windows", "Fenster aktualisieren"),
-        )),
+        None,
         offset,
         split().child(target_panel).child(picker),
     )
@@ -482,6 +477,7 @@ pub(crate) fn windows_apps_list(
         .filter(|entry| {
             search.is_empty()
                 || entry.name.to_lowercase().contains(search)
+                || entry.display_name.to_lowercase().contains(search)
                 || entry.publisher.to_lowercase().contains(search)
                 || entry.package_full_name.to_lowercase().contains(search)
         })
@@ -538,7 +534,11 @@ pub(crate) fn windows_apps_list(
         let id = entry.package_full_name.clone();
         let label = labels[group];
         let info = identity()
-            .child(title(entry.name.clone()))
+            .child(title(if entry.display_name.trim().is_empty() {
+                entry.name.clone()
+            } else {
+                entry.display_name.clone()
+            }))
             .child(note(id.clone()).truncate().tooltip(id));
         rows.push(
             record()
@@ -570,13 +570,12 @@ pub(crate) fn windows_apps_list(
         false,
     );
     page(
-        copy(language, "Windows Apps", "Windows-Apps"),
         copy(
             language,
             "Review Store apps installed for your account and protected Windows components.",
             "Store-Apps Ihres Kontos und geschützte Windows-Komponenten prüfen.",
         ),
-        Some(refresh(&exec, language)),
+        None,
         offset,
         body.child(table(header, rows, search, language))
             .child(notice(
@@ -613,7 +612,7 @@ pub(crate) fn browser_extensions_list(
 ) -> View {
     let c = colors();
     let mut rows = Vec::new();
-    let mut filters = tabs();
+    let (glide, mut filters) = sliding_tabs("browsers");
     let current = tab.with_untracked(|tab| *tab);
     let labels = [
         copy(language, "All profiles", "Alle Profile"),
@@ -636,11 +635,13 @@ pub(crate) fn browser_extensions_list(
         let selection = tab.clone();
         let clear = armed_removal.clone();
         let scroll = offset.clone();
-        filters = filters.child(choice(label, current == index).on_click(move || {
-            clear.set(None);
-            scroll.set(0.);
-            selection.set(index);
-        }));
+        filters = filters.child(
+            choice_in(&glide, label, current == index).on_click(move || {
+                clear.set(None);
+                scroll.set(0.);
+                selection.set(index);
+            }),
+        );
     }
     for entry in report
         .extensions
@@ -785,13 +786,12 @@ pub(crate) fn browser_extensions_list(
         ));
     }
     page(
-        copy(language, "Browser Extensions", "Browser-Erweiterungen"),
         copy(
             language,
             "Inspect browser extensions by profile before making changes.",
             "Browser-Erweiterungen vor Änderungen nach Profil prüfen.",
         ),
-        Some(refresh(&exec, language)),
+        None,
         offset,
         body,
     )

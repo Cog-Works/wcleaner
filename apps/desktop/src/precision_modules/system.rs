@@ -137,12 +137,12 @@ pub(crate) fn windows_tools_list(
             });
         let elevation = if spec.requires_elevation {
             badge(
-                copy(language, "Elevated helper", "Erhöhte Rechte"),
+                copy(language, "Needs admin", "Adminrechte nötig"),
                 c.caution,
                 c.caution_soft,
             )
         } else {
-            active_badge(copy(language, "Standard", "Standard"), true)
+            active_badge(copy(language, "No admin", "Ohne Admin"), true)
         };
         let mut top = cluster().child(title(spec.name.clone()));
         if spec.origin == WindowsToolOrigin::Custom {
@@ -215,9 +215,9 @@ pub(crate) fn windows_tools_list(
                 .rounded(space::TIGHT)
                 .min_w(0.)
                 .border(0.)
-                .bg(rgb(c.sidebar))
+                .bg(c.fill(c.sidebar))
                 .max_w_percent(100.)
-                .hover(move |s| s.bg(rgb(c.hover)))
+                .hover(move |s| s.bg(c.fill(c.hover)))
                 .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
                 .accessible_label(label)
                 .expanded_when(move || expanded.get())
@@ -276,13 +276,12 @@ pub(crate) fn windows_tools_list(
             "Tools marked for confirmation can change your system. A recorded launch does not mean the task completed.",
             "Bestätigungspflichtige Tools können Ihr System verändern. Ein protokollierter Start ist kein Abschlussnachweis.")));
     page(
-        copy(language, "Windows Tools", "Windows-Tools"),
         copy(
             language,
             "Open a Windows utility and check whether it needs administrator access.",
             "Windows-Dienstprogramme öffnen und erforderliche Administratorrechte prüfen.",
         ),
-        Some(refresh(&exec, language)),
+        None,
         offset,
         body,
     )
@@ -366,12 +365,10 @@ fn startup_switch(enabled: bool, name: &str, language: &str) -> View {
         .shrink_0()
         .p(space::TIGHT)
         .items_center()
-        .bg(rgb(if enabled { c.accent } else { c.strong }));
-    let track = if enabled {
-        track.justify_end()
-    } else {
-        track.justify_start()
-    };
+        .border(if c.contrast() { 1. } else { 0. })
+        .border_color(rgb(c.primary))
+        .bg(rgb(switch_track(enabled)));
+    let knob = format!("startup {name} {caption}");
     button()
         .flex_row()
         .items_center()
@@ -381,19 +378,21 @@ fn startup_switch(enabled: bool, name: &str, language: &str) -> View {
         .px(space::TIGHT)
         .rounded(6.)
         .border(0.)
-        .bg(rgb(c.sidebar))
-        .hover(move |s| s.bg(rgb(c.hover)))
+        .bg(c.fill(c.sidebar))
+        .hover(move |s| s.bg(c.fill(c.hover)))
         .focus(move |s| s.outline(2., rgb(c.accent)).outline_offset(-2.))
         .role(zgx::semantics::Role::CheckBox)
         .checked_when(move || enabled)
         .accessible_label(format!("{name} · {caption} · {change}"))
-        .child(
-            track.child(div().size(16., 16.).rounded(8.).bg(rgb(if enabled {
+        .child(track.child(crate::motion::travel(
+            &knob,
+            if enabled { 16. } else { 0. },
+            div().size(16., 16.).rounded(8.).bg(rgb(if enabled {
                 c.on_accent()
             } else {
                 c.primary
-            }))),
-        )
+            })),
+        )))
         .child(
             title(caption)
                 .text_size(scaled_font(14.))
@@ -415,7 +414,7 @@ pub(crate) fn autoruns_list(
 ) -> View {
     let c = colors();
     let current = tab.with_untracked(|index| *index).min(2);
-    let mut tabs = tabs();
+    let (glide, mut tabs) = sliding_tabs("autoruns");
     let sections = [
         copy(language, "Startup", "Autostart").to_owned(),
         tr(language, "autoruns.services"),
@@ -425,7 +424,7 @@ pub(crate) fn autoruns_list(
         let tab = tab.clone();
         let offset = offset.clone();
         tabs = tabs.child(
-            choice(label, index == current)
+            choice_in(&glide, label, index == current)
                 .py(space::TIGHT)
                 .id(format!("autoruns-tab-{index}"))
                 .on_click(move || {
@@ -481,7 +480,11 @@ pub(crate) fn autoruns_list(
                         });
                     });
                 } else {
-                    controls = controls.disabled(true);
+                    controls = controls.disabled(true).tooltip(copy(
+                        language,
+                        "WCleaner can't switch this one. Use Task Manager, Startup apps.",
+                        "WCleaner kann diesen Eintrag nicht umschalten. Nutzen Sie Task-Manager, Autostart.",
+                    ));
                 }
                 rows.push(autorun_entry(
                     rows.len(),
@@ -628,7 +631,10 @@ pub(crate) fn autoruns_list(
                         .author
                         .clone()
                         .unwrap_or_else(|| tr(language, "autoruns.publisher-unknown")),
-                    entry.task_path.clone(),
+                    // A task in the root folder has no path worth a line.
+                    Some(entry.task_path.clone())
+                        .filter(|path| path != "\\")
+                        .unwrap_or_default(),
                     controls,
                 ));
             }
@@ -686,13 +692,12 @@ pub(crate) fn autoruns_list(
         )));
     }
     page(
-        copy(language, "Autoruns", "Autostart"),
         copy(
             language,
             "Control which programs launch at sign-in or run in the background.",
             "Festlegen, welche Programme bei der Anmeldung starten oder im Hintergrund laufen.",
         ),
-        Some(refresh(&exec, language)),
+        None,
         offset,
         body,
     )

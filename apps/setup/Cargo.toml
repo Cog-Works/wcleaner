@@ -1,0 +1,18 @@
+[package]
+name = "wcleaner-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[build-dependencies]
+find-msvc-tools = "0.1.18"
+
+[dependencies]
+tempfile.workspace = true
+wcleaner-sunrise.workspace = true
+wcleaner-windows.workspace = true
+zgx.workspace = true
+zgx-desktop.workspace = true

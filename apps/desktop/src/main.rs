@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
 mod fixture;
 mod fixture_tree;
 mod help_content;
@@ -43,6 +44,8 @@ use zgx_desktop::{Application, TaskSpawner, WindowOptions};
 #[derive(Clone, Debug, Eq, PartialEq)]
 
 enum DesktopModule {
+    Home,
+
     Programs,
 
     Hunter,
@@ -75,6 +78,8 @@ enum DesktopModule {
 struct SwitchModuleAction(DesktopModule);
 
 struct RefreshInventoryAction;
+
+struct OpenActionsAction;
 
 struct ToggleHelpAction;
 
@@ -620,7 +625,14 @@ fn combine_operation_refresh_status(
     refresh_status: String,
 ) -> String {
     match operation_status.filter(|status| !status.trim().is_empty()) {
-        Some(operation) if refresh_status.is_empty() => operation.to_string(),
+        // The result of the operation is the news. An ordinary refresh after
+        // it isn't, and the counts read like part of the result.
+        Some(operation)
+            if refresh_status.is_empty() || actions::routine_status(&refresh_status) =>
+        {
+            operation.to_string()
+        }
+        Some(operation) if operation.ends_with('.') => format!("{operation} {refresh_status}"),
         Some(operation) => format!("{operation}; {refresh_status}"),
         None => refresh_status,
     }
@@ -887,6 +899,7 @@ struct DesktopExec {
     focused_program: Signal<Option<String>>,
     review: leftovers::ReviewUi,
     cleanup: precision_cleanup::CleanupUi,
+    bulk: programs::bulk::BulkUi,
     pool: BackgroundPool,
     tasks: TaskSpawner,
     data: Signal<DesktopData>,
@@ -1590,7 +1603,13 @@ fn execute_vendor_uninstall_entry(
             restore_point_fallback: wcleaner_engine::RestorePointFallbackPolicy::RequireVerifiedNew,
         },
     )
-    .map_err(|error| match error {
+    .map_err(|error| vendor_engine_error(&error))?;
+    vendor_report_message(&execution.vendor, &entry.display_name)
+        .map(VendorUninstallOutcome::Completed)
+}
+
+fn vendor_engine_error(error: &wcleaner_engine::EngineError) -> String {
+    match error {
         wcleaner_engine::EngineError::RestorePointUnavailable(_) => format!(
             "{error} - use the CLI with --allow-restore-point-unavailable only after reviewing the risks"
         ),
@@ -1598,9 +1617,7 @@ fn execute_vendor_uninstall_entry(
             "{error} - fallback is not allowed because the privileged worker response was not trustworthy"
         ),
         other => other.to_string(),
-    })?;
-    vendor_report_message(&execution.vendor, &entry.display_name)
-        .map(VendorUninstallOutcome::Completed)
+    }
 }
 
 /// Only `Ok` may continue to a leftover scan. Files that the vendor scheduled
@@ -1969,7 +1986,7 @@ fn execute_junk_cleanup(
     let mut receipt = precision_cleanup::Receipt::from_records(&plan.id, &plan.targets, &records)
         .ok_or(unverified)?;
     let totals = receipt.totals().ok_or(unverified)?;
-    if totals.moved.checked_add(totals.absent) != Some(report.completed_items)
+    if totals.deleted.checked_add(totals.absent) != Some(report.completed_items)
         || totals.failed != report.failed_items
         || (totals.not_completed > 0
             && !report.cancelled
@@ -1986,27 +2003,30 @@ fn execute_junk_cleanup(
     if totals.failed > 0 {
         receipt.warning = precision_cleanup::failure_detail(&plan.id, &records);
     }
+    // Only the counts that say something.
+    let absent = if totals.absent > 0 {
+        format!("; {} already gone", totals.absent)
+    } else {
+        String::new()
+    };
     let status = if totals.failed > 0 || totals.not_completed > 0 || receipt.interrupted {
         let detail = receipt
             .warning
             .as_deref()
             .unwrap_or("Check Operation History before retrying.");
         format!(
-            "Cleanup incomplete. {} of {} moved; {} failed; {} already absent. {detail}",
-            totals.moved,
+            "Cleanup incomplete. {} of {} deleted; {} failed{absent}. {detail}",
+            totals.deleted,
             plan.targets.len(),
             totals.failed,
-            totals.absent
         )
     } else {
-        format!(
-            "Cleanup recorded: {} moved, {} already absent",
-            totals.moved, totals.absent
-        )
+        format!("Cleanup recorded: {} deleted{absent}", totals.deleted)
     };
-    // No positive movement evidence means no animated failure receipt. A
+    // No proof of a deletion means no animated failure receipt. A
     // legitimate already-absent-only completion still has a static report.
-    if totals.moved == 0 && (totals.failed > 0 || totals.not_completed > 0 || receipt.interrupted) {
+    if totals.deleted == 0 && (totals.failed > 0 || totals.not_completed > 0 || receipt.interrupted)
+    {
         return Err(status);
     }
     Ok((status, receipt))
@@ -2033,13 +2053,7 @@ fn execute_backup_rollback(row: BackupRow, operation_remainder: bool) -> Result<
             row.backup_id
         ));
     }
-    let vault = std::env::var_os("WCLEANER_BACKUP_VAULT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(r"C:\ProgramData")
-                .join("WCleaner")
-                .join("BackupVault")
-        });
+    let vault = row.vault.clone();
     wcleaner_backup::validate_backup_vault_path(&vault).map_err(|error| error.to_string())?;
     // Verify the backup payload on demand, immediately before the mutation.
     // Startup-time verification was dropped from the inventory load because it
@@ -3154,12 +3168,31 @@ fn register_font_themes(themes: &zgx::theme::Themes) {
                         .with(tok::ACCENT_TEXT, rgb(c.on_accent()))
                         .with(tok::FOCUS_RING, rgb(c.accent))
                         .with(tok::SELECTION_ITEM, rgb(c.active))
+                        .with(tok::SURFACE_BASE, rgb(c.panel))
+                        .with(tok::SURFACE_RAISED, rgb(c.elevated))
+                        .with(tok::SURFACE_OVERLAY, rgb(c.elevated))
+                        .with(tok::TEXT_PRIMARY, rgb(c.primary))
+                        .with(tok::TEXT_SECONDARY, rgb(c.secondary))
+                        .with(tok::TEXT_TERTIARY, rgb(c.muted))
+                        .with(tok::BORDER, rgb(c.border))
+                        .with(tok::BORDER_SUBTLE, rgb(c.border))
+                        .with(tok::BORDER_STRONG, rgb(c.strong))
                         .with(tok::FONT_SANS, zgx_font_family(family))
                         .with(tok::FONT_MONO, FontFamily::from(UI_MONO));
                 let theme = if c.contrast() {
                     theme
+                        .with(tok::HOVER, rgba(0xffffff33))
+                        .with(tok::PRESSED, rgba(0xffffff4d))
                 } else {
+                    let (hover, pressed, text) = if c.is_light() {
+                        (0x00000012, 0x00000024, 0x00000033)
+                    } else {
+                        (0xffffff17, 0xffffff26, 0xffffff3d)
+                    };
                     theme
+                        .with(tok::HOVER, rgba(hover))
+                        .with(tok::PRESSED, rgba(pressed))
+                        .with(tok::SELECTION, rgba(text))
                         .with(tok::SCROLLBAR_THUMB, rgb(c.strong))
                         .with(tok::SCROLLBAR_THUMB_ACTIVE, rgb(c.muted))
                 };
@@ -3171,6 +3204,7 @@ fn register_font_themes(themes: &zgx::theme::Themes) {
 
 fn desktop_module_from_id(id: &str) -> DesktopModule {
     match id {
+        "home" => DesktopModule::Home,
         "hunter" => DesktopModule::Hunter,
         "autoruns" => DesktopModule::Autoruns,
         "windows-apps" => DesktopModule::WindowsApps,
@@ -3328,7 +3362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ui_settings = fixture::live(wcleaner_core::settings::load_settings);
             let hidden_modules: Rc<Vec<String>> = Rc::new(ui_settings.hidden_modules.clone());
             set_font_scale(ui_settings.font_scale);
-            let pattern = cx.ui.signal(ui_settings.disk_surface);
+            let pattern = cx.ui.signal(precision::Pattern::from(&ui_settings));
             let theme_signal = cx.ui.signal(ui_settings.theme);
             let accent_signal = cx.ui.signal(ui_settings.accent_color);
             let font_family_signal = cx.ui.signal(ui_settings.font_family);
@@ -3353,6 +3387,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let value = dark_atomic.load(std::sync::atomic::Ordering::Acquire);
                             poll_signal.set(value);
                         }
+                    }
+                });
+            }
+            // Home greets people by the first name on their Windows account. It is
+            // only shown, never kept, and Home doesn't wait for it.
+            let person = cx.ui.signal(None);
+            if !synthetic {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || sender.send(wcleaner_windows::signed_in_first_name()));
+                let known = person.clone();
+                cx.tasks.spawn(async move {
+                    // A domain controller can take its time; so does this.
+                    loop {
+                        match receiver.try_recv() {
+                            Ok(name) => {
+                                known.set(name);
+                                break;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        }
+                        zgx::timer::sleep(std::time::Duration::from_millis(100)).await;
                     }
                 });
             }
@@ -3487,6 +3543,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let focused_program = cx.ui.signal(None::<String>);
             let inspector_scroll = cx.ui.signal(0.0_f32);
             let search_handle = precision::ViewRef::default();
+            let home_search = precision::ViewRef::default();
+            let actions_open = cx.ui.signal(false);
             let autoruns_tab = cx.ui.signal(0usize);
             let extensions_tab = cx.ui.signal(0usize);
             let hunter_selected = cx.ui.signal(None::<String>);
@@ -3525,6 +3583,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         query.clone(),
                         !hidden_modules.iter().any(|id| id == "history"),
                     ),
+                    bulk: programs::bulk::BulkUi::new(cx.ui.signal(0_u64), cx.ui.signal(0_f32)),
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
                     data: desktop_data.clone(),
@@ -3559,10 +3618,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 scroll: cx.ui.signal(0.0_f32),
                 cached_settings: Rc::new(RefCell::new(None)),
             };
-            let mut shortcut_handles: Option<(BackgroundPool, TaskSpawner)> = None;
+            // Shared by F5, the action bar and the Actions menu.
+            let mut refresh: Rc<dyn Fn()> = Rc::new(|| ());
             let refresh_control = match pool_result {
                 Ok(pool) => {
-                    shortcut_handles.replace((pool.clone(), cx.tasks.clone()));
                     let pool_retained = pool.clone();
 
                     cx.on_closed(move || {
@@ -3579,6 +3638,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         inventory_view_state.clone(),
                         cancel_state.clone(),
                     );
+                    let refresh_pool = pool.clone();
+                    let refresh_tasks = cx.tasks.clone();
+                    let refresh_exec = exec_context.clone();
+                    let refresh_data = desktop_data.clone();
+                    let refresh_status = inventory_status.clone();
+                    let refresh_running = scan_running.clone();
+                    let refresh_view = inventory_view_state.clone();
+                    let refresh_cancel = cancel_state.clone();
+                    refresh = Rc::new(move || {
+                        if !refresh_running.with_untracked(|busy| *busy)
+                            && let Some(exec) = &refresh_exec
+                        {
+                            exec.cleanup.rescan();
+                        }
+                        start_desktop_inventory_load(
+                            &refresh_pool,
+                            &refresh_tasks,
+                            refresh_data.clone(),
+                            refresh_status.clone(),
+                            refresh_running.clone(),
+                            refresh_view.clone(),
+                            refresh_cancel.clone(),
+                        );
+                    });
 
                     let cancel_button_state = cancel_state.clone();
                     let cancel_cleanup = exec_context.as_ref().map(|exec| exec.cleanup.clone());
@@ -3733,12 +3816,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .bind(
                     zgx::actions::KeyBinding::new(
                         [zgx::actions::Keystroke::new(
-                            zgx::input::Key::Character("k".into()),
+                            zgx::input::Key::Character("f".into()),
                             control,
                         )],
                         zgx::actions::Action::new(FocusSearchAction),
                     )
                     .expect("single-stroke search binding"),
+                )
+                .bind(
+                    zgx::actions::KeyBinding::new(
+                        [zgx::actions::Keystroke::new(
+                            zgx::input::Key::Character("k".into()),
+                            control,
+                        )],
+                        zgx::actions::Action::new(OpenActionsAction),
+                    )
+                    .expect("single-stroke actions binding"),
                 )
                 .bind(
                     zgx::actions::KeyBinding::new(
@@ -3854,15 +3947,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let uninstall_module = module.clone();
             let uninstall_exec = exec_context.clone();
             let uninstall_query = query.clone();
-            let uninstall_armed = armed_uninstall.clone();
             let uninstall_status = inventory_status.clone();
             let uninstall_language = language.clone();
-            let shortcut_scan_running = scan_running.clone();
-            let shortcut_cleanup = exec_context.clone();
-            let shortcut_cancel = cancel_state.clone();
-            let shortcut_inventory_view = inventory_view_state.clone();
-            let shortcut_data = desktop_data.clone();
-            let shortcut_status = inventory_status.clone();
+            let shortcut_refresh = refresh.clone();
+            let shortcut_actions = actions_open.clone();
+            let shortcut_home_search = home_search.clone();
             let review_exec = exec_context.clone();
             let review_module = module.clone();
             let review_query = query.clone();
@@ -3878,26 +3967,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let export_key = exec_context.clone();
             let review_is_open = {
                 let exec = exec_context.clone();
-                move || {
-                    exec.as_ref()
-                        .is_some_and(|exec| exec.review.is_open() || exec.cleanup.is_open())
-                }
+                move || exec.as_ref().is_some_and(|exec| exec.review.is_open())
             };
             let key_help = help_open.clone();
+            let key_actions = actions_open.clone();
+            let review_language = language.clone();
             let shell = precision::Shell {
                 module: module.clone(),
                 query: query.clone(),
+                home_query: cx.ui.signal(String::new()),
+                status: inventory_status.clone(),
+                advisories: startup_advisories.clone(),
                 data: desktop_data.clone(),
                 language: language.clone(),
                 hidden_modules,
                 theme: appearance_signal.clone(),
                 accent: accent_signal.clone(),
                 help_open: help_open.clone(),
+                actions_open: actions_open.clone(),
                 pattern: pattern.clone(),
                 search: search_handle.clone(),
+                home_search,
                 inventory_view: inventory_view_state.clone(),
+                focused_program: focused_program.clone(),
                 synthetic,
                 elevated: fixture::live(wcleaner_windows::current_process_is_elevated),
+                person: person.clone(),
+            };
+            let action_ui = actions::ActionUi {
+                shell: shell.clone(),
+                exec: exec_context.clone(),
+                armed: armed_uninstall.clone(),
+                refresh,
+                told: Rc::default(),
             };
             let guard = {
                 let cleanup_exec = exec_context.clone();
@@ -3912,8 +4014,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 move || {
                     // Single-action confirmations are never portable across
                     // filters, inspections, navigation or inventory revisions.
-                    route.with(|_| ());
-                    filter.with(|_| ());
+                    let page = route.get();
+                    let search = filter.get().to_lowercase();
                     state.with(|_| ());
                     focused.with(|_| ());
                     help.with(|_| ());
@@ -3921,9 +4023,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rows.with(|data| {
                         if let Some(exec) = &cleanup_exec {
                             exec.cleanup.invalidate(data);
+                            exec.bulk.invalidate(&page, &search, data.revision);
                         }
                     });
                     trace.set(None);
+                }
+            };
+            // A result belongs to the page it was shown on, and a new search
+            // starts at its first match.
+            let follow = {
+                let route = module.clone();
+                let filter = query.clone();
+                let status = inventory_status.clone();
+                let busy = scan_running.clone();
+                let offsets = [
+                    offset.clone(),
+                    hunter_offset.clone(),
+                    apps_offset.clone(),
+                    history_offset.clone(),
+                    extensions_offset.clone(),
+                    privacy_offset.clone(),
+                    backup_offset.clone(),
+                    junk_offset.clone(),
+                    autoruns_offset.clone(),
+                    tools_offset.clone(),
+                    trace_ui.list_scroll.clone(),
+                ];
+                let mut last = None::<(DesktopModule, String)>;
+                move || {
+                    let now = (route.get(), filter.get());
+                    let Some(before) = last.replace(now.clone()) else {
+                        return;
+                    };
+                    if before.0 != now.0
+                        && !busy.with_untracked(|busy| *busy)
+                        && status.with_untracked(|status| !status.is_empty())
+                    {
+                        status.set(String::new());
+                    }
+                    if before.1 != now.1 {
+                        for offset in &offsets {
+                            offset.set(0.);
+                        }
+                    }
                 }
             };
             // ZGX resolves typed keybindings from scene.root() until the first
@@ -3942,16 +4084,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if uninstall_module.with_untracked(|m| *m != DesktopModule::Programs)
                         || help_open_action.with_untracked(|open| *open)
                     {
-                        uninstall_armed.set(None);
                         uninstall_status
                             .set(tr(&uninstall_language, "programs.uninstall-wrong-module"));
-                    } else if let Some(exec) = &uninstall_exec {
-                        programs::uninstall_detail(
-                            exec,
-                            &uninstall_query,
-                            &uninstall_armed,
-                            &uninstall_language,
-                        );
+                    } else if let Some(exec) = &uninstall_exec
+                        && !exec.bulk.is_open()
+                    {
+                        let chosen = programs::bulk::chosen(exec, &uninstall_query);
+                        programs::bulk::open(exec, &uninstall_query, &uninstall_language, chosen);
                     }
                     event.prevent_default();
                     event.stop_propagation();
@@ -3967,8 +4106,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     help_open_action.set(!help_open_action.get());
                 } else if action.downcast_ref::<FocusSearchAction>().is_some() {
                     help_open_action.set(false);
-                    if let Some(search) = search_handle.borrow().clone() {
+                    let home =
+                        !synthetic && shortcut_module.with_untracked(|m| *m == DesktopModule::Home);
+                    let field = if home {
+                        &shortcut_home_search
+                    } else {
+                        &search_handle
+                    };
+                    if let Some(search) = field.borrow().clone() {
                         search.focus();
+                        search.select_all();
+                    }
+                } else if action.downcast_ref::<OpenActionsAction>().is_some() {
+                    // Home has its own list, and Help must not stay underneath.
+                    if synthetic || shortcut_module.with_untracked(|m| *m != DesktopModule::Home) {
+                        help_open_action.set(false);
+                        shortcut_actions.set(true);
                     }
                 } else if action.downcast_ref::<CloseApplicationAction>().is_some() {
                     shortcut_window.request_close();
@@ -3981,22 +4134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         spawn_trace_installer_dialog(exec.clone(), install_trace_ui.clone());
                     }
                 } else if action.downcast_ref::<RefreshInventoryAction>().is_some() {
-                    if let Some((pool, tasks)) = shortcut_handles.as_ref() {
-                        if !shortcut_scan_running.with_untracked(|busy| *busy)
-                            && let Some(exec) = &shortcut_cleanup
-                        {
-                            exec.cleanup.clear_receipt();
-                        }
-                        start_desktop_inventory_load(
-                            pool,
-                            tasks,
-                            shortcut_data.clone(),
-                            shortcut_status.clone(),
-                            shortcut_scan_running.clone(),
-                            shortcut_inventory_view.clone(),
-                            shortcut_cancel.clone(),
-                        );
-                    }
+                    shortcut_refresh();
                 } else {
                     return;
                 }
@@ -4013,6 +4151,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .on_event(move |cx| {
                         if cx.phase != zgx::input::EventPhase::Bubble
                             && !key_help.with_untracked(|open| *open)
+                            && !key_actions.with_untracked(|open| *open)
+                            && let Some(exec) = &review_exec
+                            && !exec.review.is_open()
+                            && match review_module.with_untracked(Clone::clone) {
+                                DesktopModule::Programs => programs::bulk::key(
+                                    exec,
+                                    &review_query,
+                                    &review_armed,
+                                    &review_language,
+                                    &cx.event,
+                                ),
+                                DesktopModule::JunkFiles => {
+                                    precision_cleanup::key(exec, &review_language, &cx.event)
+                                }
+                                _ => false,
+                            }
+                        {
+                            cx.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if cx.phase != zgx::input::EventPhase::Bubble
+                            && !key_help.with_untracked(|open| *open)
                             && let Some(command) = leftovers::shortcut(&cx.event)
                             && review_module.with_untracked(|m| *m == DesktopModule::Programs)
                             && let Some(exec) = &review_exec
@@ -4026,10 +4187,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         scope.retain(root_keys);
                         scope.retain(root_listener);
                         scope.retain(scope.runtime().effect(guard));
+                        scope.retain(scope.runtime().effect(follow));
                         scope.retain(scope.runtime().effect(widget_theme));
                         let motion =
                             motion::Motion::new(scope, &shell, motion_setting, scan_running);
-                        let route = motion.route.clone();
+                        let turn = motion.page();
                         let help_shell = shell.clone();
                         let help_revision = review_revision.clone();
                         let help_exec = content_exec.clone();
@@ -4039,10 +4201,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let help_drawer = zgx::compose::switch_keeping_focus(
                             move || {
                                 help_revision.with(|_| ());
-                                let blocked = help_exec.as_ref().is_some_and(|exec| {
-                                    exec.cleanup.revision.with(|_| ());
-                                    exec.review.is_open() || exec.cleanup.is_open()
-                                });
+                                let blocked =
+                                    help_exec.as_ref().is_some_and(|exec| exec.review.is_open());
                                 (
                                     if synthetic {
                                         DesktopModule::Programs
@@ -4095,9 +4255,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             ),
                                             (
                                                 review_revision.get(),
-                                                export_key
-                                                    .as_ref()
-                                                    .map(|e| e.cleanup.revision.get()),
+                                                export_key.as_ref().map(|e| {
+                                                    (
+                                                        e.cleanup.revision.get(),
+                                                        e.bulk.revision.get(),
+                                                    )
+                                                }),
                                             ),
                                             tuple_diag_state.get(),
                                             (
@@ -4126,7 +4289,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         selected,
                                         search,
                                         data,
-                                        status,
+                                        _,
                                         (settings_status_text, _),
                                         _,
                                         diag_state,
@@ -4149,6 +4312,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         None
                                     };
                                     let page = match selected {
+                                        // The shell draws Home. Mount no tool
+                                        // behind it that nobody asked for.
+                                        DesktopModule::Home => div().hidden(),
                                         DesktopModule::Programs => {
                                             programs::inventory_list_filtered(
                                                 data.entries.clone(),
@@ -4195,7 +4361,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             &search,
                                             &language,
                                             history_offset.clone(),
-                                            content_exec.clone(),
                                         ),
 
                                         DesktopModule::BrowserExtensions => {
@@ -4229,7 +4394,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         ),
 
                                         DesktopModule::JunkFiles => precision_cleanup::page(
-                                            cx,
                                             content_exec.as_ref(),
                                             &language,
                                             || {
@@ -4237,7 +4401,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     data.junk_inventory.clone(),
                                                     &search,
                                                     content_exec.clone(),
-                                                    content_armed.clone(),
                                                     &language,
                                                     junk_offset.clone(),
                                                 )
@@ -4297,19 +4460,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             pattern.clone(),
                                         ),
                                     };
-                                    let receipt_visible = selected == DesktopModule::JunkFiles
-                                        && content_exec.as_ref().is_some_and(|exec| {
-                                            exec.cleanup.shows_status(&status, &language)
-                                        });
-                                    let feedback = (!status.is_empty() && !receipt_visible)
-                                        .then_some(status.as_str());
-                                    let mut page = precision::work_area(
-                                        cx,
-                                        &selected,
-                                        page,
-                                        &startup_advisories,
-                                        feedback,
-                                    );
+                                    let mut page = precision::work_area(&selected, page);
                                     if let Some(portal) = review {
                                         page = page.child(portal);
                                     }
@@ -4321,8 +4472,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .min_h(0.)
                             .flex_basis(0.)
                             .overflow_hidden()
-                            .reactive_style(move || motion::fade(route.get())),
-                            help_drawer,
+                            .reactive_style(turn),
+                            action_ui.bar(),
+                            column().child(help_drawer).child(action_ui.palette()),
                         );
                         provide(motion, desktop)
                     })),
@@ -4475,6 +4627,11 @@ pub(crate) fn default_junk_scan_roots() -> Vec<std::path::PathBuf> {
     roots
 }
 
+/// Installers and build tools leave deep trees with tens of thousands of files
+/// in Temp. A lower limit stopped before most of the junk was seen.
+const JUNK_SCAN_ENTRIES: usize = 250_000;
+const JUNK_SCAN_DEPTH: usize = 16;
+
 fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
     let roots = default_junk_scan_roots();
 
@@ -4485,24 +4642,27 @@ fn load_junk_inventory(cancel: Arc<AtomicBool>) -> JunkInventory {
         })
         .collect();
 
-    let report = wcleaner_scanner::scan_file_roots(&wcleaner_scanner::FileScanOptions {
-        roots: scan_roots,
+    let patterns = wcleaner_junk::default_patterns();
+    let report = wcleaner_junk::scan_junk_roots(
+        &wcleaner_scanner::FileScanOptions {
+            roots: scan_roots,
 
-        intensity: wcleaner_core::ScanIntensity::Safe,
+            intensity: wcleaner_core::ScanIntensity::Safe,
 
-        custom_exclusions: Vec::new(),
+            custom_exclusions: Vec::new(),
 
-        max_depth: 6,
+            max_depth: JUNK_SCAN_DEPTH,
 
-        max_entries: 5_000,
+            max_entries: JUNK_SCAN_ENTRIES,
 
-        cancel_after_entries: None,
+            cancel_after_entries: None,
 
-        cancel_requested: Some(cancel),
-    });
+            cancel_requested: Some(cancel),
+        },
+        &patterns,
+    );
 
-    let mut preview =
-        wcleaner_junk::build_junk_preview(&report, &wcleaner_junk::default_patterns(), &[], None);
+    let mut preview = wcleaner_junk::build_junk_preview(&report, &patterns, &[], None);
     preview.sort_candidates(wcleaner_junk::JunkPreviewSort::Size);
 
     // The seed binds this execution to the exact automatic scan-result set:
@@ -4662,6 +4822,7 @@ fn localized_font_family_label(
 
 fn localized_module_label(module_id: &str, language: &str) -> String {
     let key = match module_id {
+        "home" => return precision::phrase(language, "Home", "Start").to_owned(),
         "programs" => "nav.programs",
         "hunter" => "nav.hunter",
         "autoruns" => "nav.autoruns",
@@ -4757,7 +4918,7 @@ fn spawn_settings_import_dialog(
                         revision_ui.runtime.batch(|| {
                             theme_signal.set(settings.theme);
                             revision_ui.accent.set(settings.accent_color);
-                            revision_ui.surface.set(settings.disk_surface);
+                            revision_ui.surface.set((&settings).into());
                             revision_ui.reduce_motion.set(settings.reduce_motion);
                             font_family_signal.set(settings.font_family);
                             bump_settings_revision(&revision_ui);
@@ -4799,6 +4960,7 @@ struct SettingsPanels {
 /// shell module often draws on several task areas.
 fn module_help_ids(module: &DesktopModule) -> &'static [&'static str] {
     match module {
+        DesktopModule::Home => &["programs", "junk"],
         DesktopModule::Programs => &["programs", "uninstaller", "leftovers"],
         DesktopModule::Hunter => &["hunter"],
         DesktopModule::WindowsApps => &["windows-apps"],
@@ -4951,6 +5113,9 @@ struct BrowserPrivacyRow {
 #[derive(Clone)]
 
 struct BackupRow {
+    /// Where this backup is, so that a restore reads the same folder.
+    vault: std::path::PathBuf,
+
     kind: &'static str,
 
     backup_id: String,
@@ -4966,18 +5131,33 @@ struct BackupRow {
     created_epoch_seconds: u64,
 }
 
-fn load_backup_rows() -> Vec<BackupRow> {
-    let vault = std::env::var_os("WCLEANER_BACKUP_VAULT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(r"C:\ProgramData")
-                .join("WCleaner")
-                .join("BackupVault")
-        });
+/// Backups made without admin rights are in the user's own vault, the others
+/// in the protected one, which Windows may not let this process read. With
+/// admin rights, only the protected vault can be trusted.
+fn backup_vaults() -> Vec<std::path::PathBuf> {
+    if let Some(vault) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
+        return vec![vault.into()];
+    }
+    let mut vaults = vec![wcleaner_windows::machine_backup_vault()];
+    if wcleaner_windows::current_process_is_elevated() == Some(false) {
+        vaults.extend(wcleaner_windows::user_backup_vault());
+    }
+    vaults
+}
 
+fn load_backup_rows() -> Vec<BackupRow> {
+    let mut rows = backup_vaults()
+        .iter()
+        .flat_map(|vault| load_vault_rows(vault))
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.created_epoch_seconds));
+    rows
+}
+
+fn load_vault_rows(vault: &std::path::Path) -> Vec<BackupRow> {
     let mut rows = Vec::new();
 
-    if let Ok(catalog) = wcleaner_backup::list_file_backups_unverified(&vault) {
+    if let Ok(catalog) = wcleaner_backup::list_file_backups_unverified(vault) {
         rows.extend(catalog.backups.into_iter().map(|backup| {
             // Verification hashes the full backup payload, so it cannot run
             // inside the startup inventory load: a large vault would block the
@@ -4986,6 +5166,8 @@ fn load_backup_rows() -> Vec<BackupRow> {
             let verification = "deferred".to_string();
 
             BackupRow {
+                vault: vault.to_path_buf(),
+
                 kind: "file",
 
                 backup_id: backup.backup_id,
@@ -5007,6 +5189,8 @@ fn load_backup_rows() -> Vec<BackupRow> {
                 .corrupt_backup_ids
                 .into_iter()
                 .map(|backup_id| BackupRow {
+                    vault: vault.to_path_buf(),
+
                     kind: "file",
 
                     detail: "corrupt backup".into(),
@@ -5024,11 +5208,13 @@ fn load_backup_rows() -> Vec<BackupRow> {
         );
     }
 
-    if let Ok(catalog) = wcleaner_backup::registry::list_registry_backups_unverified(&vault) {
+    if let Ok(catalog) = wcleaner_backup::registry::list_registry_backups_unverified(vault) {
         rows.extend(catalog.backups.into_iter().map(|backup| {
             let verification = "deferred".to_string();
 
             BackupRow {
+                vault: vault.to_path_buf(),
+
                 kind: "registry",
 
                 backup_id: backup.backup_id,
@@ -5050,6 +5236,8 @@ fn load_backup_rows() -> Vec<BackupRow> {
                 .corrupt_backup_ids
                 .into_iter()
                 .map(|backup_id| BackupRow {
+                    vault: vault.to_path_buf(),
+
                     kind: "registry",
 
                     detail: "corrupt backup".into(),
@@ -5066,8 +5254,6 @@ fn load_backup_rows() -> Vec<BackupRow> {
                 }),
         );
     }
-
-    rows.sort_by_key(|row| std::cmp::Reverse(row.created_epoch_seconds));
 
     rows
 }

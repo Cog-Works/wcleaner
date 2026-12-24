@@ -18,10 +18,14 @@ use wcleaner_core::{
         InventoryColumn, InventoryEntryMetadata, InventoryGroupMode, InventoryListRow,
         InventoryMergeSummary, InventoryProjection, InventoryRow, InventorySortDirection,
         InventoryViewMode, InventoryViewState, InventoryViewStateWriter, InventoryVisualRow,
-        inventory_empty_state_message, project_inventory_shared, visual_inventory_rows,
+        inventory_empty_state_message, project_inventory_shared, visual_inventory_rows_in,
     },
 };
-use zgx::{compose::prelude::*, container_query::Query, reactive::Signal, semantics::Role};
+use zgx::{
+    compose::prelude::*, container_query::Query, input::EventContext, reactive::Signal,
+    semantics::Role,
+};
+pub(super) mod bulk;
 #[cfg(any(windows, test))]
 mod icons;
 #[cfg(windows)]
@@ -31,7 +35,7 @@ mod table;
 mod toolbar;
 
 pub(super) fn initial_state(state: InventoryViewState) -> InventoryViewState {
-    // Only a new profile gets the Precision column set. Leave saved layouts,
+    // Only a new profile gets cards and the Precision column set. Leave saved layouts,
     // comments, first-seen timestamps and individual filter choices alone.
     if state != InventoryViewState::default() {
         return state;
@@ -42,14 +46,12 @@ pub(super) fn initial_state(state: InventoryViewState) -> InventoryViewState {
         sort_column: Size,
         sort_direction: InventorySortDirection::Descending,
         visible_columns: vec![Name, Size, Version, InstallationDate, AccountScope],
+        view_mode: InventoryViewMode::Icons,
         ..state
     }
 }
 
-use super::{
-    DesktopExec, VendorUninstallOutcome, execute_vendor_uninstall_entry, match_catalog_entry,
-    scaled_font, spawn_desktop_report,
-};
+use super::{DesktopExec, VendorUninstallOutcome, match_catalog_entry, scaled_font};
 
 fn now_epoch_seconds() -> u64 {
     SystemTime::now()
@@ -400,82 +402,6 @@ fn has_vendor_command(entry: &InstallEntry) -> bool {
         .is_some_and(|value| !value.trim().is_empty())
 }
 
-pub(super) fn uninstall_detail(
-    exec: &Rc<DesktopExec>,
-    query: &Signal<String>,
-    armed: &Signal<Option<String>>,
-    language: &str,
-) {
-    let Some(entry) = current_detail(exec, query)
-        .filter(|entry| has_vendor_command(entry) && crate::fixture::current().is_none())
-    else {
-        armed.set(None);
-        exec.status
-            .set(tr(language, "programs.uninstall-no-target"));
-        return;
-    };
-    let key = vendor_key(&entry);
-    if armed.with_untracked(|current| current.as_ref() == Some(&key)) {
-        execute_confirmed_vendor_uninstall(exec, &entry, armed, language);
-    } else {
-        // Never store a confirmation prompt as a persistent operation status.
-        // Render it from the current arm so Cancel and navigation remove it.
-        exec.status.set(String::new());
-        armed.set(Some(key));
-    }
-}
-
-// Click and keyboard confirmation share the very same authorization guard.
-// Consume the arm before dispatch, retain the original roots for leftovers.
-fn execute_confirmed_vendor_uninstall(
-    exec: &Rc<DesktopExec>,
-    entry: &InstallEntry,
-    armed: &Signal<Option<String>>,
-    language: &str,
-) {
-    let key = vendor_key(entry);
-    let confirmed = armed.with_untracked(|current| current.as_ref() == Some(&key));
-    armed.set(None);
-    if !confirmed
-        || crate::fixture::current().is_some()
-        || !is_current(exec, entry)
-        || !has_vendor_command(entry)
-    {
-        return;
-    }
-    let in_progress = wcleaner_core::resources::trf(
-        language,
-        "programs.running-vendor-uninstall",
-        &[&entry.display_name],
-    );
-    let operation = entry.clone();
-    let operation_language = language.to_owned();
-    let approved_unsigned = unsigned_uninstall(exec, entry);
-    let review_entry = entry.clone();
-    let review_armed = armed.clone();
-    spawn_desktop_report(
-        exec,
-        in_progress,
-        move || {
-            execute_vendor_uninstall_entry(&operation, approved_unsigned.as_deref())
-                .map(|outcome| vendor_uninstall_report(&operation, &operation_language, outcome))
-        },
-        move |exec, unsigned| {
-            let nothing_started = unsigned.is_some();
-            exec.unsigned_uninstall.set(unsigned);
-            if nothing_started {
-                // A confirmation armed before the warning must not approve it.
-                review_armed.set(None);
-                return;
-            }
-            exec.running.set(false);
-            if !exec.review.is_open() {
-                exec.open_review(review_entry, &review_armed);
-            }
-        },
-    );
-}
-
 fn unique_snapshot(entries: &[Arc<InstallEntry>], expected: &InstallEntry) -> bool {
     let mut current = entries
         .iter()
@@ -645,13 +571,16 @@ pub(super) fn inventory_list_filtered(
         exec: exec.filter(|_| inventory_error.is_none()),
         language: language.into(),
     };
+    if let Some(exec) = &ctx.exec
+        && let Some(view) = ctx.bulk(exec)
+    {
+        return view;
+    }
     let id = ctx.focused.get();
     let detail = detail_candidate(&projection, id.as_deref());
-    let (total, measured) = visible_rows(&projection)
+    let total = visible_rows(&projection)
         .filter_map(|r| r.entry.size_bytes)
-        .fold((0u64, 0usize), |(bytes, count), size| {
-            (bytes.saturating_add(size), count + 1)
-        });
+        .fold(0u64, u64::saturating_add);
     let empty = inventory_empty_state_message(
         inventory_error.as_deref(),
         projection.total_entries,
@@ -659,8 +588,7 @@ pub(super) fn inventory_list_filtered(
         search,
         &state,
     );
-    let title = ctx.page_header(&projection, detail, &state, total, measured);
-    let toolbar = ctx.toolbar(&state, group_input, merge_summary);
+    let toolbar = ctx.toolbar(&projection, &state, group_input, merge_summary);
     let mut center = column()
         .min_w(0.)
         .min_h(0.)
@@ -668,39 +596,7 @@ pub(super) fn inventory_list_filtered(
         .flex_basis(0.)
         .container()
         .overflow_hidden()
-        .gap(space::PANEL)
         .child(toolbar);
-    if let Some(active) = detail
-        && let Some(key) = ctx.armed.with_untracked(Clone::clone)
-        && key == vendor_key(&active.entry)
-        && ctx
-            .exec
-            .as_ref()
-            .is_some_and(|exec| is_current(exec, &active.entry))
-    {
-        center = center.child(
-            text(wcleaner_core::resources::trf(
-                language,
-                if ctx
-                    .exec
-                    .as_ref()
-                    .is_some_and(|exec| unsigned_uninstall(exec, &active.entry).is_some())
-                {
-                    "programs.unsigned-armed"
-                } else {
-                    "programs.uninstall-armed"
-                },
-                &[&active.entry.display_name],
-            ))
-            .w_full()
-            .px(space::SECTION)
-            .py(space::RELATED)
-            .bg(rgb(c.danger_soft))
-            .text_color(rgb(c.primary))
-            .text_size(scaled_font(12.))
-            .text_wrap(true),
-        );
-    }
     if let Some(message) = empty {
         center = center.child(
             column()
@@ -730,18 +626,21 @@ pub(super) fn inventory_list_filtered(
         }
         center = center.child(ctx.table(&projection, detail, &state, offset));
     }
-    center = center.child(ctx.selection_actions(&projection, &state, detail));
     let mut split = row()
         .w_full()
         .min_w(0.)
         .min_h(0.)
         .grow()
         .flex_basis(0.)
-        .gap(space::PAGE)
-        .when_container(narrow(), |s| s.flex_col().gap(space::PANEL))
+        .when_container(narrow(), |s| s.flex_col())
         .overflow_hidden()
         .child(center);
-    if let Some(selected) = detail {
+    let count = state.selected_ids.len();
+    if count > 0 {
+        split = split
+            .child(ctx.selection_pane(&projection, count))
+            .child(crate::motion::inspector(div().hidden(), 0));
+    } else if let Some(selected) = detail {
         split =
             split.child(ctx.inspector(selected, total, comment_input.for_entry(&selected.entry)));
     } else {
@@ -750,12 +649,7 @@ pub(super) fn inventory_list_filtered(
     if !ctx.exec.as_ref().is_some_and(|exec| exec.review.is_open()) {
         split = split.child(crate::motion::review(div().hidden(), 0));
     }
-    let page = column()
-        .w_full()
-        .min_w(0.)
-        .shrink_0()
-        .child(title)
-        .child(split);
+    let page = column().w_full().min_w(0.).shrink_0().child(split);
     // The table and inspector each scroll independently. In a short window
     // or at very large text sizes, the workspace itself also needs to be
     // scrollable; otherwise a wrapped toolbar can collapse the list to zero.
@@ -767,19 +661,12 @@ pub(super) fn inventory_list_filtered(
             let (width, height) = viewport
                 .with(|signal| signal.as_ref().map(Signal::get))
                 .unwrap_or((0., 0.));
-            let (x, y, gap, min) = if width <= stack_width() {
-                (space::GROUP, space::GROUP, space::GROUP, scaled_font(632.))
-            } else if width <= 1052. {
-                (
-                    space::SECTION,
-                    space::SECTION,
-                    space::PANEL,
-                    scaled_font(400.),
-                )
+            let min = if width <= stack_width() {
+                scaled_font(560.)
             } else {
-                (space::GUTTER, space::LARGE, space::PAGE, scaled_font(400.))
+                scaled_font(320.)
             };
-            Styles::new().h(height.max(min)).px(x).py(y).gap(gap)
+            Styles::new().h(height.max(min))
         });
         scroll(cx.state(0.))
             .id("programs-workspace")
@@ -888,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_arm_cannot_cross_an_identity_change() {
+    fn unsigned_consent_cannot_cross_an_identity_change() {
         let one = entry("one");
         assert!(!has_vendor_command(&one));
         let valid = InstallEntry {
@@ -911,6 +798,7 @@ mod tests {
         let fresh = initial_state(InventoryViewState::default());
         assert_eq!(fresh.sort_column, InventoryColumn::Size);
         assert_eq!(fresh.group_mode, InventoryGroupMode::None);
+        assert_eq!(fresh.view_mode, InventoryViewMode::Icons);
         let saved = InventoryViewState {
             include_hidden: true,
             ..Default::default()

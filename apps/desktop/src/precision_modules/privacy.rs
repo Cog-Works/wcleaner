@@ -1,7 +1,7 @@
 //! The platter and rows select a review set. The existing browser executor
 //! authorizes exactly one profile/category, never the whole visual selection.
 //! Leave further decisions to a fresh inventory after that operation.
-use super::clean::{RESULT_LIMIT, file_results, marker, selected_at, selection_row};
+use super::clean::{RESULT_LIMIT, fresh_marker, selected_at, selection_row};
 use super::*;
 use std::{
     cell::Cell,
@@ -215,7 +215,7 @@ impl Picker {
             .on_click(move || change.toggle(index))
             .child(switch(
                 move || selected_at(&state, index),
-                move |yes, _| marker(yes, enabled),
+                fresh_marker(enabled),
             ))
             .child(glyph_tile("globe", index, 44.).when_container(narrow(580.), |s| s.hidden()))
             .child(identity().child(title(name)).child(
@@ -278,7 +278,7 @@ impl Picker {
                 .map(|i| self.selectable(i))
                 .collect()
         };
-        let rows = rows
+        let rows: Vec<_> = rows
             .into_iter()
             .map(|v| column().w_full().child(v).child(line()))
             .collect();
@@ -313,7 +313,13 @@ impl Picker {
                     ),
             )
             .child(line())
-            .child(file_results(rows, language, query))
+            .child(if rows.is_empty() {
+                records(rows, query, language)
+            } else {
+                // At most a few rows per profile. The page scrolls, so a
+                // second scroll area here only hid some of them.
+                column().w_full().children_vec(rows)
+            })
             .child(notice("shield-check", c.safe, hint))
     }
 
@@ -456,6 +462,7 @@ pub(crate) fn browser_privacy_list(
                 crate::motion::platter(
                     diameter,
                     sizes.clone(),
+                    (0..sizes.len()).collect(),
                     selected.clone(),
                     &dial_label,
                     Some(toggle.clone()),
@@ -489,17 +496,12 @@ pub(crate) fn browser_privacy_list(
             move |yes, _| picker.footer(yes),
         ));
         page(
-            copy(language, "Browser Cleaner", "Browser-Bereinigung"),
             copy(
                 language,
                 "Choose which browser data to clear in each profile.",
                 "Wählen Sie pro Profil aus, welche Browserdaten gelöscht werden sollen.",
             ),
-            Some(refresh_control(
-                &exec,
-                language,
-                copy(language, "Scan again", "Erneut scannen"),
-            )),
+            None,
             offset,
             content,
         )

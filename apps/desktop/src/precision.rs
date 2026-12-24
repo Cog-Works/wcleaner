@@ -1,10 +1,16 @@
 //! Precision's shared design system. Views use logical points, not physical
 //! pixels. Type scales independently; hairlines, glyphs and corner radii are
 //! geometry, not spacing. The painter never reads the user's filesystem.
+mod backdrop;
 mod icons;
+mod launcher;
 mod shell;
-pub(super) use shell::{Shell, ViewRef, active_label, module_label, precision_shell, work_area};
-pub(super) use wcleaner_core::settings::{DiskPattern as PatternMode, DiskSurface as Pattern};
+pub(super) use launcher::{Action, palette as action_palette};
+pub(super) use shell::{
+    Feedback, Shell, ViewRef, action_bar, active_label, bar_button, module_label, module_name,
+    place, precision_shell, work_area,
+};
+pub(super) use wcleaner_core::settings::DiskPattern as PatternMode;
 
 use super::scaled_font;
 use std::{
@@ -12,8 +18,11 @@ use std::{
     collections::HashMap,
     sync::Arc,
 };
-use wcleaner_core::settings::{AccentColor, Theme};
-use zgx::{compose::prelude::*, scene::Insets};
+use wcleaner_core::settings::{AccentColor, DiskSurface, Theme, UiSettings};
+use zgx::{
+    compose::prelude::*,
+    scene::{Color, Insets},
+};
 
 /// The actual client area, in points. Edge-to-edge drawers must follow
 /// the current window rather than ZGX's inset dialog defaults.
@@ -38,10 +47,47 @@ pub(super) mod space {
     pub const LARGE: f32 = 8. * UNIT; // separated regions
 }
 
+/// How surfaces are drawn: the storage map's texture, and whether the floating
+/// panels are frosted glass. It travels with the theme and the accent, so
+/// every view that follows those follows this too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pattern {
+    pub mode: PatternMode,
+    pub intensity: u8,
+    pub glass: bool,
+}
+
+impl Pattern {
+    /// Opaque. The saved settings decide whether the glass is on.
+    pub const INITIAL: Self = Self {
+        mode: DiskSurface::INITIAL.mode,
+        intensity: DiskSurface::INITIAL.intensity,
+        glass: false,
+    };
+}
+
+impl Default for Pattern {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+impl From<&UiSettings> for Pattern {
+    fn from(settings: &UiSettings) -> Self {
+        Self {
+            mode: settings.disk_surface.mode,
+            intensity: settings.disk_surface.intensity,
+            glass: settings.frosted_glass,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Colors {
     pub canvas: u32,
     pub sidebar: u32,
+    /// The floating panel, tabs and action bar over the backdrop.
+    pub panel: u32,
     pub surface: u32,
     pub elevated: u32,
     pub hover: u32,
@@ -80,6 +126,44 @@ impl Colors {
             self.canvas
         }
     }
+    /// What a floating panel is painted with. On glass the blurred backdrop
+    /// shows through, but never so much that text loses its contrast.
+    pub fn plate(self, glass: bool) -> Color {
+        if !glass || self.contrast() {
+            return rgb(self.panel);
+        }
+        rgba((self.panel << 8) | 0xb8)
+    }
+    /// The rim of a floating panel. Glass catches the light at its edge.
+    pub fn rim(self, glass: bool) -> Color {
+        if glass && !self.contrast() && !self.is_light() {
+            rgba(0xffffff26)
+        } else {
+            rgb(self.border)
+        }
+    }
+    /// A fill on such a panel. On glass it lightens or darkens what is there,
+    /// where an opaque color would cover the glass again. Menus and dialogs
+    /// float over text and stay opaque.
+    pub fn fill(self, value: u32) -> Color {
+        if !pattern().glass || self.contrast() {
+            return rgb(value);
+        }
+        let light = self.is_light();
+        rgba(if value == self.panel || value == self.sidebar {
+            0
+        } else if value == self.surface {
+            if light { 0xffffff8c } else { 0xffffff0a }
+        } else if value == self.elevated {
+            if light { 0xffffff66 } else { 0xffffff12 }
+        } else if value == self.hover {
+            if light { 0x00000012 } else { 0xffffff17 }
+        } else if value == self.selected {
+            if light { 0x00000024 } else { 0xffffff26 }
+        } else {
+            (value << 8) | 0xff
+        })
+    }
     pub fn accent_hover(self) -> u32 {
         // Light-mode white text needs a darker hover fill; dark-mode text
         // needs the opposite. Don't change the text's brightness with it.
@@ -93,19 +177,21 @@ impl Colors {
     }
 }
 
-// Sweep: semantic names mirror the Pen variables. Do not reuse the
+// Hover, selection and lines are neutral grays: only the accent and the states
+// have a hue. Semantic names mirror the Pen variables. Do not reuse the
 // warm action colour for warnings or for irreversible confirmation.
 const DARK: Colors = Colors {
     canvas: 0x101115,
     sidebar: 0x17181e,
+    panel: 0x17181e,
     surface: 0x1b1c23,
-    elevated: 0x24262e,
-    hover: 0x272930,
+    elevated: 0x262628,
+    hover: 0x2a2a2c,
     active: 0x392822,
-    border: 0x303139,
-    strong: 0x43454f,
-    soft: 0x272930,
-    selected: 0x34353f,
+    border: 0x323234,
+    strong: 0x48484b,
+    soft: 0x29292b,
+    selected: 0x3a3a3d,
     primary: 0xf4f4f7,
     secondary: 0xb6b7c2,
     muted: 0x9496a5,
@@ -123,15 +209,16 @@ const DARK: Colors = Colors {
 };
 const LIGHT: Colors = Colors {
     canvas: 0xedf1f6,
-    sidebar: 0xe3e9f1,
+    sidebar: 0xf0f0f2,
+    panel: 0xf8f8f9,
     surface: 0xffffff,
-    elevated: 0xf6f8fb,
-    hover: 0xdce4ef,
+    elevated: 0xebebed,
+    hover: 0xe2e2e4,
     active: 0xffe3d5,
-    border: 0xbcc8d8,
-    strong: 0x8796ab,
-    soft: 0xcfd9e5,
-    selected: 0xc8d4e3,
+    border: 0xc3c3c7,
+    strong: 0x8f8f95,
+    soft: 0xdbdbde,
+    selected: 0xd3d3d6,
     peach: 0x984516,
     lavender: 0x7043bd,
     blue: 0x345abf,
@@ -150,6 +237,7 @@ const LIGHT: Colors = Colors {
 const CONTRAST: Colors = Colors {
     canvas: 0x000000,
     sidebar: 0x000000,
+    panel: 0x000000,
     surface: 0x0a0a0a,
     elevated: 0x141414,
     hover: 0x222222,
@@ -225,32 +313,85 @@ pub(super) fn colors() -> Colors {
     APPEARANCE.get().0
 }
 
+/// The icon, the elements of it to draw, and the color.
+type Artwork = (&'static str, u16, u32);
+
 thread_local! {
     // SvgData carries a unique source identity; reusing the same parsed
     // source lets ZGX's raster cache share pixels across every mount.
-    static ICON_CACHE: RefCell<HashMap<(&'static str, u32), Arc<SvgData>>> =
+    static ICON_CACHE: RefCell<HashMap<Artwork, Arc<SvgData>>> =
         RefCell::new(HashMap::new());
 }
 
+/// An icon in a button moves when the pointer reaches the button, see
+/// `motion/lively.rs`.
 pub(super) fn icon(name: &str, color: u32, size: f32) -> View {
     let geometry = icons::geometry(name);
-    let data = ICON_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some(existing) = cache.get(&(geometry, color)) {
-            return Arc::clone(existing);
-        }
-        let xml = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#{color:06x}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{geometry}</svg>"##
-        );
-        let data = Arc::new(SvgData::new(xml.into_bytes()).expect("built-in Lucide icon"));
-        cache.insert((geometry, color), Arc::clone(&data));
-        data
-    });
-    svg("", data)
+    let face = div()
         .size(size, size)
         .shrink_0()
         .pointer_events(false)
-        .accessible_hidden()
+        .accessible_hidden();
+    let layer = |elements: u16| {
+        svg("", artwork(geometry, elements, color))
+            .absolute()
+            .top(0.)
+            .left(0.)
+            .size(size, size)
+            .pointer_events(false)
+            .accessible_hidden()
+    };
+    let Some((phase, mount)) = crate::motion::lively::playing() else {
+        return face.relative().child(layer(u16::MAX));
+    };
+    let mut face = face.relative().on_mount(mount);
+    let parts = crate::motion::lively::parts(name);
+    let moving = parts
+        .iter()
+        .flat_map(|part| part.elements)
+        .fold(0_u16, |mask, element| mask | 1 << element);
+    if elements(geometry).count() > moving.count_ones() as usize {
+        face = face.child(layer(!moving));
+    }
+    for part in parts {
+        let mask = part.elements.iter().fold(0, |mask, at| mask | 1 << at);
+        let (phase, at) = (phase.clone(), part.at);
+        face = face.child(layer(mask).reactive_style(move || {
+            let t = phase.get();
+            if t > 0. {
+                at(t, size / 24.)
+            } else {
+                Styles::new()
+            }
+        }));
+    }
+    face
+}
+
+/// The elements of a Lucide icon, in the order they are drawn.
+fn elements(geometry: &'static str) -> impl Iterator<Item = &'static str> {
+    geometry.split_inclusive("/>")
+}
+
+/// `chosen` has a bit for every element to draw.
+fn artwork(geometry: &'static str, chosen: u16, color: u32) -> Arc<SvgData> {
+    ICON_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(existing) = cache.get(&(geometry, chosen, color)) {
+            return Arc::clone(existing);
+        }
+        let drawn: String = elements(geometry)
+            .enumerate()
+            .filter(|(at, _)| chosen & 1 << (*at).min(15) != 0)
+            .map(|(_, element)| element)
+            .collect();
+        let xml = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#{color:06x}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{drawn}</svg>"##
+        );
+        let data = Arc::new(SvgData::new(xml.into_bytes()).expect("built-in Lucide icon"));
+        cache.insert((geometry, chosen, color), Arc::clone(&data));
+        data
+    })
 }
 
 /// Titles follow the same live interface-font preference as body text.
@@ -285,7 +426,7 @@ pub(super) fn control(label: impl Into<String>, accent: bool) -> View {
     let edge = if accent { c.accent } else { c.border };
     let bg = if accent { c.accent } else { c.elevated };
     let fg = if accent { c.on_accent() } else { c.primary };
-    button()
+    let face = button()
         .flex_row()
         .items_center()
         .justify_center()
@@ -293,7 +434,7 @@ pub(super) fn control(label: impl Into<String>, accent: bool) -> View {
         .min_h(scaled_font(32.).max(40.))
         .px(space::PANEL)
         .py(space::TIGHT)
-        .bg(rgb(bg))
+        .bg(c.fill(bg))
         .text_color(rgb(fg))
         .font_weight(600)
         .text_size(scaled_font(14.))
@@ -305,16 +446,17 @@ pub(super) fn control(label: impl Into<String>, accent: bool) -> View {
                 s.bg(rgb(c.accent_hover()))
                     .border_color(rgb(c.accent_hover()))
             } else {
-                s.bg(rgb(c.hover)).border_color(rgb(c.strong))
+                s.bg(c.fill(c.hover)).border_color(rgb(c.strong))
             }
         })
-        .active(move |s| s.bg(rgb(if accent { c.accent_hover() } else { c.selected })))
+        .active(move |s| s.bg(c.fill(if accent { c.accent_hover() } else { c.selected })))
         .focus(move |s| {
             s.outline(2., rgb(if accent { fg } else { c.accent }))
                 .outline_offset(-2.)
         })
         .disabled_style(|s| s.opacity(0.58))
-        .accessible_label(label)
+        .accessible_label(label);
+    crate::motion::press(face)
 }
 
 /// Irreversible confirmations have a stable warning color. An appearance
@@ -390,6 +532,23 @@ pub(super) fn phrase<'a>(language: &str, en: &'a str, de: &'a str) -> &'a str {
 }
 
 #[cfg(test)]
+pub(crate) fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let light = |value: u32| {
+        let linear = |shift: u32| {
+            let s = f64::from((value >> shift) & 0xff) / 255.;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -413,20 +572,47 @@ mod tests {
         }
     }
 
-    fn contrast_ratio(a: u32, b: u32) -> f64 {
-        let light = |value: u32| {
-            let linear = |shift: u32| {
-                let s = f64::from((value >> shift) & 0xff) / 255.;
-                if s <= 0.04045 {
-                    s / 12.92
-                } else {
-                    ((s + 0.055) / 1.055).powf(2.4)
+    #[test]
+    fn icons_keep_every_element_when_a_part_of_them_moves() {
+        for name in [
+            "trash-2",
+            "globe",
+            "puzzle",
+            "blocks",
+            "crosshair",
+            "layout-grid",
+            "zap",
+            "wrench",
+            "scan-line",
+            "archive-restore",
+            "history",
+            "settings",
+            "house",
+            "refresh-cw",
+            "circle-question-mark",
+            "download",
+            "sparkles",
+            "file-cog",
+        ] {
+            let drawn = elements(icons::geometry(name)).collect::<Vec<_>>();
+            assert!(drawn.len() <= 12, "{name}");
+            assert!(
+                drawn
+                    .iter()
+                    .all(|e| e.trim_start().starts_with('<') && e.ends_with("/>"))
+            );
+            let mut moving: Vec<usize> = Vec::new();
+            for part in crate::motion::lively::parts(name) {
+                if part.elements.len() < 12 {
+                    assert!(part.elements.iter().all(|at| *at < drawn.len()), "{name}");
                 }
-            };
-            0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
-        };
-        let (a, b) = (light(a), light(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+                moving.extend(part.elements);
+            }
+            let count = moving.len();
+            moving.sort_unstable();
+            moving.dedup();
+            assert_eq!(moving.len(), count, "{name} draws an element twice");
+        }
     }
 
     #[test]
@@ -450,11 +636,17 @@ mod tests {
                 check(c.accent, c.selected, 3.);
                 check(c.accent, c.accent_soft, 4.5);
                 for fill in [
-                    c.canvas, c.surface, c.elevated, c.sidebar, c.hover, c.active, c.selected,
+                    c.canvas, c.panel, c.surface, c.elevated, c.sidebar, c.hover, c.active,
+                    c.selected,
                 ] {
                     check(c.primary, fill, 4.5);
                     check(c.secondary, fill, 4.5);
                     check(c.muted, fill, 3.);
+                }
+                // Highlights are gray, whatever the accent is.
+                for fill in [c.hover, c.selected] {
+                    let [r, g, b] = [16, 8, 0].map(|shift| (fill >> shift) & 0xff);
+                    assert!(r.max(g).max(b) - r.min(g).min(b) <= 4, "{fill:06x}");
                 }
                 assert_eq!(
                     [c.safe, c.caution, c.danger],
@@ -469,6 +661,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn text_stays_readable_on_glass_over_the_brightest_part_of_the_sunrise() {
+        // The undiluted inks of the backdrop; a real blur mixes in the canvas.
+        for (theme, inks) in [
+            (Theme::Dark, [0x101115, 0xf2662c, 0xffa26e]),
+            (Theme::Light, [0xedf1f6, 0xffb48c, 0xff8450]),
+        ] {
+            let c = palette(theme, AccentColor::Orange);
+            let tint = c.plate(true);
+            let alpha = f32::from(tint.3) / 255.;
+            assert!(alpha < 1.);
+            for ink in inks {
+                let mix = |shift: u32| {
+                    let over = ((c.panel >> shift) & 0xff) as f32;
+                    let under = ((ink >> shift) & 0xff) as f32;
+                    ((over * alpha + under * (1. - alpha)).round() as u32) << shift
+                };
+                let seen = mix(16) | mix(8) | mix(0);
+                assert!(contrast_ratio(c.primary, seen) >= 7., "{seen:06x}");
+                assert!(contrast_ratio(c.secondary, seen) >= 4.5, "{seen:06x}");
+                assert!(contrast_ratio(c.muted, seen) >= 3., "{seen:06x}");
+                assert!(contrast_ratio(c.accent, seen) >= 3., "{seen:06x}");
+            }
+        }
+        let c = palette(Theme::HighContrast, AccentColor::Orange);
+        assert_eq!(c.plate(true), rgb(c.panel));
     }
 
     #[test]

@@ -680,6 +680,12 @@ fn package_snapshot_from_winrt(
             .Name()
             .map(|value| value.to_string_lossy())
             .unwrap_or_default(),
+        display_name: package
+            .DisplayName()
+            .map(|value| value.to_string_lossy())
+            .ok()
+            .filter(|name| !name.starts_with("ms-resource:"))
+            .unwrap_or_default(),
         package_full_name,
         version,
         publisher: id
