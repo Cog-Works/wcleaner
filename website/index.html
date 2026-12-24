@@ -3,101 +3,125 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#09090a">
+  <meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme:light)">
+  <meta name="theme-color" content="#101115" media="(prefers-color-scheme:dark)">
   <title>WCleaner — Free Windows Uninstaller &amp; Cleanup Tool</title>
   <meta name="description" content="Free, open-source Windows uninstaller and cleanup tool. Review installed apps, find leftover files, scan temporary folders offline, and approve changes first.">
   <meta name="robots" content="index,follow,max-image-preview:large">
-  <link rel="canonical" href="https://suryavamsi6.github.io/wcleaner/">
+  <link rel="canonical" href="https://cog-works.github.io/wcleaner/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="WCleaner">
   <meta property="og:locale" content="en_US">
-  <meta property="og:url" content="https://suryavamsi6.github.io/wcleaner/">
+  <meta property="og:url" content="https://cog-works.github.io/wcleaner/">
   <meta property="og:title" content="WCleaner — Free Windows Uninstaller &amp; Cleanup Tool">
   <meta property="og:description" content="Free, open-source Windows uninstaller and cleanup tool. Review installed apps, find leftover files, scan temporary folders offline, and approve changes first.">
-  <meta property="og:image" content="https://suryavamsi6.github.io/wcleaner/design/assets/junk-files.png">
-  <meta property="og:image:width" content="1440">
-  <meta property="og:image:height" content="900">
-  <meta property="og:image:alt" content="WCleaner Junk Files screen showing selected temporary files and space available to reclaim.">
+  <meta property="og:image" content="https://cog-works.github.io/wcleaner/assets/social.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="See it before you clean it. WCleaner, over an orange sunrise drawn in small dots.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="WCleaner — Free Windows Uninstaller &amp; Cleanup Tool">
   <meta name="twitter:description" content="Free, open-source Windows uninstaller and cleanup tool. Review installed apps, find leftover files, scan temporary folders offline, and approve changes first.">
-  <meta name="twitter:image" content="https://suryavamsi6.github.io/wcleaner/design/assets/junk-files.png">
+  <meta name="twitter:image" content="https://cog-works.github.io/wcleaner/assets/social.jpg">
   <link rel="icon" type="image/svg+xml" href="../apps/desktop/src/precision/sweep.svg">
+  <script>
+    // Before the first paint, so a saved theme never flashes.
+    try {
+      const theme = localStorage.getItem('theme');
+      if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+    } catch {}
+  </script>
+  <link rel="preload" as="font" type="font/ttf" href="../apps/desktop/src/precision/fonts/Geist.ttf" crossorigin>
   <link rel="stylesheet" href="site.css">
-  <script src="launch.js" defer></script>
+  <script src="site.js" type="module"></script>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@graph": [
       {
         "@type": "Organization",
-        "@id": "https://suryavamsi6.github.io/wcleaner/#organization",
+        "@id": "https://cog-works.github.io/wcleaner/#organization",
         "name": "WCleaner",
-        "url": "https://suryavamsi6.github.io/wcleaner/",
+        "url": "https://cog-works.github.io/wcleaner/",
         "logo": {
           "@type": "ImageObject",
-          "url": "https://suryavamsi6.github.io/wcleaner/apps/desktop/src/precision/sweep.svg"
+          "url": "https://cog-works.github.io/wcleaner/apps/desktop/src/precision/sweep.svg"
         },
         "description": "WCleaner is a free, open-source Windows uninstaller and cleanup tool.",
         "sameAs": [
-          "https://github.com/suryavamsi6/wcleaner"
+          "https://github.com/Cog-Works/wcleaner"
         ]
       },
       {
         "@type": "WebSite",
-        "@id": "https://suryavamsi6.github.io/wcleaner/#website",
-        "url": "https://suryavamsi6.github.io/wcleaner/",
+        "@id": "https://cog-works.github.io/wcleaner/#website",
+        "url": "https://cog-works.github.io/wcleaner/",
         "name": "WCleaner",
         "description": "Free, open-source Windows uninstaller and cleanup tool.",
         "inLanguage": "en",
-        "publisher": {"@id": "https://suryavamsi6.github.io/wcleaner/#organization"}
+        "publisher": {
+          "@id": "https://cog-works.github.io/wcleaner/#organization"
+        }
       },
       {
         "@type": "SoftwareApplication",
-        "@id": "https://suryavamsi6.github.io/wcleaner/#software",
+        "@id": "https://cog-works.github.io/wcleaner/#software",
         "name": "WCleaner",
-        "url": "https://suryavamsi6.github.io/wcleaner/",
+        "url": "https://cog-works.github.io/wcleaner/",
         "description": "Free, open-source Windows uninstaller and cleanup tool for reviewing installed apps, finding leftover files, and previewing temporary files offline.",
         "applicationCategory": "UtilitiesApplication",
         "applicationSubCategory": "Uninstaller & Cleanup",
         "operatingSystem": "Windows x64",
-        "softwareVersion": "1.2.8",
+        "softwareVersion": "1.2.7",
         "isAccessibleForFree": true,
-        "license": "https://github.com/suryavamsi6/wcleaner/blob/main/LICENSE",
-        "downloadUrl": "https://github.com/suryavamsi6/wcleaner/releases",
-        "image": "https://suryavamsi6.github.io/wcleaner/design/assets/junk-files.png",
-        "screenshot": "https://suryavamsi6.github.io/wcleaner/design/assets/junk-files.png",
-        "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
-        "publisher": {"@id": "https://suryavamsi6.github.io/wcleaner/#organization"}
+        "license": "https://github.com/Cog-Works/wcleaner/blob/main/LICENSE",
+        "downloadUrl": "https://github.com/Cog-Works/wcleaner/releases",
+        "image": "https://cog-works.github.io/wcleaner/assets/social.jpg",
+        "screenshot": "https://cog-works.github.io/wcleaner/assets/junk-files-dark.webp",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "publisher": {
+          "@id": "https://cog-works.github.io/wcleaner/#organization"
+        }
       },
       {
         "@type": "FAQPage",
-        "@id": "https://suryavamsi6.github.io/wcleaner/#faq",
+        "@id": "https://cog-works.github.io/wcleaner/#faq",
         "mainEntity": [
           {
             "@type": "Question",
             "name": "Is WCleaner free?",
-            "acceptedAnswer": {"@type": "Answer", "text": "Yes. WCleaner is open source under the MIT license. You don’t need an account or a subscription to use the app."}
-          },
-          {
-            "@type": "Question",
-            "name": "What can I use WCleaner for every day?",
-            "acceptedAnswer": {"@type": "Answer", "text": "Check which apps are installed, find leftovers, and see how much space temporary files take up. You can review the results without deleting anything."}
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. WCleaner is open source under the MIT license. You don’t need an account or a subscription to use the app."
+            }
           },
           {
             "@type": "Question",
             "name": "Does a scan change anything on my PC?",
-            "acceptedAnswer": {"@type": "Answer", "text": "No. Scans are read-only. Selecting an app for review doesn’t uninstall it, and leftover cleanup requires separate approval."}
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Scans are read-only. Selecting an app for review doesn’t uninstall it, and leftover cleanup requires separate approval."
+            }
           },
           {
             "@type": "Question",
             "name": "Can I undo an uninstall?",
-            "acceptedAnswer": {"@type": "Answer", "text": "Restoring backed-up leftovers won’t reinstall an app. You’ll need the original installer for that."}
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Restoring backed-up leftovers won’t reinstall an app. You’ll need the original installer for that."
+            }
           },
           {
             "@type": "Question",
-            "name": "Can WCleaner help remove leftover files after an uninstall?",
-            "acceptedAnswer": {"@type": "Answer", "text": "Yes. WCleaner scans for files and registry entries apps leave behind, then shows them for review before any approved cleanup. Restoring backed-up leftovers does not reinstall the removed app."}
+            "name": "Which file do I download?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Open the newest release on GitHub, expand Assets and choose the file ending in Setup-x64-UNSIGNED.exe. Compare its SHA-256 hash with SHA256SUMS.txt to check the file, and keep Windows security protections turned on."
+            }
           }
         ]
       }
@@ -106,71 +130,262 @@
   </script>
 </head>
 <body id="top">
-  <header>
-    <a class="brand" href="#top"><img src="../apps/desktop/src/precision/sweep.svg" alt="">WCleaner</a>
+  <svg hidden>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6"/><path d="M14 11v6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></symbol>
+    <symbol id="i-puzzle" viewBox="0 0 24 24"><path d="M19.4 7.9a1 1 0 0 0 .3.8l1.6 1.6a2.4 2.4 0 0 1 0 3.4l-1.6 1.6a1 1 0 0 1-.9.3c-.5-.1-.8-.5-1-1a2.5 2.5 0 1 0-3.2 3.3c.5.1.9.4 1 .9a1 1 0 0 1-.3.8l-1.6 1.6a2.4 2.4 0 0 1-3.4 0l-1.6-1.5a1 1 0 0 0-.9-.3c-.5.1-.8.5-1 1a2.5 2.5 0 1 1-3.2-3.3c.5-.1.9-.4 1-.9a1 1 0 0 0-.3-.8l-1.6-1.6a2.4 2.4 0 0 1 0-3.4L4.2 8.7a1 1 0 0 1 .9-.3c.5.1.8.5 1 1a2.5 2.5 0 1 0 3.2-3.3c-.5-.1-.9-.4-1-.9a1 1 0 0 1 .3-.8l1.6-1.6a2.4 2.4 0 0 1 3.4 0L15.3 4.4a1 1 0 0 0 .8.3c.5-.1.8-.5 1-1a2.5 2.5 0 1 1 3.2 3.3c-.5.1-.9.4-.9.9Z"/></symbol>
+    <symbol id="i-blocks" viewBox="0 0 24 24"><rect width="7" height="7" x="14" y="3" rx="1"/><path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"/></symbol>
+    <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M22 12h-4"/><path d="M6 12H2"/><path d="M12 6V2"/><path d="M12 22v-4"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.8-1.6l9.9-10.2a.5.5 0 0 1 .9.5L12 8.7a1 1 0 0 0 .9 1.3h7a1 1 0 0 1 .8 1.6l-9.9 10.2a.5.5 0 0 1-.9-.5l2-6a1 1 0 0 0-.9-1.3Z"/></symbol>
+    <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9Z"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.7 2.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="i-registry" viewBox="0 0 24 24"><path d="M10 2v2"/><path d="M14 2v2"/><rect width="16" height="16" x="4" y="4" rx="2"/><path d="M8 12h8"/><path d="M8 16h5"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+    <symbol id="i-tag" viewBox="0 0 24 24"><path d="M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></symbol>
+  </svg>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="bar wrap">
+    <a class="brand" href="#top">
+      <svg viewBox="0 0 40 40" aria-hidden="true"><g transform="translate(1 1)"><path d="M25.65 2.85c-14.25 0-24.7 8.55-24.7 19 0 8.55 6.65 15.2 16.15 15.2 9.5 0 17.1-6.65 19-17.1-5.7 7.6-14.25 11.4-22.8 9.5-7.6-1.9-5.7-15.2 12.35-26.6z" fill="#ff7443"/><path d="M11.4 27.55c8.55 2.85 19.95-3.8 23.75-12.35-6.65 4.75-15.2 7.6-23.75 12.35z" fill="#ff8c53"/><path d="M10.45 25.65c-.95-7.6 5.7-16.15 12.35-18.05-3.8 4.75-5.7 12.35-12.35 18.05z" fill="#ffb37c"/><path d="M29.45 0c.855 6.175 2.375 7.79 8.55 8.55-6.175 .95-7.6 2.375-8.55 8.55-.95-6.175-2.375-7.6-8.55-8.55 6.175-.76 7.6-2.375 8.55-8.55z" class="spark"/></g></svg>
+      WCleaner
+    </a>
     <nav aria-label="Main">
-      <a href="#features">Features</a>
-      <button data-launch>Launch video</button>
-      <a href="#faq">FAQ</a>
-      <a href="https://github.com/suryavamsi6/wcleaner">GitHub <img class="external" src="../design/assets/external.svg" alt=""></a>
+      <a class="button small ghost" href="#how">How it works</a>
+      <a class="button small ghost" href="#keyboard">Keyboard</a>
+      <a class="button small ghost" href="#tools">Tools</a>
+      <a class="button small ghost" href="#changelog">Changelog</a>
+      <a class="button small ghost" href="https://github.com/Cog-Works/wcleaner">GitHub</a>
     </nav>
-    <a class="pill small" href="https://github.com/suryavamsi6/wcleaner/releases"><img src="../design/assets/download.svg" alt="">Download</a>
+    <div class="bar-end">
+      <button id="theme" class="button square outline" type="button" aria-label="Switch theme" hidden><svg class="icon in-dark" aria-hidden="true"><use href="#i-sun"/></svg><svg class="icon in-light" aria-hidden="true"><use href="#i-moon"/></svg></button>
+      <a class="button small primary" href="#download">Download</a>
+    </div>
   </header>
-  <main>
-    <section class="hero" aria-labelledby="title">
-      <h1 id="title">Windows, minus <span>the clutter.</span></h1>
-      <p>WCleaner is a free, open-source Windows uninstaller and cleanup tool. Review installed apps, find leftover files, and approve every change before it happens — offline, right on your PC.</p>
-      <div class="actions">
-        <a href="https://github.com/suryavamsi6/wcleaner/releases" class="pill primary"><img src="../design/assets/windows.svg" alt="">Download for Windows</a>
-        <button class="pill watch" data-launch><img src="../design/assets/play.svg" alt="">Watch launch video</button>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="art"></div>
+      <div class="wrap">
+        <div class="hero-copy">
+          <h1 id="hero-title">See it before you clean it.</h1>
+          <p>WCleaner is a free, open-source uninstaller and cleanup tool for Windows. It finds what apps leave behind, shows you every file, and waits for your approval.</p>
+          <div class="actions">
+            <a class="button solid" href="#download"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Download for Windows</a>
+            <a class="button outline" href="#how">See how it works</a>
+          </div>
+          <p class="note">Windows x64. Works offline, no account needed.</p>
+        </div>
+        <div class="window">
+          <img class="in-dark" src="assets/junk-files-dark.webp" width="1440" height="900" loading="lazy" alt="WCleaner on its Junk Files screen, with 16 temporary files selected and 21.0 MiB ready to review">
+          <img class="in-light" src="assets/junk-files-light.webp" width="1440" height="900" loading="lazy" alt="WCleaner on its Junk Files screen, with 16 temporary files selected and 21.0 MiB ready to review">
+        </div>
       </div>
-      <small>Windows x64 <b>·</b> Free and open source</small>
     </section>
-    <figure class="preview">
-      <img id="junk-files" src="../design/assets/junk-files.png" width="1440" height="900" fetchpriority="high" alt="WCleaner’s Junk Files screen showing 16 selected temporary files and 21.0 MiB available to reclaim before cleanup.">
-    </figure>
-    <section id="features" class="columns" aria-label="Features">
-      <article><img src="../design/assets/app-review.svg" alt=""><h2>Find app leftovers</h2><p>See the files and registry entries an app left behind. Decide which ones to keep.</p></article>
-      <article><img src="../design/assets/file-check.svg" alt=""><h2>Review before cleanup</h2><p>Check the size and path of each temporary file before you approve a cleanup plan.</p></article>
-      <article><img src="../design/assets/offline.svg" alt=""><h2>Keep your data local</h2><p>Scan without an internet connection. Your app list and cleanup history stay on your PC.</p></article>
+
+    <section class="section wrap" id="how" aria-labelledby="how-title">
+      <h2 class="title" id="how-title">Nothing goes until you say so. <span>Try it below with example files.</span></h2>
+      <div class="cells">
+        <article class="cell">
+          <div class="demo">
+            <div class="demo-head"><h3>Leftovers from Example App</h3><span class="number">4 found</span></div>
+            <button class="item" type="button" role="checkbox" aria-checked="true" data-item="cache" data-mib="18.2"><span class="box"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></span><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span class="path">%LocalAppData%\ExampleApp\Cache</span><span class="number">18.2 MiB</span></button>
+            <button class="item" type="button" role="checkbox" aria-checked="true" data-item="logs" data-mib="4.6"><span class="box"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></span><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span class="path">%AppData%\ExampleApp\Logs</span><span class="number">4.6 MiB</span></button>
+            <button class="item" type="button" role="checkbox" aria-checked="true" data-item="registry" data-mib="0"><span class="box"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></span><svg class="icon" aria-hidden="true"><use href="#i-registry"/></svg><span class="path">HKCU\Software\ExampleApp</span><span class="number">Registry key</span></button>
+            <div class="item protected"><span class="box"></span><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span class="path">%CommonProgramFiles%\SharedRuntime</span><span class="number">Shared, protected</span></div>
+            <div class="demo-foot" id="selected">3 items selected, 22.8 MiB</div>
+          </div>
+          <p class="caption"><b>Find what stayed behind.</b> See the exact folders and registry keys an app left on your PC. Shared items are protected.</p>
+        </article>
+        <article class="cell narrow">
+          <div class="demo plan">
+            <h3 id="plan-title">Review 3 items</h3>
+            <p id="plan-text">Approving does not remove anything. Changing the selection cancels an approval.</p>
+            <div class="plan-action"><button class="button small primary" id="plan-next" type="button">Approve plan</button><kbd>Ctrl Enter</kbd></div>
+          </div>
+          <p class="caption"><b>Approve the plan.</b> Selecting, approving and applying are three separate steps, so a single click never cleans anything.</p>
+        </article>
+        <article class="cell narrow">
+          <div class="demo">
+            <div class="demo-head"><h3>Quarantine</h3><button class="button small outline" id="restore" type="button" disabled>Restore</button></div>
+            <ul class="quarantine">
+              <li data-stored="cache"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span class="path">%LocalAppData%\ExampleApp\Cache</span><span class="number">Waiting</span></li>
+              <li data-stored="logs"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span class="path">%AppData%\ExampleApp\Logs</span><span class="number">Waiting</span></li>
+              <li data-stored="registry"><svg class="icon" aria-hidden="true"><use href="#i-registry"/></svg><span class="path">HKCU\Software\ExampleApp</span><span class="number">Waiting</span></li>
+            </ul>
+          </div>
+          <p class="caption"><b>Change your mind.</b> Cleaned files move to quarantine with a verified backup, ready to restore.</p>
+        </article>
+        <article class="cell">
+          <div class="demo">
+            <div class="demo-head"><h3>Operation History</h3></div>
+            <ol class="history" id="history" aria-live="polite">
+              <li><span>Scan finished</span><span class="number">4 items found</span></li>
+              <li><span>Ownership checked</span><span class="number">1 item protected</span></li>
+            </ol>
+          </div>
+          <p class="caption"><b>Keep the record.</b> Every step is written to a journal on your PC, so an interrupted cleanup can recover after a restart.</p>
+        </article>
+      </div>
     </section>
-    <button class="poster" data-launch>
-      <img src="../apps/desktop/src/precision/sweep.svg" class="emblem" alt="">
-      <strong>Meet WCleaner.</strong>
-      <span><i><img src="../design/assets/play.svg" alt=""></i>Play launch video</span>
-    </button>
-    <section id="how-it-works" class="steps" aria-labelledby="how-title">
-      <h2 id="how-title">How WCleaner works</h2>
-      <ol>
-        <li><h3>Review installed apps</h3><p>Browse desktop programs and Microsoft Store apps in one inventory. Check names, sizes, versions, install dates and uninstall details before you act.</p></li>
-        <li><h3>Find leftovers and junk files</h3><p>Look for files and registry entries left behind by apps, and preview temporary files with their paths and sizes. Every scan is read-only.</p></li>
-        <li><h3>Approve every change</h3><p>Selected cleanup becomes a plan you approve first. Recoverable cleanup verifies backups and journals before changing anything, while irreversible actions stay separate.</p></li>
-      </ol>
+
+    <section class="section wrap" id="keyboard" aria-labelledby="keyboard-title">
+      <h2 class="title" id="keyboard-title">Hands on the keyboard. <span>Find, review and approve without reaching for the mouse.</span></h2>
+      <div class="keys">
+        <div class="shortcuts">
+          <button class="shortcut" type="button" data-keys="ctrl k" aria-pressed="true">Search WCleaner<kbd>Ctrl K</kbd></button>
+          <button class="shortcut" type="button" data-keys="ctrl 1 2 3 4 5 6 7 8 9 0" aria-pressed="false">Switch between pages<kbd>Ctrl 1 to 0</kbd></button>
+          <button class="shortcut" type="button" data-keys="f2" aria-pressed="false">Review leftovers for the selected program<kbd>F2</kbd></button>
+          <button class="shortcut" type="button" data-keys="f7" aria-pressed="false">Select or clear an item<kbd>F7</kbd></button>
+          <button class="shortcut" type="button" data-keys="f10" aria-pressed="false">Review the selected changes<kbd>F10</kbd></button>
+          <button class="shortcut" type="button" data-keys="ctrl enter" aria-pressed="false">Approve the reviewed selection<kbd>Ctrl Enter</kbd></button>
+          <button class="shortcut" type="button" data-keys="f1" aria-pressed="false">Open help, even offline<kbd>F1</kbd></button>
+          <button class="shortcut" type="button" data-keys="esc" aria-pressed="false">Go back or cancel the review<kbd>Esc</kbd></button>
+        </div>
+        <div class="keyboard" aria-hidden="true">
+          <div><span data-key="esc">Esc</span><span data-key="f1">F1</span><span data-key="f2">F2</span><span data-key="f3">F3</span><span data-key="f4">F4</span><span data-key="f5">F5</span><span data-key="f6">F6</span><span data-key="f7">F7</span><span data-key="f8">F8</span><span data-key="f9">F9</span><span data-key="f10">F10</span><span data-key="f11">F11</span><span data-key="f12">F12</span><span data-key="del" style="--w:2">Del</span></div>
+          <div><span data-key="backtick">`</span><span data-key="1">1</span><span data-key="2">2</span><span data-key="3">3</span><span data-key="4">4</span><span data-key="5">5</span><span data-key="6">6</span><span data-key="7">7</span><span data-key="8">8</span><span data-key="9">9</span><span data-key="0">0</span><span data-key="-">-</span><span data-key="=">=</span><span data-key="backspace" style="--w:2">Backspace</span></div>
+          <div><span data-key="tab" style="--w:1.5">Tab</span><span data-key="q">Q</span><span data-key="w">W</span><span data-key="e">E</span><span data-key="r">R</span><span data-key="t">T</span><span data-key="y">Y</span><span data-key="u">U</span><span data-key="i">I</span><span data-key="o">O</span><span data-key="p">P</span><span data-key="[">[</span><span data-key="]">]</span><span data-key="backslash" style="--w:1.5">\</span></div>
+          <div><span data-key="caps" style="--w:1.75">Caps</span><span data-key="a">A</span><span data-key="s">S</span><span data-key="d">D</span><span data-key="f">F</span><span data-key="g">G</span><span data-key="h">H</span><span data-key="j">J</span><span data-key="k" class="lit">K</span><span data-key="l">L</span><span data-key=";">;</span><span data-key="quote">&#x27;</span><span data-key="enter" style="--w:2.25">Enter</span></div>
+          <div><span data-key="shift" style="--w:2.25">Shift</span><span data-key="z">Z</span><span data-key="x">X</span><span data-key="c">C</span><span data-key="v">V</span><span data-key="b">B</span><span data-key="n">N</span><span data-key="m">M</span><span data-key=",">,</span><span data-key=".">.</span><span data-key="/">/</span><span data-key="shift-right" style="--w:2.75">Shift</span></div>
+          <div><span data-key="ctrl" class="lit" style="--w:1.5">Ctrl</span><span data-key="win" style="--w:1.25">Win</span><span data-key="alt" style="--w:1.25">Alt</span><span data-key="space" style="--w:6.5"></span><span data-key="alt-right" style="--w:1.25">Alt</span><span data-key="menu" style="--w:1.25">Menu</span><span data-key="ctrl-right" style="--w:2">Ctrl</span></div>
+        </div>
+      </div>
     </section>
-    <section id="faq" aria-labelledby="questions">
-      <div><h2 id="questions">Common questions</h2><a class="docs" href="https://github.com/suryavamsi6/wcleaner#readme">Read the docs <img class="external" src="../design/assets/external.svg" alt=""></a></div>
+
+    <section class="section wrap" id="tools" aria-labelledby="tools-title">
+      <h2 class="title" id="tools-title">One window for the whole job. <span>Twelve tools, all running on your own PC.</span></h2>
+      <div class="tools">
+        <div>
+          <h3>Cleanup</h3>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg><div><h4>Junk Files</h4><p>Pick temporary files by size and check every path.</p></div></div>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><div><h4>Browser Cleaner</h4><p>Clear one kind of data from one browser profile.</p></div></div>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-puzzle"/></svg><div><h4>Extensions</h4><p>Spot extensions that can read every website.</p></div></div>
+        </div>
+        <div>
+          <h3>Uninstall</h3>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-blocks"/></svg><div><h4>Programs</h4><p>Check an app’s publisher and location, then its leftovers.</p></div></div>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-crosshair"/></svg><div><h4>Hunter Mode</h4><p>Choose an open window to find the program behind it.</p></div></div>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><div><h4>Windows Apps</h4><p>Tell your own Store apps from those added to every new account.</p></div></div>
+        </div>
+        <div>
+          <h3>System</h3>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg><div><h4>Autoruns</h4><p>Stop an app opening at sign-in without uninstalling it.</p></div></div>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-wrench"/></svg><div><h4>Windows Tools</h4><p>Open built-in tools and see what access they need.</p></div></div>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-scan"/></svg><div><h4>Trace Logs</h4><p>Compare the files and registry keys an installation changed.</p></div></div>
+        </div>
+        <div>
+          <h3>Safety and audit</h3>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-archive"/></svg><div><h4>Backup Manager</h4><p>Match a verified backup to its program and restore it.</p></div></div>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg><div><h4>Operation History</h4><p>Check what finished, what was skipped and what failed.</p></div></div>
+          <div class="tool"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><div><h4>Command line</h4><p>Export your app inventory as JSON with wcleaner-cli.</p></div></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section wrap" id="changelog" aria-labelledby="changelog-title">
+      <h2 class="title" id="changelog-title">Built in the open. <span>Every commit, test and release is public.</span></h2>
+      <div class="chart">
+        <div class="chart-head">
+          <div><h3>Commits and automated tests</h3><p>Running totals, December 13 to 24, 2026</p></div>
+          <div class="legend">
+            <div class="tests"><i></i>Automated tests<b>1,186</b></div>
+            <div><i></i>Commits<b>843</b></div>
+          </div>
+        </div>
+        <!-- site.js draws the chart from this table and from the releases below it. -->
+        <div class="plot" id="plot" hidden></div>
+        <template id="tag-icon"><svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg></template>
+        <div id="totals"><table class="data">
+          <caption class="sr-only">Commits and automated tests on the main branch at the end of each day</caption>
+          <thead><tr><th scope="col">Day</th><th scope="col">Automated tests</th><th scope="col">Commits</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><time datetime="2026-12-13">Dec 13</time></th><td>248</td><td>185</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-14">Dec 14</time></th><td>514</td><td>522</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-15">Dec 15</time></th><td>732</td><td>647</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-16">Dec 16</time></th><td>901</td><td>779</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-17">Dec 17</time></th><td>1,019</td><td>828</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-18">Dec 18</time></th><td>1,030</td><td>836</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-19">Dec 19</time></th><td>1,039</td><td>837</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-20">Dec 20</time></th><td>1,039</td><td>837</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-21">Dec 21</time></th><td>1,039</td><td>837</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-22">Dec 22</time></th><td>1,039</td><td>837</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-23">Dec 23</time></th><td>1,039</td><td>837</td></tr>
+            <tr><th scope="row"><time datetime="2026-12-24">Dec 24</time></th><td>1,186</td><td>843</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+      <div class="releases">
+        <article>
+          <span class="badge">Next release</span>
+          <h3>Firefox history and clearer warnings</h3>
+          <p>Firefox history cleaning works on current profiles, and unsigned uninstallers get a warning before you continue.</p>
+          <span class="when">In progress</span>
+        </article>
+        <article>
+          <span class="badge">Version 1.2.7</span>
+          <h3><a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.7" data-release="2026-12-19" data-version="1.2.7">Safer cleanup and uninstall</a></h3>
+          <p>An uninstall is reported as complete only after the app is confirmed gone. The light theme has stronger contrast.</p>
+          <time datetime="2026-12-19">December 19, 2026</time>
+        </article>
+        <article>
+          <span class="badge">Version 1.2.6</span>
+          <h3><a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.6" data-release="2026-12-18" data-version="1.2.6">Faster scans and lists</a></h3>
+          <p>Scans run in the background so the window stays responsive.</p>
+          <time datetime="2026-12-18">December 18, 2026</time>
+        </article>
+        <article>
+          <span class="badge">Version 1.2.5</span>
+          <h3><a href="https://github.com/Cog-Works/wcleaner/releases/tag/v1.2.5" data-release="2026-12-18" data-version="1.2.5">First public preview</a></h3>
+          <p>The first Windows x64 build anyone can download, with a standalone setup file.</p>
+          <time datetime="2026-12-18">December 18, 2026</time>
+        </article>
+      </div>
+    </section>
+
+    <section class="section wrap faq" id="faq" aria-labelledby="faq-title">
+      <h2 class="title" id="faq-title">Common questions</h2>
       <div>
-        <details open><summary>Is WCleaner free?</summary><p>Yes. WCleaner is open source under the MIT license. You don’t need an account or a subscription to use the app.</p></details>
-        <details><summary>What can I use WCleaner for every day?</summary><p>Check which apps are installed, find leftovers, and see how much space temporary files take up. You can review the results without deleting anything.</p></details>
-        <details><summary>Does a scan change anything on my PC?</summary><p>No. Scans are read-only. Selecting an app for review doesn’t uninstall it, and leftover cleanup requires separate approval.</p></details>
-        <details><summary>Can I undo an uninstall?</summary><p>Restoring backed-up leftovers won’t reinstall an app. You’ll need the original installer for that.</p></details>
-        <details><summary>Can WCleaner help remove leftover files after an uninstall?</summary><p>Yes. WCleaner scans for files and registry entries apps leave behind, then shows them for review before any approved cleanup. Restoring backed-up leftovers does not reinstall the removed app.</p></details>
+        <details name="faq" open><summary>Is WCleaner free?<svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary><p>Yes. WCleaner is open source under the MIT license. You don’t need an account or a subscription to use the app.</p></details>
+        <details name="faq"><summary>Does a scan change anything on my PC?<svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary><p>No. Scans are read-only. Selecting an app for review doesn’t uninstall it, and leftover cleanup requires separate approval.</p></details>
+        <details name="faq"><summary>Can I undo an uninstall?<svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary><p>Restoring backed-up leftovers won’t reinstall an app. You’ll need the original installer for that.</p></details>
+        <details name="faq"><summary>Which file do I download?<svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary><p>Open the newest release on GitHub, expand Assets and choose the file ending in <code>Setup-x64-UNSIGNED.exe</code>. Compare its SHA-256 hash with <code>SHA256SUMS.txt</code> to check the file, and keep Windows security protections turned on.</p></details>
       </div>
     </section>
-    <section id="download" aria-labelledby="download-title">
-      <h2 id="download-title">Get WCleaner for Windows.</h2>
-      <p>Find the Windows x64 installer under Assets on GitHub Releases.<br> Version 1.2.8 is an unsigned preview for testing.</p>
-      <a class="pill primary" href="https://github.com/suryavamsi6/wcleaner/releases"><img src="../design/assets/download.svg" alt="">Download on GitHub</a>
-      <details><summary>Which file do I download?</summary><p>Expand <strong>Assets</strong> under the release you want and choose the Windows x64 setup file. For v1.2.8, download <code>WCleaner-1.2.8-Setup-x64-UNSIGNED.exe</code>. Compare its SHA-256 hash with <code>SHA256SUMS.txt</code> to check file integrity. Keep Windows security protections enabled.</p></details>
+
+    <section class="download" id="download" aria-labelledby="download-title">
+      <div class="art"></div>
+      <div class="download-copy">
+        <h2 id="download-title">Get WCleaner for Windows.</h2>
+        <p>Version 1.2.7 is an unsigned preview for testing, so Windows may show a warning.</p>
+        <div class="actions"><a class="button primary" href="https://github.com/Cog-Works/wcleaner/releases"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Download from GitHub</a></div>
+      </div>
     </section>
   </main>
-  <footer><a class="brand" href="#top"><img src="../apps/desktop/src/precision/sweep.svg" alt="">WCleaner</a>
-    <nav aria-label="Footer"><a href="https://github.com/suryavamsi6/wcleaner">GitHub</a><a href="https://github.com/suryavamsi6/wcleaner/blob/main/LICENSE">MIT License</a><a href="https://github.com/suryavamsi6/wcleaner/issues">Report an issue</a></nav>
+
+  <footer>
+    <div class="wrap">
+      <div class="by">
+        <b>WCleaner</b>
+        <img class="in-dark" src="assets/cog-works-dark.webp" width="24" height="24" loading="lazy" alt=""><img class="in-light" src="assets/cog-works-light.webp" width="24" height="24" loading="lazy" alt="">
+        by Cog Works
+      </div>
+      <nav aria-label="Footer">
+        <a class="button small ghost" href="assets/wcleaner-launch.mp4">Launch video</a>
+        <a class="button small ghost" href="https://github.com/Cog-Works/wcleaner">GitHub</a>
+        <a class="button small ghost" href="https://github.com/Cog-Works/wcleaner/blob/main/LICENSE">MIT License</a>
+        <a class="button small ghost" href="https://github.com/Cog-Works/wcleaner/issues">Issues</a>
+      </nav>
+    </div>
   </footer>
-  <dialog id="player" aria-label="WCleaner launch video">
-    <button class="close" aria-label="Close launch video" autofocus>×</button>
-    <video src="assets/wcleaner-launch.mp4" controls playsinline preload="none" aria-label="WCleaner launch video"></video>
-    <p role="alert" hidden>The launch video couldn’t load. Please try again later.</p>
-  </dialog>
 </body>
 </html>
