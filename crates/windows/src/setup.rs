@@ -150,6 +150,8 @@ mod tests {
         assert_eq!(folder.file_name().unwrap(), "WCleaner");
         let script = include_str!("../../../installer/setup.iss");
         let id = INNO_RECORD.rsplit('\\').next().unwrap();
-        assert!(script.contains(&format!("AppId={{{}\n", id.trim_end_matches("_is1"))));
+        let line = format!("AppId={{{}", id.trim_end_matches("_is1"));
+        // By line: a checkout on Windows ends them differently.
+        assert!(script.lines().any(|found| found == line));
     }
 }
