@@ -84,8 +84,11 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
 walkdir = "2.5.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
-zgx = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
-zgx-desktop = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
+# Without the dictionaries that select whole words in Chinese, Japanese and Thai
+# text (2 MB in each program) and without decoders for picture files, which
+# WCleaner never opens: icons arrive as pixels and the artwork is SVG.
+zgx = { git = "https://github.com/zeronsh/zgx", default-features = false, rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
+zgx-desktop = { git = "https://github.com/zeronsh/zgx", default-features = false, features = ["svg"], rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 zgx-components = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 
 [patch."https://github.com/zeronsh/zgx"]
@@ -99,13 +102,23 @@ winit = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebc
 accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 accesskit_consumer = { git = "https://github.com/zeronsh/zgx", rev = "c968d019a086c375b345ebcec71b0d2d85b5cc93" }
 
-[profile.dist]
-inherits = "release"
+# What people download. One pass over each whole program drops the code that it
+# doesn't use.
+[profile.release]
 lto = "fat"
 codegen-units = 1
 
+# These three mostly wait for Windows or describe windows and commands, so they
+# are kept small. What draws, sorts, scans and hashes is built for speed.
+[profile.release.package.wcleaner-desktop]
+opt-level = "s"
+[profile.release.package.wcleaner-cli]
+opt-level = "s"
+[profile.release.package.wcleaner-elevated-worker]
+opt-level = "s"
+
 # The setup window is downloaded together with the installer it embeds.
 [profile.setup]
-inherits = "dist"
+inherits = "release"
 opt-level = "s"
 strip = true

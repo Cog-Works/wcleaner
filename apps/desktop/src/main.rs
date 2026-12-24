@@ -6,6 +6,7 @@ mod fixture_tree;
 mod help_content;
 mod leftovers;
 mod list_export;
+mod mailbox;
 mod motion;
 mod picker;
 mod precision;
@@ -446,84 +447,75 @@ fn load_primary_live_desktop_data(cancel: Arc<AtomicBool>) -> DesktopLoadOutcome
 }
 
 fn load_secondary_live_desktop_data(cancel: Arc<AtomicBool>) -> Option<DesktopSecondaryLoad> {
-    let (tools, tools_error) = wcleaner_windows::windows_tools_status_or_builtin();
+    let stopped = || cancel.load(Ordering::Acquire);
+    // None of these needs another's result, and the slow ones mostly wait: for
+    // PowerShell, for the package manager or for the disk. The pages are ready
+    // after the slowest one instead of after all of them in turn. They are still
+    // delivered together, because new data takes back an approval.
+    std::thread::scope(|scope| {
+        let services = scope.spawn(|| {
+            if stopped() || std::env::args().any(|arg| arg == "--smoke-test") {
+                return Default::default();
+            }
+            wcleaner_windows::enumerate_services_and_tasks().unwrap_or_default()
+        });
+        let windows_apps = scope.spawn(|| {
+            if stopped() {
+                return Vec::new();
+            }
+            wcleaner_windows::discover_store_apps().unwrap_or_default()
+        });
+        let junk_inventory = scope.spawn(|| load_junk_inventory(cancel.clone()));
+        let autoruns = scope.spawn(|| {
+            if stopped() {
+                return Vec::new();
+            }
+            wcleaner_windows::enumerate_startup_entries()
+        });
+        let browsers = scope.spawn(|| {
+            if stopped() {
+                return Default::default();
+            }
+            (
+                wcleaner_windows::browser_inventory_for_current_user(),
+                load_browser_privacy_rows(cancel.clone()),
+            )
+        });
 
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
+        let (tools, tools_error) = wcleaner_windows::windows_tools_status_or_builtin();
+        let backup_rows = load_backup_rows();
+        let (operation_history, operation_history_error) = load_operation_history();
+        let (trace_logs, trace_logs_error) = load_trace_log_summaries();
 
-    let autoruns = wcleaner_windows::enumerate_startup_entries();
-
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let (services, scheduled_tasks) = if std::env::args().any(|arg| arg == "--smoke-test") {
-        (Vec::new(), Vec::new())
-    } else {
-        wcleaner_windows::enumerate_services_and_tasks().unwrap_or_default()
-    };
-
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let browser_inventory = wcleaner_windows::browser_inventory_for_current_user();
-
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let backup_rows = load_backup_rows();
-
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let junk_inventory = load_junk_inventory(cancel.clone());
-
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let windows_apps = wcleaner_windows::discover_store_apps().unwrap_or_default();
-
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let (operation_history, operation_history_error) = load_operation_history();
-
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let (trace_logs, trace_logs_error) = load_trace_log_summaries();
-
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let privacy_rows = load_browser_privacy_rows(cancel.clone());
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-    Some(DesktopSecondaryLoad {
-        tools,
-        tools_error,
-        autoruns,
-        services,
-        scheduled_tasks,
-        browser_inventory,
-        backup_rows,
-        junk_inventory,
-        windows_apps,
-        operation_history,
-        operation_history_error,
-        trace_logs,
-        trace_logs_error,
-        privacy_rows,
+        let (services, scheduled_tasks) = finish(services);
+        let windows_apps = finish(windows_apps);
+        let junk_inventory = finish(junk_inventory);
+        let autoruns = finish(autoruns);
+        let (browser_inventory, privacy_rows) = finish(browsers);
+        (!stopped()).then_some(DesktopSecondaryLoad {
+            tools,
+            tools_error,
+            autoruns,
+            services,
+            scheduled_tasks,
+            browser_inventory,
+            backup_rows,
+            junk_inventory,
+            windows_apps,
+            operation_history,
+            operation_history_error,
+            trace_logs,
+            trace_logs_error,
+            privacy_rows,
+        })
     })
+}
+
+/// A panic belongs to the whole load, as if it had happened on this thread.
+fn finish<T>(worker: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 impl DesktopData {
@@ -3367,49 +3359,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let accent_signal = cx.ui.signal(ui_settings.accent_color);
             let font_family_signal = cx.ui.signal(ui_settings.font_family);
             // Live OS light/dark tracking: a background thread watches the
-            // personalization key; a UI poller applies changes to the signal
-            // so reactive palette closures re-resolve while following system.
+            // personalization key and hands changes to the signal, so reactive
+            // palette closures re-resolve while following the system.
             let system_dark_signal = cx.ui.signal(!synthetic && system_prefers_dark());
             if !synthetic {
-                let dark_atomic =
-                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(system_prefers_dark()));
-                let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let watch_dark = dark_atomic.clone();
-                let watch_dirty = dirty.clone();
+                let changes = Arc::new(mailbox::Mailbox::new());
+                let watched = changes.clone();
                 std::thread::spawn(move || {
-                    wcleaner_windows::watch_system_theme_changes(watch_dark, watch_dirty)
+                    wcleaner_windows::watch_system_theme_changes(|dark| watched.post(dark))
                 });
-                let poll_signal = system_dark_signal.clone();
+                let follow = system_dark_signal.clone();
                 cx.tasks.spawn(async move {
                     loop {
-                        zgx::timer::sleep(std::time::Duration::from_millis(500)).await;
-                        if dirty.swap(false, std::sync::atomic::Ordering::Acquire) {
-                            let value = dark_atomic.load(std::sync::atomic::Ordering::Acquire);
-                            poll_signal.set(value);
-                        }
+                        follow.set(changes.next().await);
                     }
                 });
             }
             // Home greets people by the first name on their Windows account. It is
-            // only shown, never kept, and Home doesn't wait for it.
+            // only shown, never kept, and Home doesn't wait for it: a domain
+            // controller can take its time.
             let person = cx.ui.signal(None);
             if !synthetic {
-                let (sender, receiver) = std::sync::mpsc::channel();
-                std::thread::spawn(move || sender.send(wcleaner_windows::signed_in_first_name()));
+                let answer = Arc::new(mailbox::Mailbox::new());
+                let asked = answer.clone();
+                std::thread::spawn(move || asked.post(wcleaner_windows::signed_in_first_name()));
                 let known = person.clone();
                 cx.tasks.spawn(async move {
-                    // A domain controller can take its time; so does this.
-                    loop {
-                        match receiver.try_recv() {
-                            Ok(name) => {
-                                known.set(name);
-                                break;
-                            }
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                        }
-                        zgx::timer::sleep(std::time::Duration::from_millis(100)).await;
-                    }
+                    known.set(answer.next().await);
                 });
             }
             // Precision's high-contrast canvas is black, so it needs the dark
@@ -3532,11 +3508,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let save_status = inventory_status.clone();
                 cx.tasks.spawn(async move {
                     loop {
-                        zgx::timer::sleep(Duration::from_millis(500)).await;
-                        if let Some(error) = programs::take_inventory_view_state_save_error() {
-                            save_status
-                                .set(format!("Inventory view preference was not saved: {error}"));
-                        }
+                        let error = programs::VIEW_STATE_SAVE_ERRORS.next().await;
+                        save_status
+                            .set(format!("Inventory view preference was not saved: {error}"));
                     }
                 });
             }

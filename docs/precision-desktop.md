@@ -50,8 +50,11 @@ download or dependency on a design editor.
   in Help.
 - Hover, selection, menus and tooltips are neutral gray. Only the accent and the
   semantic states have a hue.
-- **Settings → Frosted glass** (`frosted_glass`, on by default) lets the blurred
-  backdrop show through the panel, the tabs, the action bar and Home. Inside
+- **Settings → Frosted glass** (`frosted_glass`, on by default) lets a frosted
+  copy of the backdrop show through the panel, the tabs, the action bar and
+  Home. The copy is a small picture worked out once per window size
+  (`backdrop::glass`), not a live blur, so hovering or scrolling on glass costs
+  no extra drawing. Only the backdrop may lie behind such a surface. Inside
   them, use `Colors::fill` instead of `rgb`, so that a fill tints the glass
   instead of covering it. Menus and dialogs float over text and stay opaque.
   High contrast and the system's transparency preference turn the glass off.

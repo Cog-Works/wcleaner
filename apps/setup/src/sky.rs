@@ -3,11 +3,11 @@
 //! It says nothing about how far the installation is.
 use crate::{HEIGHT, Step, WIDTH, install::Found};
 use std::{f32::consts::TAU, sync::Arc};
-use wcleaner_sunrise::{Inks, channels, draw};
+use wcleaner_sunrise::{Inks, Picture, channels};
 use zgx::{
     compose::{TaskRunner, TaskToken, prelude::*},
     frame::FrameClock,
-    image::ImageData,
+    image::{Decoding, ImageData},
     reactive::Signal,
     theme::Themes,
 };
@@ -28,19 +28,32 @@ fn horizon(step: &Step) -> f32 {
 
 fn picture(scale: f32) -> Option<Arc<ImageData>> {
     let scale = scale.clamp(0.5, 8.);
-    let ink = Inks {
-        base: channels(0x101115),
-        middle: channels(0xf2662c),
-        outer: channels(0xb8390c),
-        horizon: channels(0xffa26e),
-        grid: 0.16,
+    let picture = Picture {
+        width: (WIDTH * scale).round() as u32,
+        height: ((ABOVE + HEIGHT + BELOW) * scale).round() as u32,
+        below: BELOW,
+        scale,
+        inks: Inks {
+            base: channels(0x101115),
+            middle: channels(0xf2662c),
+            outer: channels(0xb8390c),
+            horizon: channels(0xffa26e),
+            grid: 0.16,
+        },
     };
-    let width = (WIDTH * scale).round() as usize;
-    let height = ((ABOVE + HEIGHT + BELOW) * scale).round() as usize;
-    let pixels = draw(width, height, BELOW, scale, &ink);
-    ImageData::new(width as u32, height as u32, pixels)
-        .ok()
-        .map(Arc::new)
+    let kept = ImageData::kept(
+        picture.width,
+        picture.height,
+        Arc::from(picture.to_bytes()),
+        |bytes| {
+            Picture::from_bytes(bytes)
+                .map(|picture| picture.draw().into())
+                .ok_or_else(|| "not a sunrise".into())
+        },
+    )
+    .ok()?;
+    kept.set_decoding(Decoding::Sync);
+    Some(Arc::new(kept))
 }
 
 pub fn sunrise(cx: &mut Context, step: Signal<Step>) -> View {

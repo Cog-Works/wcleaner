@@ -51,7 +51,9 @@ pub(super) fn initial_state(state: InventoryViewState) -> InventoryViewState {
     }
 }
 
-use super::{DesktopExec, VendorUninstallOutcome, match_catalog_entry, scaled_font};
+use super::{
+    DesktopExec, VendorUninstallOutcome, mailbox::Mailbox, match_catalog_entry, scaled_font,
+};
 
 fn now_epoch_seconds() -> u64 {
     SystemTime::now()
@@ -60,6 +62,9 @@ fn now_epoch_seconds() -> u64 {
         .as_secs()
 }
 
+/// Why the last choice wasn't saved, for the window to say.
+pub(super) static VIEW_STATE_SAVE_ERRORS: Mailbox<String> = Mailbox::new();
+
 static VIEW_STATE_WRITER: OnceLock<Result<InventoryViewStateWriter, String>> = OnceLock::new();
 
 fn view_state_writer() -> Result<&'static InventoryViewStateWriter, String> {
@@ -67,7 +72,7 @@ fn view_state_writer() -> Result<&'static InventoryViewStateWriter, String> {
         .get_or_init(|| {
             let path = wcleaner_core::inventory_view::inventory_view_state_path()
                 .ok_or_else(|| "LOCALAPPDATA is unavailable".to_string())?;
-            InventoryViewStateWriter::spawn(path)
+            InventoryViewStateWriter::spawn(path, |error| VIEW_STATE_SAVE_ERRORS.post(error))
         })
         .as_ref()
         .map_err(Clone::clone)
@@ -76,10 +81,6 @@ fn view_state_writer() -> Result<&'static InventoryViewStateWriter, String> {
 pub(super) fn queue_inventory_view_state_save(state: InventoryViewState) -> Result<(), String> {
     view_state_writer()?.submit(state);
     Ok(())
-}
-
-pub(super) fn take_inventory_view_state_save_error() -> Option<String> {
-    VIEW_STATE_WRITER.get()?.as_ref().ok()?.take_error()
 }
 
 /// Finish any coalesced preference write before the window closes so the last

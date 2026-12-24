@@ -237,23 +237,6 @@ fn section_of(module: &DesktopModule) -> Option<usize> {
         .position(|section| section.2.iter().any(|item| &item.0 == module))
 }
 
-/// Frosted glass behind a panel's content: the blurred backdrop under a tint.
-/// It is a layer of its own because the panel casts a shadow, and a blur would
-/// reach as far as the shadow does.
-fn frost(radius: f32) -> View {
-    div()
-        .absolute()
-        .top(0.)
-        .left(0.)
-        .w_full()
-        .h_full()
-        .rounded(radius)
-        .pointer_events(false)
-        .accessible_hidden()
-}
-/// The blur of that glass, in points.
-const FROST: f32 = 28.;
-
 /// Where a tool is among the tabs, from left to right.
 pub(crate) fn place(module: &DesktopModule) -> Option<usize> {
     if *module == DesktopModule::Settings {
@@ -280,9 +263,7 @@ pub(super) fn plate(radius: f32) -> View {
         spread: 0.,
     });
     if glass {
-        plate
-            .relative()
-            .child(frost(radius).bg(c.plate(true)).backdrop_blur(FROST))
+        plate.relative().child(backdrop::glass(radius, c))
     } else {
         plate.bg(rgb(c.panel))
     }
@@ -961,15 +942,17 @@ pub(crate) fn precision_shell(
                     })
             })
             .relative()
-            .child(frost(16.).reactive_style(move || {
-                let (theme, pattern, accent) = glass.appearance();
-                let c = palette(theme, accent);
-                if pattern.glass && !c.contrast() {
-                    Styles::new().bg(c.plate(true)).backdrop_blur(FROST)
-                } else {
-                    Styles::new().bg(rgba(0)).backdrop_blur(0.)
-                }
-            }))
+            .child(switch(
+                move || glass.appearance(),
+                |(theme, pattern, accent), _| {
+                    let c = palette(theme, accent);
+                    if pattern.glass && !c.contrast() {
+                        backdrop::glass(16., c)
+                    } else {
+                        div().hidden()
+                    }
+                },
+            ))
             .child(panel_header(&shell))
             .child(content.w_full());
         // Home and the tool behind it dissolve into each other. Only the one
@@ -986,13 +969,12 @@ pub(crate) fn precision_shell(
         // The sun comes up behind Home, and goes down again behind a tool.
         let sun = crate::motion::Reveal::slow(cx, at_home).fraction;
         let paint = shell.clone();
-        let sky_size = Viewport(viewport.0.clone());
-        let sky_scale = scale.clone();
-        let sky = switch(
+        let sky = backdrop::Sky::new(&viewport, scale.clone(), sun);
+        let behind = switch(
             move || (paint.theme.get(), paint.accent.get()),
-            move |(theme, accent), _| {
+            move |(theme, accent), cx| {
                 configure(theme, Pattern::default(), accent);
-                backdrop::sunrise(&sky_size, sky_scale.clone(), sun.clone())
+                backdrop::sunrise(&cx.service::<backdrop::Sky>())
             },
         );
 
@@ -1096,7 +1078,7 @@ pub(crate) fn precision_shell(
                 let c = palette(theme, accent);
                 Styles::new().bg(rgb(c.canvas)).text_color(rgb(c.primary))
             })
-            .child(sky)
+            .child(behind)
             .child(title_bar(&shell, refresh))
             .child(
                 column()
@@ -1112,7 +1094,7 @@ pub(crate) fn precision_shell(
                     // from the portal's right-edge width calculation.
                     .child(help),
             );
-        provide(viewport, window)
+        provide(viewport, provide(sky, window))
     })
 }
 

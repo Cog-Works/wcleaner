@@ -4,6 +4,7 @@ pub mod review;
 use same_file::Handle;
 use serde::Serialize;
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -12,8 +13,8 @@ use std::sync::{
 use walkdir::WalkDir;
 use wcleaner_core::{
     CandidateAssessment, CandidateDisposition, CleanupTarget, Confidence, EvidenceKind,
-    OwnershipEvidence, RegistryView, ScanIntensity, assess_candidate_normalized,
-    normalize_exclusions, normalize_path, path_is_within_normalized,
+    OwnershipEvidence, RegistryView, ScanIntensity, assess_candidate_normalized, assess_ownership,
+    assess_path_normalized, normalize_exclusions, normalize_path, path_is_within_normalized,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -100,6 +101,10 @@ fn scan_file_roots_with_handle_budget(
     identify: &dyn Fn(&Path) -> bool,
 ) -> FileScanReport {
     let mut report = FileScanReport::default();
+    // Only the fingerprints: the paths themselves are in the report already.
+    // Two paths that share one would leave the second out of the scan, never
+    // the other way around.
+    let fingerprints = std::hash::RandomState::new();
     let mut seen_paths = HashSet::new();
     let mut seen_files = HashSet::new();
     let mut seen_roots = HashSet::new();
@@ -137,6 +142,12 @@ fn scan_file_roots_with_handle_budget(
             });
             continue;
         }
+        let ownership = assess_ownership(
+            &root.evidence,
+            &options.intensity,
+            root.similar_name_only,
+            root.shared_dependency,
+        );
         for item in WalkDir::new(&root.path)
             .follow_links(false)
             .max_depth(options.max_depth)
@@ -172,7 +183,7 @@ fn scan_file_roots_with_handle_budget(
             };
             let path = entry.path();
             let normalized = normalize_path(&path.to_string_lossy());
-            if !seen_paths.insert(normalized.clone()) {
+            if !seen_paths.insert(fingerprints.hash_one(&normalized)) {
                 continue;
             }
 
@@ -238,14 +249,8 @@ fn scan_file_roots_with_handle_budget(
                     .ok()
                     .map(|duration| duration.as_secs())
             });
-            let assessment = assess_candidate_normalized(
-                &normalized,
-                &root.evidence,
-                &options.intensity,
-                root.similar_name_only,
-                root.shared_dependency,
-                &normalized_exclusions,
-            );
+            let assessment =
+                assess_path_normalized(&normalized, &normalized_exclusions, || ownership.clone());
             report.candidates.push(FileCandidate {
                 path: normalized,
                 is_directory,
