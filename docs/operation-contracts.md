@@ -62,6 +62,7 @@ The desktop asks once while its window is open. The first change that needs admi
 - It talks to the window over a local pipe that accepts one connection. The window checks that the process it started is connected. The standby helper checks that the pipe belongs to a program in its own folder, and doesn't let the other side act with its rights.
 - It ends when the window closes or crashes. Nothing is stored, so the next start asks again.
 - A change that doesn't need admin rights still runs without them.
+- It is used only where this user can't change the helper or add files next to it, as in Program Files. From any other folder, such as an unpacked ZIP, Windows asks for every change, because another program could replace the helper after the first prompt.
 
 This is a trade-off the owner chose over a prompt for each change: a program that can already control the WCleaner window could use the rights without a new prompt. The command line keeps asking for each operation.
 

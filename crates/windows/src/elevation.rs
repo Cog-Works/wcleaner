@@ -10,9 +10,10 @@ use wcleaner_core::{AccountScope, CleanupTarget, OperationPlan, ReviewedSource, 
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
-        CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        OPEN_EXISTING, WRITE_DAC, WRITE_OWNER,
     },
     System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE},
 };
@@ -274,6 +275,28 @@ fn denied(path: &Path, access: u32) -> bool {
     }
 }
 
+/// Whether this user can neither change the helper nor put another file next to
+/// it, as in Program Files. Admin rights may only be kept for such a helper: in
+/// any other folder a program of the user could replace it, or add a library
+/// that it loads, and get those rights without a prompt.
+pub(crate) fn helper_is_protected(helper: &Path) -> bool {
+    let all_denied = |path: &Path, rights: &[u32]| rights.iter().all(|right| denied(path, *right));
+    all_denied(helper, &[FILE_WRITE_DATA, DELETE, WRITE_DAC, WRITE_OWNER])
+        && helper.parent().is_some_and(|folder| {
+            all_denied(
+                folder,
+                &[
+                    FILE_ADD_FILE,
+                    FILE_ADD_SUBDIRECTORY,
+                    FILE_DELETE_CHILD,
+                    DELETE,
+                    WRITE_DAC,
+                    WRITE_OWNER,
+                ],
+            )
+        })
+}
+
 fn process_needs_admin(process_id: u32) -> bool {
     // SAFETY: OpenProcess returns null or an owned handle, which is closed
     // exactly once. Nothing is done to the process.
@@ -311,6 +334,29 @@ mod tests {
     fn file(path: &Path) -> CleanupTarget {
         CleanupTarget::File {
             path: path.display().to_string(),
+        }
+    }
+
+    #[test]
+    fn rights_are_kept_only_for_a_helper_that_the_user_cannot_replace() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("helper.exe");
+        assert!(!helper_is_protected(&helper), "missing");
+        std::fs::write(&helper, b"x").unwrap();
+        assert!(!helper_is_protected(&helper), "a folder of the user");
+
+        // A read-only helper in a folder that takes new files is not enough.
+        let denied = std::process::Command::new("icacls")
+            .arg(&helper)
+            .args(["/inheritance:r", "/grant", "*S-1-1-0:(RX)"])
+            .output()
+            .unwrap();
+        assert!(denied.status.success(), "{denied:?}");
+        assert!(!helper_is_protected(&helper), "a library can be added");
+
+        if crate::current_process_is_elevated() == Some(false) {
+            let system = Path::new(r"C:\Windows\System32\msiexec.exe");
+            assert!(helper_is_protected(system));
         }
     }
 
