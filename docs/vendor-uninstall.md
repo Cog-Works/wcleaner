@@ -24,6 +24,8 @@ The worker checks the uninstaller's digital signature again just before it start
 - A program with no signature runs only after the user is warned and chooses to continue. In the desktop app that is a second confirmation. In the CLI it is `--allow-unsigned-uninstaller`; without it, the command exits with `approval_required` before anything starts.
 - A changed, revoked, distrusted, untrusted or unreadable signature is always refused, including one that has expired without a timestamp. There is no override.
 
+The worker keeps the checked file open until Windows has started it, so it cannot be swapped in between. Revocation is checked against the lists that Windows already has on the computer. WCleaner downloads nothing for this, so a revocation that Windows has not seen yet is not noticed.
+
 Consent is stored in the approved plan as the SHA-256 of the file, so it does not cover the file after it changes, and a resumed batch keeps it. A signature that was removed completely looks the same as a program that never had one, so WCleaner treats it as unsigned. Repair and modify programs still need a valid signature.
 
 ## Validation boundary

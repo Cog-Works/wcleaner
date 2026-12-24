@@ -49,6 +49,12 @@ pub fn default_backup_vault() -> PathBuf {
 /// Prepares the vault with the protection that fits the current rights.
 pub fn ensure_backup_vault(vault: &Path) -> Result<(), crate::VaultSecurityError> {
     if crate::current_process_is_elevated() != Some(false) {
+        if vault == machine_backup_vault()
+            && let Some(parent) = vault.parent()
+        {
+            // First, so that nobody can prepare anything inside in between.
+            crate::ensure_protected_directory(parent)?;
+        }
         return crate::ensure_protected_backup_vault(vault);
     }
     if vault.ancestors().any(crate::path_is_reparse_point) {

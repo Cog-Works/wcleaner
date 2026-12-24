@@ -789,6 +789,10 @@ before the update can be considered complete:
   immediately before execution, and verifies the package with the platform
   Authenticode runtime: unsigned, tampered, untrusted, or wrong-signer
   binaries never execute, regardless of what manifest metadata claims.
+  The installer that is checked and started is a copy in
+  `%PROGRAMDATA%\WCleaner\UpdatePackage`, where only SYSTEM and administrators
+  can write. The rollback snapshot lies under the same protection, and anything
+  that was in either folder before is removed first.
   Before launch, apply captures a rollback snapshot. Snapshots are recursive and verified: a SHA-256 integrity
   manifest bound into the journal covers every file, and restore fails
   closed on any tampering. Content, timestamps, Win32 attributes, security
