@@ -256,8 +256,13 @@ pub fn uninstalled_search_locations(scope: &AccountScope) -> crate::ProfileSearc
 
 /// After a reviewed key is gone, remove the keys above it that hold nothing,
 /// up to the program's own key. Windows refuses a key that still has subkeys.
-/// Restoring the reviewed key creates them again.
-pub fn delete_empty_registry_parents(source: &wcleaner_core::ReviewedSource, root: &str) {
+/// Restoring the reviewed key creates them again. A key that is an item of the
+/// same `approved` plan waits for its own turn, backup and journal entry.
+pub fn delete_empty_registry_parents(
+    source: &wcleaner_core::ReviewedSource,
+    root: &str,
+    approved: &[wcleaner_core::CleanupTarget],
+) {
     let wcleaner_core::ReviewedSource::RegistryKey { path, view, .. } = source else {
         return;
     };
@@ -266,8 +271,24 @@ pub fn delete_empty_registry_parents(source: &wcleaner_core::ReviewedSource, roo
     }
     let root = normalize_path(root);
     let mut key = normalize_path(path);
+    let planned = |parent: &str| {
+        approved.iter().any(|target| {
+            matches!(
+                target,
+                wcleaner_core::CleanupTarget::ReviewedLeftover {
+                    source: wcleaner_core::ReviewedSource::RegistryKey {
+                        path,
+                        view: planned_view,
+                        ..
+                    },
+                    ..
+                } if planned_view == view && normalize_path(path) == parent
+            )
+        })
+    };
     while let Some((parent, _)) = key.rsplit_once('\\') {
-        if !wcleaner_core::path_is_within_normalized(parent, &root)
+        if planned(parent)
+            || !wcleaner_core::path_is_within_normalized(parent, &root)
             || !crate::delete_registry_key_if_empty(view, parent).unwrap_or(false)
         {
             break;

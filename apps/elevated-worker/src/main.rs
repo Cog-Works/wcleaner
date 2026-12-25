@@ -876,7 +876,11 @@ fn apply_reviewed_leftover(
                         ..
                     } = target
                 {
-                    wcleaner_windows::delete_empty_registry_parents(source, root);
+                    wcleaner_windows::delete_empty_registry_parents(
+                        source,
+                        root,
+                        &request.plan.targets,
+                    );
                 }
                 Ok(deleted)
             },

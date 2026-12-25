@@ -305,7 +305,7 @@ fn scan_uninstalled(
             if token.load(Ordering::Acquire) {
                 return Err("cancelled".into());
             }
-            wcleaner_backup::reviewed::preview(target, &registry)
+            wcleaner_backup::reviewed::preview_uninstalled(target, &registry)
         },
     );
     (review, notices)
@@ -457,19 +457,7 @@ impl DesktopExec {
                 || cancel.load(Ordering::Acquire),
                 |n| worker_progress.store(n, Ordering::Release),
             )?;
-            let state = if report.cancelled {
-                "Cancelled"
-            } else if report.pending_restart {
-                "Locked item. Restart and review with recover plan before recover resume --approve"
-            } else if report.failed_items > 0 {
-                "Stopped after failure. See operation history"
-            } else {
-                "Finished"
-            };
-            Ok(format!(
-                "{state} · {} removed · {} skipped · {}",
-                report.completed_items, report.skipped_items, report.operation_id
-            ))
+            Ok(report.summary())
         });
         let job = match job {
             Ok(job) => job,
@@ -519,7 +507,9 @@ impl DesktopExec {
             {
                 exec.cancel_state.borrow_mut().take();
                 exec.running.set(false);
-                exec.status.set(message.clone());
+                // The window behind the review has room for one line.
+                let line = message.lines().next().unwrap_or_default();
+                exec.status.set(line.into());
             }
             let mut state = exec.review.screen.borrow_mut();
             if let Some(screen) = state.as_mut().filter(|s| Arc::ptr_eq(&s.token, &token)) {

@@ -683,6 +683,23 @@ fn assess_registry_snapshot(
                 detail: None,
             });
         }
+        // The backup of a leftover key has no subkeys, because those were
+        // removed and backed up before it. They may be back already.
+        if snapshot.subkeys.is_empty()
+            && let Some(current) = current.as_ref().filter(|key| !key.subkeys.is_empty())
+            && (current.values.is_empty() || current.values == snapshot.values)
+        {
+            return Ok(RegistryAssessment {
+                status: if current.values == snapshot.values {
+                    RollbackAssessmentStatus::AlreadyRestored
+                } else {
+                    RollbackAssessmentStatus::Pending
+                },
+                conflicts: Vec::new(),
+                missing_value_names: Vec::new(),
+                detail: None,
+            });
+        }
         return Ok(RegistryAssessment {
             status: RollbackAssessmentStatus::Conflicted,
             conflicts: vec![manifest.key_path.clone()],
@@ -1047,6 +1064,11 @@ fn build_preview_with_catalogs(
         (
             backup_kind_rank(backup.kind),
             backup.created_epoch_seconds,
+            // A key comes back before its subkeys.
+            match backup.kind {
+                RollbackBackupKind::Registry => backup.source.matches('\\').count(),
+                RollbackBackupKind::File => 0,
+            },
             backup.backup_id.clone(),
         )
     });
