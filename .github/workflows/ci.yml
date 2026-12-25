@@ -104,7 +104,7 @@ jobs:
 
   allocate-windows-version:
     needs: [windows, licenses]
-    if: github.repository == 'suryavamsi6/wcleaner' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.repository == 'Cog-Works/wcleaner' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -126,7 +126,7 @@ jobs:
 
   dispatch-windows-packages:
     needs: allocate-windows-version
-    if: needs.allocate-windows-version.outputs.tag != '' && github.repository == 'suryavamsi6/wcleaner' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: needs.allocate-windows-version.outputs.tag != '' && github.repository == 'Cog-Works/wcleaner' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -140,7 +140,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          repository=suryavamsi6/wcleaner
+          repository=Cog-Works/wcleaner
           [[ "$RELEASE_TAG" =~ ^v[1-9][0-9]*\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           gh api "repos/$repository/branches/main" | jq -e --arg sha "$APPROVED_SHA" '.name == "main" and .protected == true and .commit.sha == $sha' >/dev/null
           gh api "repos/$repository/git/ref/tags/$RELEASE_TAG" | jq -e --arg sha "$APPROVED_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null

@@ -14,7 +14,7 @@ permissions:
 jobs:
   package:
     if: >-
-      github.repository == 'suryavamsi6/wcleaner' &&
+      github.repository == 'Cog-Works/wcleaner' &&
       ((github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.base.sha == '3afda55a64f576bca023fe64a9dc08f43e2a7b8b') ||

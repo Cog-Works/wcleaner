@@ -5,7 +5,7 @@ These instructions apply to the entire repository.
 ## Start here
 
 - Read [README.md](README.md) and the relevant milestone in [PLAN.md](PLAN.md). The goal is workflow parity with installed Revo Uninstaller Pro 5.5.6, not a copy of its UI, code, or proprietary logs.
-- Use [GitHub issues](https://github.com/suryavamsi6/wcleaner/issues) for current scope, dependencies, and acceptance criteria. [backlog.tsv](backlog.tsv) is a planning snapshot. `WC-xx` identifiers are not GitHub issue numbers. Use `gh issue view <number>` to check the actual issue.
+- Use [GitHub issues](https://github.com/Cog-Works/wcleaner/issues) for current scope, dependencies, and acceptance criteria. [backlog.tsv](backlog.tsv) is a planning snapshot. `WC-xx` identifiers are not GitHub issue numbers. Use `gh issue view <number>` to check the actual issue.
 - Work on the requested issue. If asked to choose, start with an unblocked M0 task. Resolve prerequisites before dependent work. Build and test recovery before enabling destructive operations.
 - Inspect the current tree and `git status` first. Keep changes focused and preserve unrelated edits. Do not commit local exports, machine inventories, private traces, backup data, secrets, or signing keys.
 

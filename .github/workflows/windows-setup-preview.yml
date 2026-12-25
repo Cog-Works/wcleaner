@@ -38,7 +38,7 @@ jobs:
   preview:
     if: >-
       github.event_name == 'pull_request' ||
-      (github.repository == 'suryavamsi6/wcleaner' &&
+      (github.repository == 'Cog-Works/wcleaner' &&
        ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected) ||
         (github.event_name == 'push' && github.ref_type == 'tag')))
     runs-on: windows-2025
@@ -83,7 +83,7 @@ jobs:
     needs: preview
     if: >-
       needs.preview.result == 'success' &&
-      github.repository == 'suryavamsi6/wcleaner' && github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Cog-Works/wcleaner' && github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' && github.ref_protected && inputs.publish_pre_release &&
       inputs.source_sha == github.sha
     runs-on: ubuntu-24.04

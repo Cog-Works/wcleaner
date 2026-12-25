@@ -37,7 +37,7 @@ resolver = "2"
 version = "1.2.8"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/suryavamsi6/wcleaner"
+repository = "https://github.com/Cog-Works/wcleaner"
 rust-version = "1.100"
 
 [workspace.dependencies]

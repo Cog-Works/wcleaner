@@ -99,4 +99,4 @@ fonts, or Pen runtime is needed.
 
 ## Roadmap
 
-Start with M0 in [PLAN.md](PLAN.md). Live scope and dependencies are tracked in [GitHub issues](https://github.com/suryavamsi6/wcleaner/issues); [backlog.tsv](backlog.tsv) is the stable planning snapshot. Laravel is optional and must not be introduced unless the signed static catalog/publishing decision in WC-57 requires dynamic service state.
+Start with M0 in [PLAN.md](PLAN.md). Live scope and dependencies are tracked in [GitHub issues](https://github.com/Cog-Works/wcleaner/issues); [backlog.tsv](backlog.tsv) is the stable planning snapshot. Laravel is optional and must not be introduced unless the signed static catalog/publishing decision in WC-57 requires dynamic service state.

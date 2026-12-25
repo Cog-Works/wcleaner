@@ -7,7 +7,7 @@ import re
 import subprocess
 import tomllib
 
-REPO = "suryavamsi6/wcleaner"
+REPO = "Cog-Works/wcleaner"
 SHA = re.compile(r"[0-9a-f]{40}")
 TAG = re.compile(r"v([1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,4})")
 FILES = ("Cargo.toml", "Cargo.lock")

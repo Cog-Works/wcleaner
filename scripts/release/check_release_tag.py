@@ -19,11 +19,11 @@ def main(stamp=False):
                     or (event == "push" and ref == f"refs/tags/{tag}"))
     if not (re.fullmatch(r"[0-9a-f]{40}", sha)
             and subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == sha
-            and os.getenv("GITHUB_REPOSITORY") == "suryavamsi6/wcleaner"
+            and os.getenv("GITHUB_REPOSITORY") == "Cog-Works/wcleaner"
             and valid_source):
         raise ValueError("Expected protected main dispatch or a canonical release tag push")
     if event == "push":
-        request = Request("https://api.github.com/repos/suryavamsi6/wcleaner/branches/main",
+        request = Request("https://api.github.com/repos/Cog-Works/wcleaner/branches/main",
                           headers={"Accept": "application/vnd.github+json",
                                    "User-Agent": "wcleaner-release-gate"})
         with urlopen(request, timeout=15) as response:
@@ -32,7 +32,7 @@ def main(stamp=False):
                 or branch.get("commit", {}).get("sha") != sha):
             raise ValueError("Tag push must name the current protected main tip")
     tagref = "refs/tags/" + tag
-    actual = subprocess.check_output(["git", "ls-remote", "https://github.com/suryavamsi6/wcleaner.git",
+    actual = subprocess.check_output(["git", "ls-remote", "https://github.com/Cog-Works/wcleaner.git",
                                       tagref, tagref + "^{}", "refs/heads/main"], text=True)
     expected = {f"{sha}\t{tagref}", f"{sha}\trefs/heads/main"}
     if set(actual.splitlines()) != expected:
