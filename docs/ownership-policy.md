@@ -34,7 +34,7 @@ A vendor uninstaller removes the registration that normally proves ownership. Th
 
 The plan names the folder or key each item was found under. Before the backup and again before the deletion, the helper refuses an item when that place can belong to more than one program (`Microsoft`, `Common Files`, `Temp` and similar), when the item is outside it, when the program is registered again, when an installed program has the same name, is by a publisher of that name or is registered inside it, or when the list of installed programs is incomplete. One list may serve items for three seconds. The exact file or key is compared with the review every time.
 
-After an item is removed, folders and keys above it that are empty are removed too, up to the program's own folder or key. Restoring the item creates them again.
+After an item is removed, folders and keys above it that are empty are removed too, up to the program's own folder or key. Restoring the item creates them again. A key that has subkeys can be selected too. It is removed after its subkeys and only when none is left. Restoring it brings back its values and never touches subkeys that exist again.
 
 Without admin rights Windows does not list what other accounts installed for themselves. That is no gap for an item in the user's own profile folder or their part of the registry, which only their own or the computer's programs can own. Any other item, such as one in ProgramData, is checked by the elevated helper, which sees every account. Any other failure to read the installed programs locks the whole review.
 

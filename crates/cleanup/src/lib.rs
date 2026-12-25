@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
 use wcleaner_backup::reviewed::Outcome;
-use wcleaner_core::{Approval, CleanupTarget, Module, OperationPlan};
+use wcleaner_core::{Approval, CleanupTarget, Module, OperationPlan, ReviewedSource};
 use wcleaner_storage::{
     OperationItemState as Item, OperationState as State, StorageError, Store, operation_item_key,
 };
@@ -29,6 +29,62 @@ pub struct Report {
     pub failed_items: usize,
     pub cancelled: bool,
     pub pending_restart: bool,
+    /// The item that stopped the run, or else the first one left in place, and
+    /// why. For the person at the screen. The journal has it with each item.
+    #[serde(skip)]
+    pub problem: Option<Problem>,
+}
+
+#[derive(Debug)]
+pub struct Problem {
+    pub item: String,
+    pub reason: String,
+}
+
+impl Report {
+    /// Says what was removed and names the item that got in the way.
+    pub fn summary(&self) -> String {
+        let state = if self.cancelled {
+            "Cancelled"
+        } else if self.pending_restart {
+            "Locked item. Restart and review with recover plan before recover resume --approve"
+        } else if self.failed_items > 0 {
+            "Stopped after failure"
+        } else {
+            "Finished"
+        };
+        let mut message = format!(
+            "{state} · {} removed · {} skipped · {}",
+            self.completed_items, self.skipped_items, self.operation_id
+        );
+        if let Some(problem) = &self.problem {
+            let kind = if self.failed_items > 0 {
+                "Failed"
+            } else if self.pending_restart {
+                "Locked"
+            } else {
+                "Skipped"
+            };
+            message.push_str(&format!("\n{kind}: {}\n{}", problem.item, problem.reason));
+            if self.failed_items == 0 && self.skipped_items > 1 {
+                message.push_str(&format!(
+                    "\nAnd {} more. See operation history.",
+                    self.skipped_items - 1
+                ));
+            }
+        }
+        message
+    }
+}
+
+fn item_name(target: &CleanupTarget) -> String {
+    match target {
+        CleanupTarget::ReviewedLeftover {
+            source: ReviewedSource::File { path, .. } | ReviewedSource::RegistryKey { path, .. },
+            ..
+        } => path.clone(),
+        _ => String::new(),
+    }
 }
 
 pub struct Execution<'a> {
@@ -175,11 +231,19 @@ impl Execution<'_> {
                 }
                 Ok(Outcome::Skipped { reason }) => {
                     report.skipped_items += 1;
+                    report.problem.get_or_insert_with(|| Problem {
+                        item: item_name(target),
+                        reason: reason.clone(),
+                    });
                     (Item::Skipped, json!({"reason":reason}))
                 }
                 Ok(Outcome::Locked) if prior != Some("pending_restart") && self.boot.is_some() => {
                     state = State::PendingRestart;
                     report.pending_restart = true;
+                    report.problem = Some(Problem {
+                        item: item_name(target),
+                        reason: "in use".into(),
+                    });
                     (
                         Item::PendingRestart,
                         json!({"boot":self.boot,"reason":"locked","approval_expiry":self.approval.expires_epoch_seconds}),
@@ -191,6 +255,10 @@ impl Execution<'_> {
                         .unwrap_or_else(|| "locked after retry or boot time unavailable".into());
                     report.failed_items += 1;
                     state = State::Failed;
+                    report.problem = Some(Problem {
+                        item: item_name(target),
+                        reason: error.clone(),
+                    });
                     (Item::Failed, json!({"error":error}))
                 }
             };

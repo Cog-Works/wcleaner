@@ -4,6 +4,7 @@ use super::{
     RegistryScanOptions, RegistryScanRoot, scan_file_roots, scan_registry_with_context,
 };
 use std::{
+    cmp::Reverse,
     collections::HashSet,
     sync::{
         Arc,
@@ -12,8 +13,8 @@ use std::{
 };
 use wcleaner_core::{
     AccountScope, Approval, CandidateAssessment, CandidateDisposition, CandidateReason,
-    CleanupTarget, Confidence, EvidenceKind, Module, OperationPlan, RegistryView, ScanIntensity,
-    normalize_path,
+    CleanupTarget, Confidence, EvidenceKind, Module, OperationPlan, RegistryView, ReviewedSource,
+    ScanIntensity, normalize_path,
 };
 
 const FOLDER: &str = "Folder · context only";
@@ -41,6 +42,8 @@ pub struct Item {
     pub context: &'static str,
     pub logical_bytes: u64,
     target: Option<CleanupTarget>,
+    /// The key itself, when its subkeys have to be removed first.
+    after_subkeys: Option<CleanupTarget>,
     selected: bool,
 }
 
@@ -172,6 +175,7 @@ impl Review {
                 target: eligible.then_some(CleanupTarget::File {
                     path: candidate.path,
                 }),
+                after_subkeys: None,
                 selected: false,
             });
         }
@@ -205,6 +209,7 @@ impl Review {
             let path = candidate.key_path;
             let view = candidate.view;
             let identity = (view == RegistryView::X64, path.clone());
+            let mut after_subkeys = None;
             let (parent, name, context, target) = match candidate.kind {
                 RegistryCandidateKind::Value => {
                     let Some(value_name) = candidate.value_name else {
@@ -229,18 +234,23 @@ impl Review {
                     } else {
                         "Key including its values"
                     };
-                    (
-                        format!("{view:?} · {parent}"),
-                        name,
-                        context,
-                        (!branch).then_some(CleanupTarget::RegistryKey {
-                            path: path.clone(),
-                            view,
-                        }),
-                    )
+                    let parent = format!("{view:?} · {parent}");
+                    let key = CleanupTarget::RegistryKey {
+                        path: path.clone(),
+                        view,
+                    };
+                    let target = if branch {
+                        after_subkeys = Some(key);
+                        None
+                    } else {
+                        Some(key)
+                    };
+                    (parent, name, context, target)
                 }
             };
             let unreadable = incomplete.contains(&identity);
+            let eligible =
+                !unreadable && candidate.assessment.disposition == CandidateDisposition::Candidate;
             self.registry.push(Item {
                 path,
                 parent,
@@ -251,10 +261,8 @@ impl Review {
                 } else {
                     context
                 },
-                target: target.filter(|_| {
-                    !unreadable
-                        && candidate.assessment.disposition == CandidateDisposition::Candidate
-                }),
+                target: target.filter(|_| eligible),
+                after_subkeys: after_subkeys.filter(|_| eligible),
                 assessment: candidate.assessment,
                 selected: false,
             });
@@ -271,8 +279,9 @@ impl Review {
             }
         }
         for item in &mut self.registry {
-            if item.context == KEY_WITH_SUBKEYS {
-                item.context = "Key with subkeys · remove those first, then scan again";
+            if let Some(key) = item.after_subkeys.take() {
+                item.context = "Key including its values · removed after its subkeys";
+                item.target = Some(key);
             }
         }
     }
@@ -292,7 +301,7 @@ impl Review {
     pub fn capture_identities(
         &mut self,
         owner_sha256: &str,
-        mut capture: impl FnMut(&CleanupTarget) -> Result<wcleaner_core::ReviewedSource, String>,
+        mut capture: impl FnMut(&CleanupTarget) -> Result<ReviewedSource, String>,
     ) {
         self.approved = None;
         for item in self.files.iter_mut().chain(&mut self.registry) {
@@ -363,14 +372,18 @@ impl Review {
             return;
         }
         // Keep the product registration available until file ownership checks finish.
-        targets.sort_by_key(|target| {
-            !matches!(
-                target,
-                CleanupTarget::ReviewedLeftover {
-                    source: wcleaner_core::ReviewedSource::File { .. },
-                    ..
-                }
-            )
+        // An uninstalled program has none, and its keys go after their subkeys.
+        targets.sort_by_key(|target| match target {
+            CleanupTarget::ReviewedLeftover {
+                source: ReviewedSource::File { .. },
+                ..
+            } => (false, Reverse(0)),
+            CleanupTarget::ReviewedLeftover {
+                source: ReviewedSource::RegistryKey { path, .. },
+                uninstalled_root: Some(_),
+                ..
+            } => (true, Reverse(path.matches('\\').count())),
+            _ => (true, Reverse(0)),
         });
         let plan = OperationPlan {
             id: operation_id,

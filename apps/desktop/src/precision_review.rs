@@ -515,7 +515,7 @@ impl Panel<'_> {
             .clamp(1, TREE_PAGE) as f32;
         let extra = usize::from(len > TREE_PAGE)
             + usize::from(s.notes_count() > 0)
-            + usize::from(!s.status.is_empty());
+            + s.status.lines().count();
         let size = HEADER
             + TOOLBAR
             + FOOTER

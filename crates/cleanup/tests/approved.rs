@@ -645,3 +645,80 @@ fn files_of_an_uninstalled_program_take_their_empty_folders_with_them() {
 fn check_file(path: &Path, contents: &str) {
     assert_eq!(fs::read_to_string(path).unwrap(), contents);
 }
+
+#[test]
+fn a_read_only_file_is_removed_and_comes_back_read_only() {
+    let f = Fixture::new();
+    let file = f.dir.path().join("app/readonly");
+    fs::write(&file, "x").unwrap();
+    let mut permissions = fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&file, permissions).unwrap();
+    let file = file.canonicalize().unwrap();
+    let target = CleanupTarget::ReviewedLeftover {
+        owner_sha256: install_entry_identity_hash(&f.entry),
+        source: preview(
+            &CleanupTarget::File {
+                path: file.display().to_string(),
+            },
+            &f.registry,
+        )
+        .unwrap(),
+        uninstalled_root: None,
+    };
+    let vault = f.dir.path().join("vault");
+    let apply = |allowed: bool| {
+        Recovery {
+            vault: &vault,
+            operation_id: "readonly",
+            now: 110,
+            space: &Space(true),
+            security: None,
+            registry: &f.registry,
+        }
+        .apply(&target, || Ok(allowed), |_| panic!("not a key"))
+        .unwrap()
+    };
+    // The second call finds the backup that the first one left behind.
+    assert!(matches!(apply(false), Outcome::Skipped { .. }));
+    check_file(&file, "x");
+    let Outcome::Applied { backup_id } = apply(true) else {
+        panic!("a read-only file was not removed")
+    };
+    assert!(!file.exists());
+    f.check("keep", "keep");
+
+    wcleaner_backup::restore_backup(&vault, &backup_id, None).unwrap();
+    check_file(&file, "x");
+    assert!(fs::metadata(&file).unwrap().permissions().readonly());
+}
+
+#[test]
+fn the_summary_names_the_item_that_got_in_the_way() {
+    let run = |outcome: fn(usize) -> Result<Outcome, String>| {
+        let f = Fixture::new();
+        let report = f
+            .execution(100)
+            .run(&mut f.store(), false, || false, outcome)
+            .unwrap();
+        // The journal keeps paths with their items only.
+        assert!(!serde_json::json!(report).to_string().contains("denied"));
+        report.summary()
+    };
+    let failed = run(|i| match i {
+        0 => Ok(Outcome::Skipped {
+            reason: "changed".into(),
+        }),
+        _ => Err("denied".into()),
+    });
+    assert!(failed.starts_with("Stopped after failure · 0 removed · 1 skipped"));
+    assert!(failed.contains("\nFailed: ") && failed.ends_with("b\ndenied"));
+
+    let skipped = run(|_| {
+        Ok(Outcome::Skipped {
+            reason: "denied".into(),
+        })
+    });
+    assert!(skipped.starts_with("Finished · 0 removed · 4 skipped"));
+    assert!(skipped.contains("a\ndenied\nAnd 3 more."));
+}

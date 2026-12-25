@@ -446,32 +446,46 @@ fn worker_removes_reviewed_leftovers_of_a_program_that_is_no_longer_registered()
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, b"fixture").unwrap();
     }
-    windows_registry::CURRENT_USER
-        .create(format!(r"{}\Window", made.key))
-        .unwrap()
-        .set_string("Theme", "dark")
-        .unwrap();
+    let mut permissions = std::fs::metadata(&log).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&log, permissions).unwrap();
+    // `Group` holds nothing itself. The other two keys have a value.
+    for (key, name, value) in [
+        (made.key.clone(), "Version", "1"),
+        (format!(r"{}\Group\Window", made.key), "Theme", "dark"),
+    ] {
+        windows_registry::CURRENT_USER
+            .create(key)
+            .unwrap()
+            .set_string(name, value)
+            .unwrap();
+    }
 
     let registry = wcleaner_windows::WindowsRegistryBackupIo::default();
     let leftover = |target: CleanupTarget, root: String| CleanupTarget::ReviewedLeftover {
         owner_sha256: "0".repeat(64),
-        source: wcleaner_backup::reviewed::preview(&target, &registry).unwrap(),
+        source: wcleaner_backup::reviewed::preview_uninstalled(&target, &registry).unwrap(),
         uninstalled_root: Some(root),
     };
     let folder = made.folder.display().to_string();
     let mut plan = quarantine_plan(leftover(file_target(&log), folder.clone()));
     plan.account_scope = AccountScope::CurrentUser;
-    plan.targets.push(leftover(
-        CleanupTarget::RegistryKey {
-            path: format!(r"HKCU\{}\Window", made.key),
-            view: wcleaner_core::RegistryView::X64,
-        },
-        format!(r"HKCU\{}", made.key),
-    ));
+    let key = |below: &str| {
+        leftover(
+            CleanupTarget::RegistryKey {
+                path: format!(r"HKCU\{}{below}", made.key),
+                view: wcleaner_core::RegistryView::X64,
+            },
+            format!(r"HKCU\{}", made.key),
+        )
+    };
+    plan.targets.push(key(r"\Group\Window"));
     // Outside the program's folder, and a root that no single program owns.
     plan.targets.push(leftover(file_target(&keep), folder));
     plan.targets
         .push(leftover(file_target(&keep), local.display().to_string()));
+    plan.targets.push(key(r"\Group"));
+    plan.targets.push(key(""));
 
     let installed = wcleaner_windows::discover_desktop_installs_with_evidence().unwrap();
     assert!(installed.is_complete(), "{:?}", installed.issues);
@@ -485,17 +499,21 @@ fn worker_removes_reviewed_leftovers_of_a_program_that_is_no_longer_registered()
             },
         ))
     };
-    for index in [2, 3] {
+    // The last two are keys that still have subkeys.
+    for index in [2, 3, 4, 5] {
         let refused = apply(index);
         assert!(refused["result"]["Skipped"].is_object(), "{refused}");
     }
     assert_eq!(std::fs::read(&keep).unwrap(), b"fixture");
 
-    let key = apply(1);
-    assert!(key["result"]["Applied"].is_object(), "{key}");
+    let keys = [1, 4, 5].map(|index| {
+        let key = apply(index);
+        assert!(key["result"]["Applied"].is_object(), "{key}");
+        find_string(&key, "backup_id").unwrap()
+    });
     assert!(
         windows_registry::CURRENT_USER.open(&made.key).is_err(),
-        "the empty parent key goes too"
+        "the program's own key goes too"
     );
     let file = apply(0);
     let backup_id = find_string(&file, "backup_id").unwrap_or_else(|| panic!("{file}"));
@@ -505,4 +523,24 @@ fn worker_removes_reviewed_leftovers_of_a_program_that_is_no_longer_registered()
     let restored = session.send(&restore_request(&plan, &backup_id));
     assert_eq!(status(&restored), "completed", "{restored}");
     assert_eq!(std::fs::read(&log).unwrap(), b"fixture");
+    assert!(std::fs::metadata(&log).unwrap().permissions().readonly());
+
+    // A subkey comes back first, and restoring the key above keeps it.
+    for id in [&keys[0], &keys[2]] {
+        let restored = session.send(&request(
+            &plan,
+            PrivilegedOperation::RestoreRegistryKey {
+                operation_id: plan.id.clone(),
+                backup_id: id.clone(),
+            },
+        ));
+        assert_eq!(status(&restored), "completed", "{restored}");
+    }
+    for (key, name, value) in [
+        (made.key.clone(), "Version", "1"),
+        (format!(r"{}\Group\Window", made.key), "Theme", "dark"),
+    ] {
+        let key = windows_registry::CURRENT_USER.open(key).unwrap();
+        assert_eq!(key.get_string(name).unwrap(), value);
+    }
 }

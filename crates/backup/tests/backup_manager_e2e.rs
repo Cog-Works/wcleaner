@@ -1260,3 +1260,82 @@ fn e2e_exact_recreated_file_is_audit_completed_without_payload_restore() {
             && entry.payload_json.contains("no payload rewrite was needed")
     }));
 }
+
+/// Leftover keys are backed up after their subkeys were removed. The subkey may
+/// be restored on its own before the key above it.
+#[test]
+fn e2e_leftover_key_comes_back_around_a_subkey_that_was_restored_first() {
+    use wcleaner_backup::registry::{
+        RegistryBackupContext, RegistryKeySnapshot, RegistryValueSnapshot, backup_registry_key,
+    };
+    use wcleaner_core::RegistryView;
+
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    let operation_id = "op-leftover-key";
+    let key_path = r"HKCU\Software\WCleanerFixture\App";
+    let view = RegistryView::X64;
+    let key = |path: String, value: Option<&str>| RegistryKeySnapshot {
+        key_path: path,
+        view: RegistryView::X64,
+        security_descriptor_sddl: None,
+        values: value
+            .map(|value| RegistryValueSnapshot {
+                name: "Setting".into(),
+                data: registry_value_data(value),
+            })
+            .into_iter()
+            .collect(),
+        subkeys: std::collections::BTreeMap::new(),
+    };
+    let mut registry = SyntheticRegistry::new("fixture-machine");
+    registry.insert(key(key_path.into(), Some("app")));
+    let mut store = Store::open(temp.path().join("history.db")).unwrap();
+    let plan = OperationPlan {
+        id: operation_id.into(),
+        module: Module::DesktopUninstall,
+        account_scope: AccountScope::CurrentUser,
+        scan_intensity: Some(ScanIntensity::Safe),
+        targets: vec![CleanupTarget::RegistryKey {
+            path: key_path.into(),
+            view: view.clone(),
+        }],
+        requested_by_sid: "fixture-user".into(),
+        created_epoch_seconds: 1,
+    };
+    store
+        .record_operation(&plan, OperationState::Completed, 2)
+        .unwrap();
+    backup_registry_key(
+        &registry,
+        &view,
+        key_path,
+        RegistryBackupContext {
+            vault: &vault,
+            operation_id,
+            now_epoch_seconds: 20,
+            disk_space_probe: &AllowSpace,
+        },
+    )
+    .unwrap();
+
+    let mut current = key(key_path.into(), None);
+    let window = key(format!(r"{key_path}\Window"), Some("dark"));
+    current.subkeys.insert("Window".into(), window.clone());
+    registry.insert(current);
+    let report = execute_operation_rollback(
+        &mut store,
+        &vault,
+        operation_id,
+        None,
+        None,
+        &mut registry,
+        100,
+    )
+    .unwrap();
+    assert_eq!(report.restored_backup_ids.len(), 1);
+    assert!(report.conflicted.is_empty());
+    let restored = &registry.keys[&SyntheticRegistry::key_id(&view, key_path)];
+    assert_eq!(restored.values, key(String::new(), Some("app")).values);
+    assert_eq!(restored.subkeys["Window"], window);
+}

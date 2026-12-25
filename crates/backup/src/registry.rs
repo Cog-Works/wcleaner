@@ -267,6 +267,29 @@ pub fn backup_registry_values(
     Ok(manifest)
 }
 
+pub(crate) fn value_names(snapshot: &RegistryKeySnapshot) -> Vec<String> {
+    snapshot.values.iter().map(|v| v.name.clone()).collect()
+}
+
+/// A leftover key is backed up after its subkeys, so its backup has none.
+/// Replacing the whole key would delete subkeys that were restored before it.
+fn restores_values_only(
+    io: &dyn RegistryBackupIo,
+    snapshot: &RegistryKeySnapshot,
+) -> Result<bool, RegistryBackupError> {
+    if !snapshot.subkeys.is_empty()
+        || !io
+            .key_exists(&snapshot.view, &snapshot.key_path)
+            .map_err(RegistryBackupError::Target)?
+    {
+        return Ok(false);
+    }
+    let current = io
+        .snapshot_key(&snapshot.view, &snapshot.key_path)
+        .map_err(RegistryBackupError::Target)?;
+    Ok(!current.subkeys.is_empty())
+}
+
 pub fn restore_registry_backup(
     io: &mut dyn RegistryBackupIo,
     vault: &Path,
@@ -285,7 +308,11 @@ pub fn restore_registry_backup(
     if !manifest.selected_value_names.is_empty() && manifest.format_version < 2 {
         return Err(RegistryBackupError::CorruptBackup);
     }
-    if manifest.selected_value_names.is_empty() {
+    if manifest.selected_value_names.is_empty() && restores_values_only(io, &snapshot)? {
+        let names = value_names(&snapshot);
+        io.restore_selected_values(&snapshot, &names)
+            .map_err(RegistryBackupError::Target)?;
+    } else if manifest.selected_value_names.is_empty() {
         io.restore_key(&snapshot)
             .map_err(RegistryBackupError::Target)?;
     } else {

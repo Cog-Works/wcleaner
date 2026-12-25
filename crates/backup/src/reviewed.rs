@@ -3,7 +3,9 @@ use super::{
     BackupError, DiskSpaceProbe, SecurityMetadataIo, backup_path, is_reparse_point,
     reject_alternate_streams,
 };
-use crate::registry::{RegistryBackupContext, RegistryBackupIo, backup_registry_key};
+use crate::registry::{
+    RegistryBackupContext, RegistryBackupIo, RegistryKeySnapshot, backup_registry_key,
+};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 use wcleaner_core::{
@@ -115,6 +117,31 @@ fn file_source(path: &str, file: &fs::File) -> Result<ReviewedSource, BackupErro
     })
 }
 
+fn key_source(snapshot: &RegistryKeySnapshot) -> Result<ReviewedSource, String> {
+    Ok(ReviewedSource::RegistryKey {
+        path: snapshot.key_path.clone(),
+        view: snapshot.view.clone(),
+        sha256: approval_fingerprint(
+            &serde_json::to_vec_pretty(snapshot).map_err(|e| e.to_string())?,
+        ),
+    })
+}
+
+/// Like [`preview`], but a key may have subkeys, which are reviewed as items of
+/// their own. Its identity is what it looks like once they are gone. Until
+/// then the removal finds something else and leaves the key alone.
+pub fn preview_uninstalled(
+    target: &CleanupTarget,
+    io: &dyn RegistryBackupIo,
+) -> Result<ReviewedSource, String> {
+    let CleanupTarget::RegistryKey { path, view } = target else {
+        return preview(target, io);
+    };
+    let mut snapshot = io.snapshot_key(view, path)?;
+    snapshot.subkeys.clear();
+    key_source(&snapshot)
+}
+
 pub fn preview(
     target: &CleanupTarget,
     io: &dyn RegistryBackupIo,
@@ -128,44 +155,26 @@ pub fn preview(
             if !snapshot.subkeys.is_empty() {
                 return Err("not a leaf".into());
             }
-            Ok(ReviewedSource::RegistryKey {
-                path: path.clone(),
-                view: view.clone(),
-                sha256: approval_fingerprint(
-                    &serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?,
-                ),
-            })
+            key_source(&snapshot)
         }
         _ => Err("expected an exclusively owned file or registry leaf".into()),
     }
 }
 
-#[cfg(windows)]
-fn remove_leaf(file: fs::File, _path: &Path) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: mark only the verified, exclusively write/delete-locked file for
-    // deletion. The handle and the correctly sized disposition outlive the call.
-    if unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            (&raw const disposition).cast(),
-            std::mem::size_of_val(&disposition) as u32,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
+/// Deletes the open, verified file. Its backup exists by now. When Windows
+/// refuses, the file is untouched, so one protected file must not keep the
+/// other approved items from being removed. Only an unclear result is an error.
+fn remove_leaf(file: fs::File, path: &Path) -> Result<Option<Outcome>, String> {
+    match crate::junk_delete::delete_open_file(file, path) {
+        Ok(_) => Ok(None),
+        Err(error) if is_lock(&error) => Ok(Some(Outcome::Locked)),
+        Err(BackupError::Io(error)) if error.raw_os_error().is_some() => {
+            Ok(Some(Outcome::Skipped {
+                reason: format!("Windows refused to delete it: {error}"),
+            }))
+        }
+        Err(error) => Err(error.to_string()),
     }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn remove_leaf(_file: fs::File, path: &Path) -> std::io::Result<()> {
-    fs::remove_file(path)
 }
 
 /// An uninstalled program does not need its folders. Windows refuses to remove
@@ -215,14 +224,37 @@ pub struct Recovery<'a> {
     pub registry: &'a dyn RegistryBackupIo,
 }
 
+#[cfg(unix)]
+fn flush_file(path: &Path) -> std::io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+/// Windows only flushes a file that is open for writing, and refuses to open a
+/// read-only one that way. The copy of a read-only file is read-only too, so
+/// it loses that mark for the moment of the flush.
+#[cfg(windows)]
+fn flush_file(path: &Path) -> std::io::Result<()> {
+    let kept = fs::metadata(path)?.permissions();
+    let open = || fs::OpenOptions::new().write(true).open(path);
+    if !kept.readonly() {
+        return open()?.sync_all();
+    }
+    let mut writable = kept.clone();
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "on Windows this only clears the read-only attribute"
+    )]
+    writable.set_readonly(false);
+    fs::set_permissions(path, writable)?;
+    let flushed = open().and_then(|file| file.sync_all());
+    fs::set_permissions(path, kept)?;
+    flushed
+}
+
 // Flush both published files, including on reuse after a previous failure.
 fn flush_backup(root: &Path, payload: &str) -> Result<(), String> {
     for name in [payload, "manifest.json"] {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(root.join(name))
-            .and_then(|file| file.sync_all())
-            .map_err(|e| e.to_string())?;
+        flush_file(&root.join(name)).map_err(|e| format!("backup could not be saved: {e}"))?;
     }
     #[cfg(unix)]
     for directory in root.ancestors().take(2) {
@@ -267,6 +299,11 @@ impl Recovery<'_> {
             view: view.clone(),
         };
         if preview(&plain, self.registry).as_ref().ok() != Some(source) {
+            if preview_uninstalled(&plain, self.registry).as_ref().ok() == Some(source) {
+                return Ok(Outcome::Skipped {
+                    reason: "it still has subkeys".into(),
+                });
+            }
             return Ok(stale());
         }
         let manifest = backup_registry_key(
@@ -362,7 +399,9 @@ impl Recovery<'_> {
         {
             return Err(BackupError::InvalidManifest.to_string());
         }
-        remove_leaf(file, leaf).map_err(|e| e.to_string())?;
+        if let Some(outcome) = remove_leaf(file, leaf)? {
+            return Ok(outcome);
+        }
         Ok(Outcome::Applied {
             backup_id: manifest.backup_id,
         })

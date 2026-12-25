@@ -5,7 +5,7 @@ use std::{
 };
 use wcleaner_core::{
     AccountScope, ApprovalError, CleanupTarget, Confidence, EvidenceKind, OwnershipEvidence,
-    RegistryView, ScanIntensity, normalize_path,
+    RegistryView, ReviewedSource, ScanIntensity, normalize_path,
 };
 use wcleaner_scanner::{
     FileScanRoot, RegistryProvider, RegistryScanRoot,
@@ -207,4 +207,68 @@ fn publisher_substring_in_shared_startup_value_cannot_authorize_another_product(
         review.approve("startup".into(), "fixture-user".into(), 100);
         assert!(review.approved(101).is_none());
     }
+}
+
+/// `App` has the subkey `Window`, which has the subkey `Pane`.
+struct NestedKeys;
+
+impl RegistryProvider for NestedKeys {
+    fn subkeys(&self, _: &RegistryView, path: &str) -> Result<Vec<String>, String> {
+        Ok(match path.rsplit('\\').next() {
+            Some("App") => vec!["Window".into()],
+            Some("Window") => vec!["Pane".into()],
+            _ => vec![],
+        })
+    }
+
+    fn values(&self, _: &RegistryView, _: &str) -> Result<Vec<(String, String)>, String> {
+        Ok(vec![("Setting".into(), "1".into())])
+    }
+}
+
+#[test]
+fn keys_with_subkeys_can_go_after_an_uninstall_and_follow_their_subkeys() {
+    let app = r"HKCU\Software\App";
+    let scan = |uninstalled: bool| {
+        let mut review = review();
+        review.scan(
+            vec![],
+            vec![root(app, RegistryView::X64, false)],
+            &NestedKeys,
+            Arc::default(),
+        );
+        if uninstalled {
+            review.set_uninstalled_roots(vec![app.into()]);
+        }
+        review.capture_identities("owner", |target| {
+            let CleanupTarget::RegistryKey { path, view } = target else {
+                panic!("{target:?}")
+            };
+            Ok(ReviewedSource::RegistryKey {
+                path: path.clone(),
+                view: view.clone(),
+                sha256: "0".repeat(64),
+            })
+        });
+        review.select(Tree::Registry, None, true);
+        review.approve("keys".into(), "fixture-user".into(), 100);
+        let (plan, _) = review.approved(101).unwrap();
+        plan.targets
+            .iter()
+            .map(|target| match target {
+                CleanupTarget::ReviewedLeftover {
+                    source: ReviewedSource::RegistryKey { path, .. },
+                    ..
+                } => path.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let pane = r"hkcu\software\app\window\pane";
+    assert_eq!(
+        scan(true),
+        [pane, r"hkcu\software\app\window", r"hkcu\software\app"]
+    );
+    // An installed program still uses the keys above.
+    assert_eq!(scan(false), [pane]);
 }
