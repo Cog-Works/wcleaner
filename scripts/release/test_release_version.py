@@ -1,4 +1,5 @@
 """Offline tests for version allocation and deterministic package provenance."""
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -51,17 +52,43 @@ class ReleaseVersionTests(unittest.TestCase):
                                                     (False, False, 0, False)):
             with tempfile.TemporaryDirectory() as temp:
                 out = Path(temp) / "out"
-                env = {"GITHUB_SHA": SHA, "GITHUB_REPOSITORY": v.REPO, "GITHUB_EVENT_NAME": "push",
+                env = {"GITHUB_SHA": SHA, "GITHUB_REPOSITORY": v.REPO, "GITHUB_EVENT_NAME": "workflow_dispatch",
                        "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true", "GITHUB_OUTPUT": str(out)}
                 remote = {"refs/heads/main": SHA, "refs/tags/v1.2.3": SHA}
                 initial = remote if existing else {"refs/heads/main": SHA}
                 with patch.dict(os.environ, env, clear=True), patch.object(v, "branch_is_current", return_value=current), \
+                        patch.object(v, "ci_passed", return_value=True), \
                         patch.object(v, "run", return_value=SHA) as cli, \
                         patch.object(v, "original", return_value='[workspace.package]\nversion = "1.2.3"'), \
                         patch.object(v, "refs", side_effect=[initial, remote]):
                     v.allocate()
                 self.assertEqual(sum(call.args[:2] == ("gh", "api") for call in cli.call_args_list), writes)
                 self.assertEqual(out.is_file(), reported)
+
+
+    def test_allocation_refuses_untested_commits_and_merges(self):
+        env = {"GITHUB_SHA": SHA, "GITHUB_REPOSITORY": v.REPO, "GITHUB_EVENT_NAME": "workflow_dispatch",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true"}
+        for event, passed, message in (("push", True, "started on protected main"),
+                                       ("workflow_dispatch", False, "has not passed")):
+            with self.subTest(event=event), patch.dict(os.environ, env | {"GITHUB_EVENT_NAME": event}, clear=True), \
+                    patch.object(v, "branch_is_current", return_value=True), \
+                    patch.object(v, "ci_passed", return_value=passed), \
+                    patch.object(v, "run", return_value=SHA) as cli:
+                with self.assertRaisesRegex(ValueError, message):
+                    v.allocate()
+                self.assertFalse(any(call.args[:1] == ("gh",) for call in cli.call_args_list))
+
+    def test_only_the_newest_main_run_of_this_commit_counts_as_passed(self):
+        good = {"id": 2, "head_sha": SHA, "head_branch": "main", "event": "push",
+                "status": "completed", "conclusion": "success"}
+        for runs, expected in (([good], True), ([], False),
+                               ([good | {"head_sha": OTHER}], False), ([good | {"event": "pull_request"}], False),
+                               ([good | {"status": "in_progress", "conclusion": None}], False),
+                               ([good, good | {"id": 3, "conclusion": "failure"}], False),
+                               ([good, good | {"id": 1, "conclusion": "failure"}], True)):
+            with self.subTest(runs=runs), patch.object(v, "run", return_value=json.dumps({"workflow_runs": runs})):
+                self.assertEqual(v.ci_passed(SHA), expected)
 
 
 if __name__ == "__main__":

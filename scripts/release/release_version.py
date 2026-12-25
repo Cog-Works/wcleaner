@@ -98,15 +98,26 @@ def branch_is_current(sha):
     return data.get("commit", {}).get("sha") == sha
 
 
+def ci_passed(sha):
+    runs = json.loads(run("gh", "api", f"repos/{REPO}/actions/workflows/ci.yml/runs"
+                          f"?branch=main&event=push&head_sha={sha}&per_page=100"))["workflow_runs"]
+    # The newest run decides, so an older success can't hide a later failure.
+    newest = max((r for r in runs if r["head_sha"] == sha and r["head_branch"] == "main"
+                  and r["event"] == "push"), key=lambda r: r["id"], default={})
+    return newest.get("status") == "completed" and newest.get("conclusion") == "success"
+
+
 def allocate():
     sha = os.environ["GITHUB_SHA"]
-    if (os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_EVENT_NAME") != "push"
+    if (os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
             or os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_REF_PROTECTED") != "true"
             or not SHA.fullmatch(sha) or run("git", "rev-parse", "HEAD") != sha):
-        raise ValueError("Allocation is only available to the protected main CI job")
+        raise ValueError("Allocation is only available to a release started on protected main")
     if not branch_is_current(sha):
-        print("Allocation skipped: a newer main commit superseded this CI run.")
+        print("Allocation skipped: a newer main commit superseded this release.")
         return
+    if not ci_passed(sha):
+        raise ValueError("The ci workflow has not passed for this main commit. Wait for it, then start the release again.")
     remote = refs()
     if remote.get("refs/heads/main") != sha:
         print("Allocation skipped: main advanced during tag discovery.")

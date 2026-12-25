@@ -1,0 +1,56 @@
+name: Release WCleaner
+
+# Nothing is released by a merge. Start this from Actions, on main, when the
+# newest commit has passed ci. It publishes the next version for everyone.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  allocate-windows-version:
+    if: github.repository == 'Cog-Works/wcleaner' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: wcleaner-create-version-tag
+      queue: max
+    outputs:
+      tag: ${{ steps.allocate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: allocate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/release/release_version.py allocate
+
+  dispatch-windows-packages:
+    needs: allocate-windows-version
+    if: needs.allocate-windows-version.outputs.tag != '' && github.repository == 'Cog-Works/wcleaner' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Dispatch the Store build and opt in to the standalone pre-release
+        env:
+          RELEASE_TAG: ${{ needs.allocate-windows-version.outputs.tag }}
+          APPROVED_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repository=Cog-Works/wcleaner
+          [[ "$RELEASE_TAG" =~ ^v[1-9][0-9]*\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          gh api "repos/$repository/branches/main" | jq -e --arg sha "$APPROVED_SHA" '.name == "main" and .protected == true and .commit.sha == $sha' >/dev/null
+          gh api "repos/$repository/git/ref/tags/$RELEASE_TAG" | jq -e --arg sha "$APPROVED_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+          gh workflow run windows-store-package.yml --repo "$repository" --ref main -f "release_tag=$RELEASE_TAG" -f "source_sha=$APPROVED_SHA" -f certify=false
+          gh workflow run windows-setup-preview.yml --repo "$repository" --ref main -f "release_tag=$RELEASE_TAG" -f "source_sha=$APPROVED_SHA" -f publish_pre_release=true
+          echo "Dispatched Store packaging and the unsigned standalone pre-release for $RELEASE_TAG; check their own runs for results." >> "$GITHUB_STEP_SUMMARY"

@@ -1,10 +1,11 @@
 # Shared release tag for WCleaner
-After the Windows and license jobs pass, a push to protected main reserves the
-next patch at or above the workspace's version in its major/minor lane.
+Merging releases nothing. Someone starts `Release WCleaner` in GitHub Actions on
+main once the newest commit has passed ci. That run reserves the next patch at
+or above the workspace's version in its major/minor lane.
 For example, v1.2.3 maps to Cargo and Setup 1.2.3 and Store MSIX 1.2.3.0.
 The allocator queues serially and never creates a second tag for a commit.
 Only the current protected main tip participates. If a newer commit lands
-first, the older CI result may be superseded; a tag is never moved.
+first, the release run may be superseded; a tag is never moved.
 
 Package builds stamp the exact tag into Cargo.toml and Cargo.lock in their
 ephemeral checkouts. The Setup uses this version for WiX; the MSIX manifest
@@ -12,14 +13,14 @@ uses the same version plus a fourth component of 0. Receipts record the
 original Git SHA and release tag. Main never receives version-bump commits.
 
 The CI-created tag explicitly dispatches both artifact builds from main with
-certification off. An existing exact tag on a CI rerun is a no-op, avoiding
+certification off. An existing exact tag on a second release run is a no-op, avoiding
 duplicate builds. After a partial dispatch, run only the missing packaging
 workflow from main with the existing tag (for Store also supply the exact
 source SHA and leave certify off). If main has already moved, the next green
-tip receives its own version. Normal externally pushed tags still trigger
+tip needs its own release run and version. Normal externally pushed tags still trigger
 both artifact builds, subject to the same source checks. Protect v* tags
-against manual changes and retain the original release bytes. This automation
-never creates a GitHub Release or submits to Partner Center.
+against manual changes and retain the original release bytes. The Setup build
+is published as an unsigned GitHub pre-release. Nothing is submitted to Partner Center.
 
 For Store updates, complete and publish the first submission manually, and
 verify the account can associate an Entra application. Configure GitHub

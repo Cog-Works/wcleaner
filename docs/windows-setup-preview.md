@@ -4,8 +4,8 @@ The regular CI job still packages an unsigned MSI smoke artifact. The separate
 standalone preview workflow builds the versioned Windows x64 offline Inno Setup
 EXE, validates the embedded binaries, and does not run the package on CI.
 
-After tests and license checks pass on protected `main`, CI allocates a lightweight
-version tag and explicitly dispatches the Setup workflow against that exact SHA.
+Merging releases nothing. Starting `Release WCleaner` in GitHub Actions on protected
+`main`, after ci has passed for its newest commit, allocates a lightweight version tag and explicitly dispatches the Setup workflow against that exact SHA.
 The explicit dispatch matters: tags created with `GITHUB_TOKEN` do not fire a
 second workflow. PRs, tag pushes and manual dispatches without the explicit
 `publish_pre_release` option still produce **lab-only** artifacts. Legacy builds
