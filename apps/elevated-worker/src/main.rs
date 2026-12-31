@@ -96,6 +96,9 @@ fn recoverable_removal_context<'a>(
 static BACKUP_VAULT_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 fn backup_vault_path() -> std::path::PathBuf {
+    if wcleaner_windows::store_channel() {
+        return wcleaner_windows::default_backup_vault();
+    }
     if let Some(path) = BACKUP_VAULT_OVERRIDE.get() {
         return path.clone();
     }
@@ -894,6 +897,11 @@ fn apply_reviewed_leftover(
 }
 
 fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
+    if let Err(detail) = wcleaner_windows::validate_store_plan(&request.plan)
+        .and_then(|()| wcleaner_windows::validate_store_operation(&request.operation))
+    {
+        return serde_json::json!({"status": "failed", "operation": request.operation, "detail": detail});
+    }
     let vault = backup_vault_path();
     let needs_vault = matches!(
         request.operation,
@@ -2604,7 +2612,7 @@ fn execute_typed_operation(request: &PrivilegedRequest) -> serde_json::Value {
                             }
                             _ => None,
                         });
-                    if forced_msi {
+                    if forced_msi || (wcleaner_windows::store_channel() && invocation.windows_installer) {
                         validate_forced_msi_installation_context(&invocation)?;
                     }
                     let mut result = run_vendor_invocation(&invocation)?;
@@ -3114,6 +3122,11 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args = std::env::args().collect::<Vec<_>>();
+    if wcleaner_windows::store_channel() && (args.len() != 3 || args[1] != "--ipc") {
+        anyhow::bail!(
+            "Store edition worker accepts only a single authenticated --ipc session; standby and custom vault paths are disabled"
+        );
+    }
     if args.len() == 3 && args[1] == "--ipc" {
         wcleaner_backup::validate_backup_vault_path(&backup_vault_path())
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;

@@ -38,6 +38,7 @@ mod setup;
 mod standby;
 mod store_app_inventory;
 mod store_app_operations;
+mod store_policy;
 pub use elevation::{
     default_backup_vault, ensure_backup_vault, machine_backup_vault, plan_needs_admin,
     user_backup_vault,
@@ -57,6 +58,7 @@ pub use setup::*;
 pub use standby::{ask_for_admin_once, launch_worker_from_standby, serve_standby};
 pub use store_app_inventory::*;
 pub use store_app_operations::*;
+pub use store_policy::{store_channel, validate_store_operation, validate_store_plan};
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
@@ -8289,15 +8291,16 @@ fn shell_launch_worker(
     }
     let worker_wide = registry_wide(&worker.to_string_lossy());
     let verb_wide = registry_wide(if needs_admin { "runas" } else { "open" });
-    let vault_parameter = match std::env::var_os("WCLEANER_BACKUP_VAULT") {
-        Some(path) => {
-            let path = std::path::PathBuf::from(path);
-            wcleaner_backup::validate_backup_vault_path(&path)
-                .map_err(|error| ElevatedLaunchError::Failed(error.to_string()))?;
-            format!(" --vault \"{}\"", path.display())
-        }
-        None => String::new(),
-    };
+    let vault_parameter =
+        match std::env::var_os("WCLEANER_BACKUP_VAULT").filter(|_| !store_channel()) {
+            Some(path) => {
+                let path = std::path::PathBuf::from(path);
+                wcleaner_backup::validate_backup_vault_path(&path)
+                    .map_err(|error| ElevatedLaunchError::Failed(error.to_string()))?;
+                format!(" --vault \"{}\"", path.display())
+            }
+            None => String::new(),
+        };
     let parameters = format!("{arguments}{vault_parameter}");
     let parameters_wide = registry_wide(&parameters);
     let directory_wide = registry_wide(
@@ -8795,7 +8798,8 @@ pub fn validate_vendor_executable_trust(
     binding: &VendorExecutableBinding,
     approved_unsigned_sha256: Option<&str>,
 ) -> Result<(), String> {
-    if binding.signature_status == "NotSigned"
+    if !store_channel()
+        && binding.signature_status == "NotSigned"
         && approved_unsigned_sha256 == Some(binding.sha256.as_str())
     {
         return Ok(());
@@ -9002,6 +9006,30 @@ fn resolve_vendor_uninstall_invocation_with_mode(
         validate_vendor_program_path(&parsed.program)
             .map_err(VendorUninstallPlanError::UnsafeCommand)?;
     }
+    if store_channel() {
+        if parsed.windows_installer {
+            // Do not forward registration-supplied MSI arguments to an elevated
+            // process. Use the enumerated, validated product GUID and fixed flags.
+            let mut invocation = resolve_forced_msi_uninstall_invocation(entries, stable_id)?;
+            invocation.quiet_command = quiet_command;
+            if !quiet_command {
+                invocation.arguments.retain(|arg| arg != "/qn");
+            }
+            return Ok(invocation);
+        }
+        let machine_registration = entry.account_scope == AccountScope::Machine
+            && entry.registry_key.as_deref().is_some_and(|key| {
+                matches!(
+                    uninstall_registry_key_parts(key),
+                    Ok((RegistryRoot::LocalMachine, _))
+                )
+            });
+        if !machine_registration {
+            return Err(VendorUninstallPlanError::UnsafeCommand(
+                "The Store edition does not elevate uninstall commands from current-user or unverified registrations. Use Windows Settings or the standalone edition.".into(),
+            ));
+        }
+    }
     let program = if parsed.windows_installer {
         windows_installer_executable_path()
     } else {
@@ -9009,6 +9037,10 @@ fn resolve_vendor_uninstall_invocation_with_mode(
     };
     let executable =
         bind_vendor_executable(&program).map_err(VendorUninstallPlanError::UnsafeCommand)?;
+    if store_channel() {
+        validate_vendor_executable_trust(&executable, None)
+            .map_err(VendorUninstallPlanError::UnsafeCommand)?;
+    }
     Ok(VendorUninstallInvocation {
         stable_id: entry.stable_id.clone(),
         display_name: entry.display_name.clone(),
@@ -9071,6 +9103,10 @@ pub fn resolve_forced_msi_uninstall_invocation(
     let program = windows_installer_executable_path();
     let executable =
         bind_vendor_executable(&program).map_err(VendorUninstallPlanError::UnsafeCommand)?;
+    if store_channel() {
+        validate_vendor_executable_trust(&executable, None)
+            .map_err(VendorUninstallPlanError::UnsafeCommand)?;
+    }
     Ok(VendorUninstallInvocation {
         stable_id: entry.stable_id.clone(),
         display_name: entry.display_name.clone(),
@@ -9858,6 +9894,7 @@ pub fn launch_authenticated_worker_session(
             "operation requester does not match the current user; worker launch refused".into(),
         ));
     }
+    validate_store_plan(plan).map_err(ElevatedIpcError::Rejected)?;
     let plan_fingerprint = plan.fingerprint();
     let secret = ipc_random_hex(32)?;
     let unique = ipc_random_hex(8)?;
@@ -15493,6 +15530,7 @@ name"
         }
     }
 
+    #[cfg(not(feature = "store-channel"))]
     #[test]
     fn unsigned_uninstaller_runs_only_with_approval_of_its_exact_content() {
         let temp = tempfile::tempdir().unwrap();

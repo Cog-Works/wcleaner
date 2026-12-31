@@ -2190,7 +2190,9 @@ fn resolve_backup_vault(vault: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 }
 
 fn default_backup_vault() -> PathBuf {
-    if let Some(path) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
+    if let Some(path) =
+        std::env::var_os("WCLEANER_BACKUP_VAULT").filter(|_| !wcleaner_windows::store_channel())
+    {
         return PathBuf::from(path);
     }
     wcleaner_windows::default_backup_vault()

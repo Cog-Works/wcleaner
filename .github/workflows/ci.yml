@@ -43,6 +43,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+      - name: Verify Store-only privilege restrictions
+        run: |
+          cargo test --locked -p wcleaner-windows --features store-channel --lib store_policy
+          if ($LASTEXITCODE) { throw 'Store channel policy tests failed' }
+          cargo test --locked -p wcleaner-elevated-worker --features store-channel --test store_channel
+          if ($LASTEXITCODE) { throw 'Store worker entrypoint test failed' }
       - name: Validate experimental zgx legacy patch series
         run: python scripts/check_zgx_legacy_patches.py
       - name: Catalog benchmark regression gate

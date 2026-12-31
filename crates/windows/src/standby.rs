@@ -51,11 +51,13 @@ static STANDBY: Mutex<Option<Standby>> = Mutex::new(None);
 /// The desktop window calls this once. A command-line run stays one operation,
 /// one helper.
 pub fn ask_for_admin_once() {
-    ENABLED.store(true, Ordering::Release);
+    if !crate::store_channel() {
+        ENABLED.store(true, Ordering::Release);
+    }
 }
 
 pub(crate) fn asks_once() -> bool {
-    ENABLED.load(Ordering::Acquire)
+    !crate::store_channel() && ENABLED.load(Ordering::Acquire)
 }
 
 struct Standby {
@@ -69,6 +71,11 @@ pub fn launch_worker_from_standby(
     secret_path: &Path,
     ask_windows: bool,
 ) -> Result<ElevatedWorkerLaunch, ElevatedLaunchError> {
+    if crate::store_channel() {
+        return Err(ElevatedLaunchError::Failed(
+            "Standby elevation is disabled in the Store edition".into(),
+        ));
+    }
     // Held during the prompt, so two operations can't ask at the same time.
     let mut standby = STANDBY.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(running) = standby.as_mut()
@@ -221,6 +228,9 @@ fn process_image(pid: u32) -> std::io::Result<PathBuf> {
 
 /// The standby helper's side. Returns when WCleaner closes.
 pub fn serve_standby(pipe_name: &str, vault: Option<&Path>) -> Result<(), String> {
+    if crate::store_channel() {
+        return Err("Standby elevation is disabled in the Store edition".into());
+    }
     let unique = pipe_name.strip_prefix(PIPE_PREFIX).unwrap_or_default();
     if unique.len() != 32 || !unique.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("not a WCleaner standby pipe".into());
@@ -331,7 +341,12 @@ mod tests {
             r"\\.\pipe\wcleaner-standby-short",
             r"C:\file",
         ] {
-            assert!(serve_standby(pipe, None).unwrap_err().contains("not a"));
+            let message = serve_standby(pipe, None).unwrap_err();
+            assert!(message.contains(if crate::store_channel() {
+                "disabled"
+            } else {
+                "not a"
+            }));
         }
     }
 
