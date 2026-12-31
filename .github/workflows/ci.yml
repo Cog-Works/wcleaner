@@ -12,7 +12,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
+  # The Windows checks run as three jobs at once. Each builds different
+  # artifacts, so none waits for another and each keeps its own cache.
+  tests:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -22,7 +24,6 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy, rustfmt
-          targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Validate parity matrix
         run: python scripts/check_parity_matrix.py
@@ -46,6 +47,18 @@ jobs:
         run: python scripts/check_zgx_legacy_patches.py
       - name: Catalog benchmark regression gate
         run: python scripts/check_catalog_benchmark_ci.py
+
+  x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master snapshot
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build x64 artifacts
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-Ctarget-feature=+crt-static'
@@ -64,12 +77,6 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $setup" | Set-Content -LiteralPath "$setup.sha256" -Encoding ascii
           "Unsigned test installer: $setup (SHA-256: $hash)" >> $env:GITHUB_STEP_SUMMARY
-      - name: Build x86 non-desktop feasibility artifacts
-        run: cargo build -p wcleaner-cli -p wcleaner-elevated-worker --target i686-pc-windows-msvc
-      - name: Test x86 core and Windows adapter under WOW64
-        run: cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc
-      - name: Smoke launch x86 binaries under WOW64
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_x86_wow64_smoke.ps1
       - name: Attach unsigned setup for testing (not a release or update)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -86,6 +93,24 @@ jobs:
             target/x86_64-pc-windows-msvc/release/wcleaner-cli.exe
             target/x86_64-pc-windows-msvc/release/wcleaner-elevated-worker.exe
           if-no-files-found: error
+
+  x86:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master snapshot
+        with:
+          toolchain: 1.100.1
+          targets: i686-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build x86 non-desktop feasibility artifacts
+        run: cargo build -p wcleaner-cli -p wcleaner-elevated-worker --target i686-pc-windows-msvc
+      - name: Test x86 core and Windows adapter under WOW64
+        run: cargo test -p wcleaner-core -p wcleaner-windows --target i686-pc-windows-msvc
+      - name: Smoke launch x86 binaries under WOW64
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check_x86_wow64_smoke.ps1
 
   licenses:
     runs-on: windows-latest
