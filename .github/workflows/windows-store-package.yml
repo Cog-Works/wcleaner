@@ -55,19 +55,20 @@ jobs:
           python -B scripts/release/check_release_tag.py --stamp
           git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/desktop/Cargo.toml
           git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/cli/Cargo.toml
+          git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/elevated-worker/Cargo.toml
           python -B scripts/release/test_store_candidate.py
       - name: Build native x64 Store-channel executables
         shell: pwsh
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           if ($LASTEXITCODE) { throw 'Rust install failed' }
-          $graph = cargo +1.100.1 tree --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker --features wcleaner-desktop/store-channel,wcleaner-cli/store-channel --edges features,no-dev --invert wcleaner-windows
+          $graph = cargo +1.100.1 tree --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker --features wcleaner-desktop/store-channel,wcleaner-cli/store-channel,wcleaner-elevated-worker/store-channel --edges features,no-dev --invert wcleaner-windows
           if ($LASTEXITCODE) { throw 'Unable to resolve the production feature graph' }
           $features = $graph -join "`n"
           if ($features -notmatch 'wcleaner-windows feature "store-channel"' -or $features -match 'test-[^"]+-override') {
             throw 'The production update guard or feature isolation is invalid'
           }
-          cargo +1.100.1 build --release --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker --features wcleaner-desktop/store-channel,wcleaner-cli/store-channel
+          cargo +1.100.1 build --release --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker --features wcleaner-desktop/store-channel,wcleaner-cli/store-channel,wcleaner-elevated-worker/store-channel
           if ($LASTEXITCODE) { throw 'WCleaner build failed' }
       - name: Pack and verify unsigned Store MSIX
         id: pack

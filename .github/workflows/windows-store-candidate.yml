@@ -36,6 +36,7 @@ jobs:
           test -z "$(git status --porcelain)"
           git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/desktop/Cargo.toml
           git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/cli/Cargo.toml
+          git grep -F 'store-channel = ["wcleaner-windows/store-channel"]' -- apps/elevated-worker/Cargo.toml
       - name: Build the exact reviewed product revision with the Store channel enabled
         shell: pwsh
         env:
@@ -44,7 +45,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           if ($LASTEXITCODE) { throw 'Rust install failed' }
-          cargo +1.100.1 build --release --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker --features wcleaner-desktop/store-channel,wcleaner-cli/store-channel
+          cargo +1.100.1 build --release --locked --target x86_64-pc-windows-msvc -p wcleaner-desktop -p wcleaner-cli -p wcleaner-elevated-worker --features wcleaner-desktop/store-channel,wcleaner-cli/store-channel,wcleaner-elevated-worker/store-channel
           if ($LASTEXITCODE) { throw 'WCleaner build failed' }
       - name: Package directly as unsigned MSIX; no setup EXE or installer launch
         shell: pwsh

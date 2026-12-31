@@ -5119,7 +5119,9 @@ struct BackupRow {
 /// in the protected one, which Windows may not let this process read. With
 /// admin rights, only the protected vault can be trusted.
 fn backup_vaults() -> Vec<std::path::PathBuf> {
-    if let Some(vault) = std::env::var_os("WCLEANER_BACKUP_VAULT") {
+    if let Some(vault) =
+        std::env::var_os("WCLEANER_BACKUP_VAULT").filter(|_| !wcleaner_windows::store_channel())
+    {
         return vec![vault.into()];
     }
     let mut vaults = vec![wcleaner_windows::machine_backup_vault()];
